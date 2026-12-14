@@ -1,0 +1,11 @@
+{
+  "mcp": {
+    "enabled": true,
+    "http_bind": "127.0.0.1:7878",
+    "token_file": "data/mcp-token"
+  },
+  "data_dir": "data",
+  "manifest_path": "models/manifest.toml",
+  "hardware_profile_path": "config/hardware_profile.toml",
+  "single_model_mode": false
+}

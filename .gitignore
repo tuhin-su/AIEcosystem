@@ -1,0 +1,14 @@
+/target
+/runtimes/
+/data/
+/\.venv/
+/config/users.json
+/config/hardware_profile.toml
+
+# Model weights are downloaded manually and must never be committed.
+/models/**
+!/models/README.md
+!/models/manifest.toml
+!/models/**/
+!/models/**/.gitkeep
+

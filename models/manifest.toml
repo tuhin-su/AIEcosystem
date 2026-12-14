@@ -1,0 +1,241 @@
+# Local chat model registry for the OpenClaw brain service
+
+[hardware]
+gpu_name = "NVIDIA GeForce RTX 3050 6GB Laptop GPU"
+gpu_count = 1
+vram_total_mib = 5816
+ram_total_mib = 43821
+ram_channels = 2
+numa_nodes = 1
+cpu_name = "AMD Ryzen 5 7235HS"
+cpu_cores = 4
+cpu_threads = 8
+optimal_gen_threads = 4
+
+[runtimes]
+llama_dir = "runtimes/llama.cpp/llama-b13171"
+llama_server = "runtimes/llama.cpp/llama-b13171/llama-server"
+llama_ocr2_dir = "runtimes/llama.cpp/llama-ocr2"
+llama_ocr2_server = "runtimes/llama.cpp/llama-ocr2/bin/llama-server"
+stable_diffusion_cli = "runtimes/stable-diffusion.cpp/sd-cli"
+onnxruntime_lib = "runtimes/onnxruntime/lib/libonnxruntime.so"
+llama_cli = "runtimes/llama.cpp/llama-b13171/llama-cli"
+llama_mtmd_cli = "runtimes/llama.cpp/llama-b13171/llama-mtmd-cli"
+
+[lifecycle]
+# Keep exactly one primary model resident in VRAM whenever not gaming.
+primary_model = "qwen3_vl_4b_primary"
+max_concurrent_gpu_models = 1
+always_load_when_idle = true
+unload_on_gaming = true
+gaming_poll_interval_secs = 3
+gaming_vram_trigger_mib = 500
+gaming_reload_cooldown_secs = 45
+min_free_vram_for_reload_mib = 4500
+# Known active game runtime processes (avoids false positives on idle desktop store launchers)
+gaming_process_hints = [
+  "gamescope",
+  "gamemoded",
+  "wine64-preloader",
+  "wineserver",
+  "proton",
+  "steam_app_",
+]
+
+# ---------------------------------------------------------------------------
+# Local chat models
+# ---------------------------------------------------------------------------
+
+[[models]]
+id = "qwen3_vl_4b_primary"
+backend = "llama"
+path = "models/brain/primary/Qwen3-VL-4B-Instruct-AD-Q4_K.gguf"
+mmproj_path = "models/brain/primary/mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf"
+size_mib = 2373.5
+mmproj_size_mib = 432.9
+architecture = "qwen3vl"
+purpose = "Primary local chat model"
+tier = "always_on_gpu"
+device = "gpu"
+gpu_layers = -1
+context_limit = 262144
+recommended_ctx = 16384
+estimated_vram_mib = 4430
+estimated_ram_mib = 370
+kv_in_ram = false
+kv_cache_type = "q8_0"
+flash_attn = true
+runner = "llama-server"
+launch_args = [
+  "-fit", "off",
+  "-ngl", "-1",
+  "-c", "16384",
+  "-fa", "on",
+  "-ctk", "q8_0",
+  "-ctv", "q8_0",
+  "-t", "4",
+  "-lm", "none",
+]
+long_ctx_args = [
+  "-fit", "off",
+  "-ngl", "-1",
+  "-c", "32768",
+  "-fa", "on",
+  "-ctk", "q8_0",
+  "-ctv", "q8_0",
+  "-nkvo",
+  "-t", "4",
+  "-lm", "none",
+]
+capabilities = ["chat", "vision"]
+missing_components = []
+
+[[models]]
+id = "qwen3_vl_8b_thinking"
+backend = "llama"
+path = "models/brain/thinking/Qwen3-VL-8B-Thinking-abliterated-v1.Q4_K_M.gguf"
+mmproj_path = "models/brain/thinking/Qwen3-VL-8B-Thinking-abliterated-v1.mmproj-Q8_0.gguf"
+size_mib = 4794.9
+mmproj_size_mib = 717.4
+architecture = "qwen3vl"
+purpose = "On-demand deeper reasoning model"
+tier = "on_demand"
+device = "gpu_partial"
+gpu_layers = 22
+context_limit = 262144
+recommended_ctx = 16384
+estimated_vram_mib = 3450
+estimated_ram_mib = 4150
+kv_in_ram = true
+kv_cache_type = "q8_0"
+flash_attn = true
+runner = "llama-server"
+launch_args = [
+  "-fit", "off",
+  "-ngl", "22",
+  "-c", "16384",
+  "-fa", "on",
+  "-ctk", "q8_0",
+  "-ctv", "q8_0",
+  "-nkvo",
+  "-t", "4",
+  "-lm", "none",
+]
+capabilities = ["chat", "vision", "thinking", "deep_reasoning"]
+missing_components = []
+
+[[models]]
+id = "qwen3_14b_heavy"
+backend = "llama"
+path = "models/brain/heavy/huihui-ai_Qwen3-14B-abliterated-Q4_K_M.gguf"
+size_mib = 8584.7
+architecture = "qwen3"
+purpose = "On-demand long-form reasoning model"
+tier = "on_demand"
+device = "hybrid_gpu_cpu"
+gpu_layers = 14
+context_limit = 40960
+recommended_ctx = 16384
+estimated_vram_mib = 3400
+estimated_ram_mib = 8100
+kv_in_ram = true
+kv_cache_type = "q8_0"
+flash_attn = true
+runner = "llama-server"
+launch_args = [
+  "-fit", "off",
+  "-ngl", "14",
+  "-c", "16384",
+  "-fa", "on",
+  "-ctk", "q8_0",
+  "-ctv", "q8_0",
+  "-nkvo",
+  "-t", "4",
+  "-lm", "none",
+]
+capabilities = ["chat", "heavy_reasoning", "coding", "long_synthesis"]
+missing_components = []
+
+[[models]]
+id = "unlimited_ocr_2"
+backend = "llama_ocr2"
+path = "models/utils/ocr/Unlimited-OCR-2-BF16.gguf"
+mmproj_path = "models/utils/ocr/mmproj-Unlimited-OCR-2-F16.gguf"
+size_mib = 5613.6
+mmproj_size_mib = 787.0
+architecture = "qwen2vl"
+purpose = "On-demand OCR and document reading"
+tier = "on_demand"
+device = "hybrid_gpu_cpu"
+gpu_layers = 16
+context_limit = 32768
+recommended_ctx = 8192
+estimated_vram_mib = 4400
+estimated_ram_mib = 3000
+kv_in_ram = true
+kv_cache_type = "q8_0"
+flash_attn = true
+runner = "llama-server"
+capabilities = ["ocr", "vision"]
+missing_components = []
+
+[[models]]
+id = "nomic_embed"
+backend = "llama"
+path = "models/utils/embedding/nomic-embed-text-v1.5.Q8_0.gguf"
+size_mib = 139.4
+architecture = "nomic-bert"
+purpose = "Text embeddings for semantic indexing and similarity"
+tier = "on_demand"
+device = "cpu"
+gpu_layers = 0
+context_limit = 8192
+recommended_ctx = 4096
+estimated_vram_mib = 0
+estimated_ram_mib = 220
+kv_in_ram = true
+runner = "llama-server"
+capabilities = ["embeddings"]
+missing_components = []
+
+[[models]]
+id = "flux_3_klein"
+backend = "stable_diffusion"
+path = "models/utils/image_gen/diffusion/FLUX-3-Image-Klein-AD-Q4_K.gguf"
+vae_path = "models/utils/image_gen/vae/ae.safetensors"
+encoder_model_id = "qwen3_vl_4b_primary"
+prompt_model_id = "qwen3_vl_8b_thinking"
+size_mib = 3483.0
+architecture = "flux3"
+purpose = "Image generation using the Qwen3-VL text encoder"
+tier = "on_demand"
+device = "hybrid_gpu_cpu"
+recommended_ctx = 0
+capabilities = ["image_generation"]
+missing_components = []
+
+[[models]]
+id = "cpsam_segmentation"
+backend = "onnx"
+path = "models/utils/segmentation/cpsam_fp16.onnx"
+size_mib = 589.0
+architecture = "cpsam"
+purpose = "Image segmentation"
+tier = "on_demand"
+device = "cpu"
+recommended_ctx = 0
+capabilities = ["segmentation"]
+missing_components = []
+
+[[models]]
+id = "dinov2_features"
+backend = "onnx"
+path = "models/utils/vision_features/DINOv2.onnx"
+size_mib = 330.5
+architecture = "dinov2"
+purpose = "Visual feature extraction and image similarity"
+tier = "on_demand"
+device = "cpu"
+recommended_ctx = 0
+capabilities = ["visual_features"]
+missing_components = []
