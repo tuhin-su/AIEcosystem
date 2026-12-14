@@ -1,6 +1,7 @@
 mod communicator;
 mod config;
 mod hardware;
+mod live_ui;
 mod onnx;
 mod runtime;
 mod security;
@@ -50,6 +51,27 @@ enum Commands {
     },
     /// Show model and MCP listener configuration.
     Status,
+    /// Pretty live inventory of configured models and active/primary states.
+    Ls {
+        /// Output JSON instead of a pretty table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pretty live view of running models, processes, RAM, VRAM, and GPU usage.
+    Ps {
+        /// Refresh live every second until q or Ctrl-C.
+        #[arg(short, long)]
+        watch: bool,
+        /// Output JSON instead of a pretty view.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Interactive live-only scrollable monitor of what the system is doing right now (no past history or disk store).
+    Debug {
+        /// Stream plain live event lines instead of the interactive scrollable terminal UI.
+        #[arg(long)]
+        no_tui: bool,
+    },
     /// Build the pinned patched C++ runtime used by Unlimited OCR 2.
     BuildOcrRuntime {
         /// Optional output directory for the built llama-server and libraries.
@@ -192,6 +214,14 @@ async fn main() -> Result<()> {
     }
     let home = resolve_engine_home(cli.home.as_deref());
     let config_path = resolve_config_path(&home, cli.config.as_deref())?;
+    let mut config = EngineConfig::load_existing_or_default(&config_path)?;
+    config.resolve_paths(&home);
+    match &command {
+        Commands::Ls { json } => return live_ui::run_ls(&home, &config, *json).await,
+        Commands::Ps { watch, json } => return live_ui::run_ps(&config, *watch, *json).await,
+        Commands::Debug { no_tui } => return live_ui::run_debug(&config, *no_tui).await,
+        _ => {}
+    }
     let mut config = EngineConfig::load_or_init(&config_path)?;
     config.resolve_paths(&home);
     config.ensure_dirs()?;
@@ -201,6 +231,7 @@ async fn main() -> Result<()> {
     let mcp_token = config.load_or_create_mcp_token()?;
 
     match command {
+        Commands::Ls { .. } | Commands::Ps { .. } | Commands::Debug { .. } => unreachable!(),
         Commands::Status => {
             let models = supervisor
                 .manifest

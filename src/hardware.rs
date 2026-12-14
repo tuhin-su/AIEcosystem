@@ -416,6 +416,73 @@ pub fn current_free_vram_mib() -> Option<u64> {
     Some(gpus.iter().map(|g| g.vram_free_mib).sum())
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct LiveGpuTelemetry {
+    pub index: usize,
+    pub name: String,
+    pub vram_used_mib: u64,
+    pub vram_total_mib: u64,
+    pub gpu_util_pct: Option<u32>,
+    pub temp_c: Option<u32>,
+}
+
+pub fn query_live_gpu_telemetry() -> Vec<LiveGpuTelemetry> {
+    let Ok(out) = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let p: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+            if p.len() < 4 {
+                return None;
+            }
+            Some(LiveGpuTelemetry {
+                index: p[0].parse().ok()?,
+                name: p[1].to_string(),
+                vram_used_mib: p[2].parse().ok()?,
+                vram_total_mib: p[3].parse().ok()?,
+                gpu_util_pct: p.get(4).and_then(|v| v.parse().ok()),
+                temp_c: p.get(5).and_then(|v| v.parse().ok()),
+            })
+        })
+        .collect()
+}
+
+pub fn query_gpu_compute_vram_by_pid() -> std::collections::HashMap<u32, u64> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(out) = Command::new("nvidia-smi")
+        .args([
+            "--query-compute-apps=pid,used_memory",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+    else {
+        return map;
+    };
+    if !out.status.success() {
+        return map;
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let p: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+        if p.len() >= 2
+            && let (Ok(pid), Ok(mib)) = (p[0].parse::<u32>(), p[1].parse::<u64>())
+        {
+            *map.entry(pid).or_insert(0) += mib;
+        }
+    }
+    map
+}
+
 fn detect_nvidia_gpus() -> Vec<GpuDevice> {
     let out = Command::new("nvidia-smi")
         .args([

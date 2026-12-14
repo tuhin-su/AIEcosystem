@@ -1,6 +1,7 @@
 use crate::config::{EngineConfig, ModelProfile};
 use crate::hardware::{
-    GamingStatus, HardwareProfile, check_gaming_and_power_with_vram, current_free_vram_mib,
+    GamingStatus, HardwareProfile, LiveGpuTelemetry, check_gaming_and_power_with_vram,
+    current_free_vram_mib, query_gpu_compute_vram_by_pid, query_live_gpu_telemetry,
 };
 use anyhow::{Context, Result, bail};
 use reqwest::Client;
@@ -13,6 +14,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use sysinfo::{ProcessesToUpdate, System};
+use tokio::sync::broadcast;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ManifestFile {
@@ -104,6 +107,50 @@ pub struct EngineRuntimeStatus {
     pub warnings: Vec<String>,
 }
 
+/// Ephemeral live-only event emitted over `/v1/debug/stream` (never stored on disk or retained as past history).
+#[derive(Debug, Clone, Serialize)]
+pub struct LiveDebugEvent {
+    pub ts: String,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LiveProcessEntry {
+    pub pid: u32,
+    pub name: String,
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    pub rss_mib: u64,
+    pub vram_mib: u64,
+    pub cpu_pct: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LivePsSnapshot {
+    pub ts: String,
+    pub primary_model: String,
+    pub configured_primary: String,
+    pub active_model: Option<String>,
+    pub active_op: Option<String>,
+    pub active_requests: usize,
+    pub always_load_when_idle: bool,
+    pub idle_unload_secs: u64,
+    pub idle_for_secs: Option<u64>,
+    pub gaming_mode: bool,
+    pub gaming_reason: Option<String>,
+    pub host_cpu_pct: f32,
+    pub host_ram_used_mib: u64,
+    pub host_ram_total_mib: u64,
+    pub gpus: Vec<LiveGpuTelemetry>,
+    pub processes: Vec<LiveProcessEntry>,
+}
+
 pub struct ImageGenerationResult {
     pub output_path: PathBuf,
     pub bytes: Vec<u8>,
@@ -185,6 +232,8 @@ pub struct ModelSupervisor {
     active_inference_count: AtomicUsize,
     on_ac_power: Mutex<bool>,
     warnings: Mutex<Vec<String>>,
+    debug_tx: broadcast::Sender<LiveDebugEvent>,
+    live_active_op: Mutex<Option<String>>,
 }
 
 struct InferenceGuard<'a>(&'a ModelSupervisor);
@@ -193,6 +242,7 @@ impl Drop for InferenceGuard<'_> {
     fn drop(&mut self) {
         self.0.active_inference_count.fetch_sub(1, Ordering::SeqCst);
         *self.0.gaming_last_used_at.lock().unwrap() = Some(Instant::now());
+        self.0.live_active_op.lock().unwrap().take();
     }
 }
 
@@ -430,6 +480,8 @@ impl ModelSupervisor {
             }
         }
 
+        let (debug_tx, _) = broadcast::channel(256);
+
         Ok(Arc::new(Self {
             root_dir,
             manifest,
@@ -457,6 +509,8 @@ impl ModelSupervisor {
             active_inference_count: AtomicUsize::new(0),
             on_ac_power: Mutex::new(true),
             warnings: Mutex::new(init_warnings),
+            debug_tx,
+            live_active_op: Mutex::new(None),
         }))
     }
 
@@ -490,6 +544,11 @@ impl ModelSupervisor {
         if *guard != next {
             if let Some(ref active) = next {
                 tracing::info!("Request named model '{active}'; promoting it to act as active primary");
+                self.emit_live_event(
+                    "PRIMARY",
+                    Some(active),
+                    "Promoted named model to act as active primary",
+                );
             } else {
                 tracing::info!("Restored configured primary model '{}'", self.primary_model_id);
             }
@@ -813,6 +872,14 @@ impl ModelSupervisor {
         tracing::info!(
             "Loaded model '{loaded_id}' (ctx={ctx}, ngl={ngl}, nkvo={nkvo}, cpu_only={cpu_only}, gaming_mode={gaming_now})"
         );
+        self.emit_live_event(
+            "LOAD",
+            Some(&loaded_id),
+            format!(
+                "port={} ctx={ctx} ngl={ngl} kv_ram={nkvo} cpu_only={cpu_only}",
+                self.primary_port
+            ),
+        );
         Ok(())
     }
 
@@ -953,6 +1020,11 @@ impl ModelSupervisor {
             let _ = proc.child.kill();
             let _ = proc.child.wait();
             tracing::info!("Unloaded model '{}'", proc.model_id);
+            self.emit_live_event(
+                "UNLOAD",
+                Some(&proc.model_id),
+                format!("Stopped llama-server on port {}", proc.port),
+            );
         }
         *self.attached_external_gpu.lock().unwrap() = false;
         *self.gaming_last_used_at.lock().unwrap() = None;
@@ -1054,6 +1126,11 @@ impl ModelSupervisor {
                     "Gaming detected ({:?}); unloading idle model",
                     status.reason
                 );
+                self.emit_live_event(
+                    "GAMING",
+                    None,
+                    status.reason.clone().unwrap_or_else(|| "Gaming active".into()),
+                );
             }
             if !busy_or_recent {
                 self.unload_to_idle();
@@ -1083,6 +1160,15 @@ impl ModelSupervisor {
                 "Model idle for {}s (limit {}s); unloading to free RAM/VRAM",
                 confirmed_idle.max(idle_secs),
                 self.idle_unload_secs
+            );
+            self.emit_live_event(
+                "IDLE",
+                None,
+                format!(
+                    "Idle {}s >= {}s; freeing RAM/VRAM",
+                    confirmed_idle.max(idle_secs),
+                    self.idle_unload_secs
+                ),
             );
             self.unload_to_idle();
         }
@@ -1116,6 +1202,100 @@ impl ModelSupervisor {
             gaming_reason: self.gaming_reason.lock().unwrap().clone(),
             on_ac_power: *self.on_ac_power.lock().unwrap(),
             warnings: self.warnings.lock().unwrap().clone(),
+        }
+    }
+
+    pub fn emit_live_event(&self, kind: &str, model: Option<&str>, detail: impl Into<String>) {
+        let event = LiveDebugEvent {
+            ts: chrono::Local::now().format("%H:%M:%S%.3f").to_string(),
+            kind: kind.to_string(),
+            model: model.map(str::to_string),
+            detail: detail.into(),
+        };
+        let _ = self.debug_tx.send(event);
+    }
+
+    pub fn subscribe_debug(&self) -> broadcast::Receiver<LiveDebugEvent> {
+        self.debug_tx.subscribe()
+    }
+
+    fn set_live_op(&self, op: Option<String>) {
+        *self.live_active_op.lock().unwrap() = op;
+    }
+
+    pub fn live_ps_snapshot(&self) -> LivePsSnapshot {
+        let status = self.status();
+        let gpus = query_live_gpu_telemetry();
+        let pid_vram = query_gpu_compute_vram_by_pid();
+
+        let mut sys = System::new();
+        sys.refresh_memory();
+        sys.refresh_cpu_usage();
+        sys.refresh_processes(ProcessesToUpdate::All, true);
+
+        let managed_gpu = {
+            let guard = self.gpu_proc.lock().unwrap();
+            guard.as_ref().map(|p| (p.child.id(), p.model_id.clone(), p.port))
+        };
+
+        let self_pid = std::process::id();
+        let mut processes = Vec::new();
+        for (pid, proc_info) in sys.processes() {
+            let raw_pid = pid.as_u32();
+            let pname = proc_info.name().to_string_lossy().to_string();
+            let is_managed = managed_gpu.as_ref().is_some_and(|(mpid, _, _)| *mpid == raw_pid);
+            let is_engine_proc = raw_pid == self_pid
+                || is_managed
+                || pname.contains("llama-server")
+                || pname.contains("sd-cli");
+            if !is_engine_proc {
+                continue;
+            }
+            let (role, model_id, port) = if raw_pid == self_pid {
+                ("daemon".to_string(), None, None)
+            } else if let Some((_, mid, mport)) = managed_gpu.as_ref().filter(|(mpid, _, _)| *mpid == raw_pid) {
+                ("model-server".to_string(), Some(mid.clone()), Some(*mport))
+            } else if pname.contains("sd-cli") {
+                ("image-gen".to_string(), None, None)
+            } else {
+                ("llama-ephemeral".to_string(), None, None)
+            };
+            processes.push(LiveProcessEntry {
+                pid: raw_pid,
+                name: pname,
+                role,
+                model_id,
+                port,
+                rss_mib: proc_info.memory() / (1024 * 1024),
+                vram_mib: pid_vram.get(&raw_pid).copied().unwrap_or(0),
+                cpu_pct: proc_info.cpu_usage(),
+            });
+        }
+        processes.sort_by_key(|p| if p.role == "daemon" { 0 } else { 1 });
+
+        let host_cpu_pct = if sys.cpus().is_empty() {
+            0.0
+        } else {
+            sys.cpus().iter().map(|c| c.cpu_usage()).sum::<f32>() / sys.cpus().len() as f32
+        };
+
+        LivePsSnapshot {
+            ts: chrono::Local::now().format("%H:%M:%S").to_string(),
+            primary_model: self.primary_model_id(),
+            configured_primary: self.configured_primary_model_id(),
+            active_model: status.active_gpu_model,
+            active_op: self.live_active_op.lock().unwrap().clone(),
+            active_requests: self.active_inference_count.load(Ordering::SeqCst),
+            always_load_when_idle: status.always_load_when_idle,
+            idle_unload_secs: status.idle_unload_secs,
+            idle_for_secs: status.idle_for_secs,
+            gaming_mode: status.gaming_mode,
+            gaming_reason: status.gaming_reason,
+            host_cpu_pct,
+            host_ram_used_mib: sys.used_memory() / (1024 * 1024),
+            host_ram_total_mib: sys.total_memory() / (1024 * 1024),
+            gpus,
+            processes,
         }
     }
 
@@ -1156,6 +1336,9 @@ impl ModelSupervisor {
         let chosen = model_id
             .map(|s| s.to_string())
             .unwrap_or_else(|| self.primary_model_id());
+        let started = Instant::now();
+        self.set_live_op(Some(format!("mcp:chat -> {chosen}")));
+        self.emit_live_event("REQ", Some(&chosen), format!("mcp/chat max_tokens={max_tokens}"));
 
         // If background `aieco serve` owns primary_port and caller asked for a specialist model
         // (e.g. `qwen3_vl_8b_thinking` or `qwen3_14b_heavy`), run ephemerally on primary_port + 10.
@@ -1188,7 +1371,19 @@ impl ModelSupervisor {
             )
             .await
         {
-            Ok(v) => Ok(v),
+            Ok(v) => {
+                let comp = v
+                    .pointer("/usage/completion_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                self.emit_live_event(
+                    "DONE",
+                    Some(&chosen),
+                    format!("mcp/chat {}ms tokens={comp}", started.elapsed().as_millis()),
+                );
+                self.set_live_op(None);
+                Ok(v)
+            }
             Err(post_err) => {
                 tracing::warn!(
                     "Inference request on '{chosen}' failed ({post_err}); recovering with CPU/RAM offload or primary fallback"
@@ -1257,9 +1452,20 @@ impl ModelSupervisor {
         max_tokens: u32,
     ) -> Result<Value> {
         let (ephemeral_port, handle) = self.spawn_ephemeral_server(model_id).await?;
+        let started = Instant::now();
+        self.emit_live_event(
+            "EPHEMERAL",
+            Some(model_id),
+            format!("Consult on port {ephemeral_port}"),
+        );
         let res = self
             .post_chat_completions(ephemeral_port, model_id, messages, temperature, max_tokens)
             .await;
+        self.emit_live_event(
+            "DONE",
+            Some(model_id),
+            format!("ephemeral {}ms", started.elapsed().as_millis()),
+        );
         drop(handle);
         res
     }
@@ -1347,6 +1553,18 @@ impl ModelSupervisor {
             .get("stream")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let started = Instant::now();
+        self.set_live_op(Some(format!(
+            "v1/{} -> {model_id}",
+            if is_stream { "stream" } else { "chat" }
+        )));
+        self.emit_live_event(
+            "REQ",
+            Some(model_id),
+            format!(
+                "/v1/chat/completions stream={is_stream} port={port}"
+            ),
+        );
         payload["model"] = json!(model_id);
         let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
 
@@ -1398,6 +1616,8 @@ impl ModelSupervisor {
             _ephemeral: ephemeral,
         };
         if is_stream {
+            self.emit_live_event("STREAM", Some(model_id), "SSE stream active");
+            self.set_live_op(None);
             Ok(OpenAiChatResponse::Stream {
                 response: resp,
                 lease,
@@ -1406,6 +1626,16 @@ impl ModelSupervisor {
             let mut body: Value = resp.json().await?;
             body["model"] = json!(model_id);
             clean_openai_chat_response(&mut body, suppress_thinking);
+            let comp = body
+                .pointer("/usage/completion_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            self.emit_live_event(
+                "DONE",
+                Some(model_id),
+                format!("/v1/chat {}ms tokens={comp}", started.elapsed().as_millis()),
+            );
+            self.set_live_op(None);
             Ok(OpenAiChatResponse::Json(body))
         }
     }
@@ -1439,13 +1669,16 @@ impl ModelSupervisor {
             bail!("Model '{model_id}' is not configured for embeddings");
         }
 
+        let started = Instant::now();
+        self.set_live_op(Some(format!("embed -> {model_id}")));
+        self.emit_live_event("EMBED", Some(model_id), format!("{} input(s)", inputs.len()));
         self.ensure_gpu_model(model_id)?;
         if let Err(first_err) = self.wait_server_ready(self.primary_port, 60).await {
             tracing::warn!("Embedding model startup failed ({first_err}); retrying on CPU/RAM");
             self.ensure_gpu_model_with_offload(model_id, true)?;
             self.wait_server_ready(self.primary_port, 90).await?;
         }
-        match self.post_embeddings(self.primary_port, inputs).await {
+        let res = match self.post_embeddings(self.primary_port, inputs).await {
             Ok(body) => Ok(body),
             Err(first_err) => {
                 tracing::warn!("Embedding request failed ({first_err}); retrying on CPU/RAM");
@@ -1453,7 +1686,14 @@ impl ModelSupervisor {
                 self.wait_server_ready(self.primary_port, 90).await?;
                 self.post_embeddings(self.primary_port, inputs).await
             }
-        }
+        };
+        self.emit_live_event(
+            "DONE",
+            Some(model_id),
+            format!("embed {}ms", started.elapsed().as_millis()),
+        );
+        self.set_live_op(None);
+        res
     }
 
     pub async fn openai_embeddings(&self, model_id: &str, inputs: &[String]) -> Result<Value> {
@@ -1498,6 +1738,8 @@ impl ModelSupervisor {
         let _operation = self.operation_gate.lock().await;
         self.active_inference_count.fetch_add(1, Ordering::SeqCst);
         let _guard = InferenceGuard(self);
+        self.set_live_op(Some(format!("image_gen ({width}x{height}) -> {model_id}")));
+        self.emit_live_event("IMAGE", Some(model_id), format!("sd-cli {width}x{height}"));
         let model = self
             .find_available_model(model_id)
             .with_context(|| self.explain_unavailable_model(model_id))?
@@ -1666,6 +1908,12 @@ impl ModelSupervisor {
         } else {
             Ok(())
         };
+        self.emit_live_event(
+            "DONE",
+            Some(&model.id),
+            format!("image saved {}", output_path.display()),
+        );
+        self.set_live_op(None);
         if let Err(error) = restore {
             tracing::warn!("Could not restore primary model after image generation: {error}");
         }
@@ -1687,6 +1935,9 @@ impl ModelSupervisor {
         let _operation = self.operation_gate.lock().await;
         self.active_inference_count.fetch_add(1, Ordering::SeqCst);
         let _guard = InferenceGuard(self);
+        let started = Instant::now();
+        self.set_live_op(Some(format!("onnx:{task} -> {model_id}")));
+        self.emit_live_event("ONNX", Some(model_id), format!("task={task}"));
         let model = self
             .find_available_model(model_id)
             .with_context(|| self.explain_unavailable_model(model_id))?;
@@ -1723,6 +1974,8 @@ impl ModelSupervisor {
         })
         .await
         .context("ONNX inference task failed")??;
+        self.emit_live_event("DONE", None, format!("onnx {}ms", started.elapsed().as_millis()));
+        self.set_live_op(None);
         Ok(result)
     }
 

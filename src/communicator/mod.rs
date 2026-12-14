@@ -51,6 +51,8 @@ fn build_router(state: McpState) -> Router {
     Router::new()
         .route("/mcp", post(mcp_endpoint))
         .route("/v1/models", get(openai_models_endpoint))
+        .route("/v1/ps", get(live_ps_endpoint))
+        .route("/v1/debug/stream", get(live_debug_stream_endpoint))
         .route("/v1/chat/completions", post(openai_chat_completions_endpoint))
         .route("/v1/embeddings", post(openai_embeddings_endpoint))
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
@@ -286,6 +288,94 @@ async fn openai_models_endpoint(State(state): State<McpState>, headers: HeaderMa
         })
         .collect::<Vec<_>>();
     Json(json!({"object": "list", "data": data})).into_response()
+}
+
+async fn live_ps_endpoint(State(state): State<McpState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state.token) {
+        return openai_error(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "unauthorized",
+            "Invalid or missing bearer token",
+        );
+    }
+    Json(state.supervisor.live_ps_snapshot()).into_response()
+}
+
+async fn live_debug_stream_endpoint(State(state): State<McpState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state.token) {
+        return openai_error(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "unauthorized",
+            "Invalid or missing bearer token",
+        );
+    }
+    let (tx, rx) = mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(32);
+    let supervisor = Arc::clone(&state.supervisor);
+    tokio::spawn(async move {
+        let mut events = supervisor.subscribe_debug();
+        let initial = supervisor.live_ps_snapshot();
+        if let Ok(payload) = serde_json::to_string(&initial) {
+            let msg = format!("event: tick\ndata: {payload}\n\n");
+            if tx.send(Ok(Bytes::from(msg))).await.is_err() {
+                return;
+            }
+        }
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = tx.closed() => break,
+                _ = ticker.tick() => {
+                    let snap = supervisor.live_ps_snapshot();
+                    if let Ok(payload) = serde_json::to_string(&snap) {
+                        let msg = format!("event: tick\ndata: {payload}\n\n");
+                        if tx.send(Ok(Bytes::from(msg))).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                recv = events.recv() => {
+                    match recv {
+                        Ok(ev) => {
+                            if let Ok(payload) = serde_json::to_string(&ev) {
+                                let msg = format!("event: trace\ndata: {payload}\n\n");
+                                if tx.send(Ok(Bytes::from(msg))).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            let warn = json!({
+                                "ts": chrono::Local::now().format("%H:%M:%S%.3f").to_string(),
+                                "kind": "LAG",
+                                "detail": format!("Skipped {skipped} rapid live events")
+                            });
+                            let msg = format!("event: trace\ndata: {warn}\n\n");
+                            if tx.send(Ok(Bytes::from(msg))).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from_stream(ChannelByteStream { rx }))
+        .unwrap_or_else(|err| {
+            openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "stream_init_failed",
+                err.to_string(),
+            )
+        })
 }
 
 async fn openai_chat_completions_endpoint(
@@ -1774,5 +1864,20 @@ capabilities = ["chat"]
             ),
             (true, true)
         );
+
+        let ps_unauth = live_ps_endpoint(State(state.clone()), HeaderMap::new()).await;
+        assert_eq!(ps_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let ps_ok = live_ps_endpoint(State(state.clone()), headers).await;
+        assert_eq!(ps_ok.status(), StatusCode::OK);
+
+        // Live-only broadcast: events emitted before subscribe are not stored/replayed.
+        state.supervisor.emit_live_event("REQ", Some("only_primary"), "before");
+        let mut rx = state.supervisor.subscribe_debug();
+        assert!(rx.try_recv().is_err());
+        state.supervisor.emit_live_event("DONE", Some("only_primary"), "after");
+        let ev = rx.try_recv().unwrap();
+        assert_eq!(ev.kind, "DONE");
+        assert_eq!(ev.detail, "after");
     }
 }
