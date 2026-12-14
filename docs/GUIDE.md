@@ -24,11 +24,37 @@ make run
 
 ## Connect OpenClaw
 
-The engine listens at `http://127.0.0.1:7878/mcp`. It creates a bearer token at `data/mcp-token` on first launch. The installed configuration keeps that token under the project checkout's `data` directory so it survives reinstalling the executable.
+The engine listens at `http://127.0.0.1:7878/mcp` (MCP) and `http://127.0.0.1:7878/v1` (OpenAI-compatible `/v1/models`, `/v1/chat/completions`, `/v1/embeddings`). It creates a bearer token at `data/mcp-token` on first launch. The installed configuration keeps that token under the project checkout's `data` directory so it survives reinstalling the executable.
 
-Add the MCP server to OpenClaw's gateway configuration:
+Add both the primary provider (`models.providers.aieco`) and the MCP server (`mcp.servers.aiecoBrain`) to OpenClaw's gateway configuration:
 
 ```js
+agents: {
+  defaults: {
+    model: {
+      primary: "aieco/qwen3_vl_4b_primary",
+    },
+  },
+},
+models: {
+  providers: {
+    aieco: {
+      baseUrl: "http://127.0.0.1:7878/v1",
+      api: "openai-completions",
+      apiKey: "${AIECO_MCP_TOKEN}",
+      models: [
+        {
+          id: "qwen3_vl_4b_primary",
+          name: "Qwen3-VL 4B Primary",
+          reasoning: false,
+          input: ["text", "image"],
+          contextWindow: 65536,
+          maxTokens: 8192,
+        },
+      ],
+    },
+  },
+},
 mcp: {
   servers: {
     aiecoBrain: {
@@ -53,13 +79,16 @@ The server publishes only `brain_chat`. The `operation` field routes to chat, vi
 
 ## Configuration and State
 
-`config/config.json` contains only:
+`config/config.json` contains:
 
 - `mcp.enabled`, `mcp.http_bind`, and `mcp.token_file`
 - `data_dir`
 - `manifest_path`
 - `hardware_profile_path`
-- `single_model_mode`
+- `single_model_mode` (set `true` to run only the primary model)
+- optional `primary_model`, `disabled_models`, `enabled_models`, and `models` overrides to disable or change models without editing `models/manifest.toml`
+
+You can also disable any non-primary model in `models/manifest.toml` with `enabled = false`, remove non-primary entries, or change `lifecycle.primary_model` and model paths. Minimal setups require only the primary chat model and `llama.cpp`; `make run` and `make install` skip optional OCR/ONNX runtime builds when no enabled model uses those backends.
 
 The engine writes a hardware profile and MCP token. It does not create assistant memories, user registries, schedules, plugin state, or conversation logs.
 

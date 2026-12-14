@@ -1,3 +1,4 @@
+use crate::config::EngineConfig;
 use crate::hardware::{
     GamingStatus, HardwareProfile, check_gaming_and_power_with_vram, current_free_vram_mib,
 };
@@ -43,20 +44,41 @@ pub struct ManifestLifecycle {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ManifestModel {
     pub id: String,
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
     pub backend: Option<String>,
     pub path: String,
     pub mmproj_path: Option<String>,
     pub vae_path: Option<String>,
     pub encoder_model_id: Option<String>,
     pub prompt_model_id: Option<String>,
+    pub purpose: Option<String>,
+    #[serde(default)]
     pub size_mib: f64,
     pub mmproj_size_mib: Option<f64>,
+    #[serde(default = "default_tier")]
     pub tier: String,
     #[allow(dead_code)]
     pub capabilities: Option<Vec<String>>,
     pub recommended_ctx: Option<u32>,
     pub gpu_layers: Option<i32>,
     pub kv_in_ram: Option<bool>,
+}
+
+fn enabled_by_default() -> bool {
+    true
+}
+
+fn default_tier() -> String {
+    "on_demand".to_string()
+}
+
+impl ManifestModel {
+    pub fn supports(&self, capability: &str) -> bool {
+        self.capabilities
+            .as_ref()
+            .is_some_and(|capabilities| capabilities.iter().any(|item| item == capability))
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -81,13 +103,59 @@ struct ManagedChild {
     child: Child,
 }
 
+pub struct EphemeralServerHandle(Option<ManagedChild>);
+
+impl Drop for EphemeralServerHandle {
+    fn drop(&mut self) {
+        if let Some(mut mc) = self.0.take() {
+            let _ = mc.child.kill();
+            let _ = mc.child.wait();
+        }
+    }
+}
+
+pub struct OwnedInferenceGuard(Arc<ModelSupervisor>);
+
+impl OwnedInferenceGuard {
+    fn new(supervisor: Arc<ModelSupervisor>) -> Self {
+        supervisor.active_inference_count.fetch_add(1, Ordering::SeqCst);
+        Self(supervisor)
+    }
+}
+
+impl Drop for OwnedInferenceGuard {
+    fn drop(&mut self) {
+        self.0.active_inference_count.fetch_sub(1, Ordering::SeqCst);
+        *self.0.gaming_last_used_at.lock().unwrap() = Some(Instant::now());
+    }
+}
+
+pub struct OwnedChatLease {
+    _gate: tokio::sync::OwnedMutexGuard<()>,
+    _inference: OwnedInferenceGuard,
+    _ephemeral: Option<EphemeralServerHandle>,
+}
+
+pub enum OpenAiChatResponse {
+    Json(Value),
+    Stream {
+        response: reqwest::Response,
+        lease: OwnedChatLease,
+    },
+    UpstreamError {
+        status: u16,
+        body: Value,
+    },
+}
+
 pub struct ModelSupervisor {
     pub root_dir: PathBuf,
     pub manifest: ManifestFile,
     pub hardware: HardwareProfile,
     pub single_model_mode: bool,
+    pub primary_model_id: String,
     pub primary_port: u16,
-    pub operation_gate: tokio::sync::Mutex<()>,
+    pub operation_gate: Arc<tokio::sync::Mutex<()>>,
     http: Client,
     gpu_proc: Mutex<Option<ManagedChild>>,
     attached_external_gpu: Mutex<bool>,
@@ -109,33 +177,207 @@ impl Drop for InferenceGuard<'_> {
     }
 }
 
+pub fn load_effective_manifest(
+    root_dir: &Path,
+    config: &EngineConfig,
+) -> Result<(ManifestFile, String)> {
+    let full_manifest = if config.manifest_path.is_absolute() {
+        config.manifest_path.clone()
+    } else {
+        root_dir.join(&config.manifest_path)
+    };
+    let raw = std::fs::read_to_string(&full_manifest)
+        .with_context(|| format!("Failed to read {}", full_manifest.display()))?;
+    let mut manifest: ManifestFile = toml::from_str(&raw)?;
+
+    for (id, override_cfg) in &config.models {
+        if let Some(model) = manifest.models.iter_mut().find(|m| m.id == *id) {
+            if let Some(enabled) = override_cfg.enabled {
+                model.enabled = enabled;
+            }
+            if let Some(ref backend) = override_cfg.backend {
+                model.backend = Some(backend.clone());
+            }
+            if let Some(ref path) = override_cfg.path {
+                model.path = path.clone();
+            }
+            if let Some(ref mmproj_path) = override_cfg.mmproj_path {
+                model.mmproj_path = (!mmproj_path.trim().is_empty()).then(|| mmproj_path.clone());
+            }
+            if let Some(ref vae_path) = override_cfg.vae_path {
+                model.vae_path = (!vae_path.trim().is_empty()).then(|| vae_path.clone());
+            }
+            if let Some(ref encoder_id) = override_cfg.encoder_model_id {
+                model.encoder_model_id =
+                    (!encoder_id.trim().is_empty()).then(|| encoder_id.clone());
+            }
+            if let Some(ref prompt_id) = override_cfg.prompt_model_id {
+                model.prompt_model_id = (!prompt_id.trim().is_empty()).then(|| prompt_id.clone());
+            }
+            if let Some(ref tier) = override_cfg.tier {
+                model.tier = tier.clone();
+            }
+            if let Some(ref capabilities) = override_cfg.capabilities {
+                model.capabilities = Some(capabilities.clone());
+            }
+            if let Some(recommended_ctx) = override_cfg.recommended_ctx {
+                model.recommended_ctx = Some(recommended_ctx);
+            }
+            if let Some(gpu_layers) = override_cfg.gpu_layers {
+                model.gpu_layers = Some(gpu_layers);
+            }
+            if let Some(kv_in_ram) = override_cfg.kv_in_ram {
+                model.kv_in_ram = Some(kv_in_ram);
+            }
+        } else if let Some(ref path) = override_cfg.path {
+            manifest.models.push(ManifestModel {
+                id: id.clone(),
+                enabled: override_cfg.enabled.unwrap_or(true),
+                backend: override_cfg.backend.clone(),
+                path: path.clone(),
+                mmproj_path: override_cfg
+                    .mmproj_path
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string),
+                vae_path: override_cfg
+                    .vae_path
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string),
+                encoder_model_id: override_cfg
+                    .encoder_model_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string),
+                prompt_model_id: override_cfg
+                    .prompt_model_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string),
+                purpose: None,
+                size_mib: 0.0,
+                mmproj_size_mib: None,
+                tier: override_cfg
+                    .tier
+                    .clone()
+                    .unwrap_or_else(default_tier),
+                capabilities: override_cfg.capabilities.clone(),
+                recommended_ctx: override_cfg.recommended_ctx,
+                gpu_layers: override_cfg.gpu_layers,
+                kv_in_ram: override_cfg.kv_in_ram,
+            });
+        } else {
+            tracing::warn!(
+                "Config override references unknown model '{id}' without a 'path'; ignoring"
+            );
+        }
+    }
+
+    if let Some(ref enabled_allowlist) = config.enabled_models {
+        for model in &mut manifest.models {
+            if !enabled_allowlist.iter().any(|id| id == &model.id) {
+                model.enabled = false;
+            }
+        }
+    }
+    for disabled_id in &config.disabled_models {
+        if let Some(model) = manifest.models.iter_mut().find(|m| m.id == *disabled_id) {
+            model.enabled = false;
+        }
+    }
+
+    let primary_model_id = config
+        .primary_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            manifest
+                .lifecycle
+                .as_ref()
+                .and_then(|lifecycle| lifecycle.primary_model.as_deref())
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            manifest
+                .models
+                .iter()
+                .find(|model| {
+                    model.enabled && model.tier == "always_on_gpu" && model.supports("chat")
+                })
+                .map(|model| model.id.clone())
+        })
+        .or_else(|| {
+            manifest
+                .models
+                .iter()
+                .find(|model| model.enabled && model.supports("chat"))
+                .map(|model| model.id.clone())
+        })
+        .context("Configure an enabled primary chat model in models/manifest.toml or config/config.json")?;
+
+    let primary = manifest
+        .models
+        .iter()
+        .find(|model| model.id == primary_model_id)
+        .with_context(|| format!("Primary model '{primary_model_id}' is not registered"))?;
+    if !primary.enabled || !primary.supports("chat") {
+        bail!(
+            "Primary model '{primary_model_id}' must be enabled and support the 'chat' capability"
+        );
+    }
+    if !matches!(
+        primary.backend.as_deref().unwrap_or("llama"),
+        "llama" | "llama_ocr2"
+    ) {
+        bail!(
+            "Primary model '{primary_model_id}' must use a chat-capable llama backend"
+        );
+    }
+
+    if config.single_model_mode {
+        for model in &mut manifest.models {
+            if model.id != primary_model_id {
+                model.enabled = false;
+            }
+        }
+    }
+
+    Ok((manifest, primary_model_id))
+}
+
 impl ModelSupervisor {
     pub fn load(
         root_dir: PathBuf,
-        manifest_path: &Path,
+        config: &EngineConfig,
         hardware: HardwareProfile,
-        single_model_mode: bool,
     ) -> Result<Arc<Self>> {
-        let full_manifest = if manifest_path.is_absolute() {
-            manifest_path.to_path_buf()
-        } else {
-            root_dir.join(manifest_path)
-        };
-        let raw = std::fs::read_to_string(&full_manifest)
-            .with_context(|| format!("Failed to read {}", full_manifest.display()))?;
-        let manifest: ManifestFile = toml::from_str(&raw)?;
+        let (manifest, primary_model_id) = load_effective_manifest(&root_dir, config)?;
+        let single_model_mode = config.single_model_mode;
 
         let mut init_warnings = Vec::new();
         for m in &manifest.models {
+            if !m.enabled {
+                continue;
+            }
+            let main_path = resolve_under_root(&root_dir, &m.path);
+            if !main_path.is_file() {
+                continue;
+            }
             if matches!(
                 m.backend.as_deref().unwrap_or("llama"),
                 "llama" | "llama_ocr2"
             ) && (m.tier == "always_on_gpu" || m.tier == "on_demand")
             {
+                let (size_mib, mmproj_mib) = effective_model_sizes(&root_dir, m);
                 let fit = hardware.assess_model_fit(
                     &m.id,
-                    m.size_mib,
-                    m.mmproj_size_mib.unwrap_or(0.0),
+                    size_mib,
+                    mmproj_mib,
                     single_model_mode,
                 );
                 if let Some(w) = fit.warning {
@@ -149,8 +391,9 @@ impl ModelSupervisor {
             manifest,
             hardware,
             single_model_mode,
+            primary_model_id,
             primary_port: 18081,
-            operation_gate: tokio::sync::Mutex::new(()),
+            operation_gate: Arc::new(tokio::sync::Mutex::new(())),
             http: Client::builder()
                 .tcp_nodelay(true)
                 .pool_max_idle_per_host(0)
@@ -169,24 +412,126 @@ impl ModelSupervisor {
     }
 
     pub fn primary_model_id(&self) -> String {
-        self.manifest
-            .lifecycle
-            .as_ref()
-            .and_then(|l| l.primary_model.clone())
-            .unwrap_or_else(|| "qwen3_vl_4b_primary".to_string())
+        self.primary_model_id.clone()
+    }
+
+    pub fn is_model_enabled(&self, model: &ManifestModel) -> bool {
+        model.enabled
     }
 
     pub fn find_model(&self, id: &str) -> Option<&ManifestModel> {
-        self.manifest.models.iter().find(|m| m.id == id)
+        self.manifest
+            .models
+            .iter()
+            .find(|model| model.id == id && model.enabled)
+    }
+
+    pub fn model_assets_exist(&self, model: &ManifestModel) -> bool {
+        let main_path = self.resolve_rel_path(&model.path);
+        if !main_path.is_file()
+            || model
+                .mmproj_path
+                .as_deref()
+                .is_some_and(|path| !self.resolve_rel_path(path).is_file())
+            || model
+                .vae_path
+                .as_deref()
+                .is_some_and(|path| !self.resolve_rel_path(path).is_file())
+        {
+            return false;
+        }
+        if model.backend.as_deref() == Some("stable_diffusion")
+            && (model.vae_path.is_none() || model.encoder_model_id.is_none())
+        {
+            return false;
+        }
+        if let Some(encoder_id) = model.encoder_model_id.as_deref() {
+            let Some(encoder) = self.find_model(encoder_id) else {
+                return false;
+            };
+            if !self.resolve_rel_path(&encoder.path).is_file()
+                || encoder
+                    .mmproj_path
+                    .as_deref()
+                    .is_some_and(|path| !self.resolve_rel_path(path).is_file())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn model_is_available(&self, model: &ManifestModel) -> bool {
+        model.enabled && self.model_assets_exist(model) && self.runtime_backend_ready(model)
+    }
+
+    pub fn available_models(&self) -> impl Iterator<Item = &ManifestModel> {
+        self.manifest
+            .models
+            .iter()
+            .filter(|model| self.model_is_available(model))
+    }
+
+    pub fn find_available_model(&self, id: &str) -> Option<&ManifestModel> {
+        self.available_models().find(|model| model.id == id)
+    }
+
+    pub fn explain_unavailable_model(&self, id: &str) -> String {
+        let Some(model) = self.manifest.models.iter().find(|model| model.id == id) else {
+            return format!("Unknown model id '{id}'");
+        };
+        if !model.enabled {
+            return format!("Model '{id}' is disabled in configuration");
+        }
+        if !self.model_assets_exist(model) {
+            return format!("Model '{id}' is unavailable because required model files are missing");
+        }
+        if !self.runtime_backend_ready(model) {
+            return format!(
+                "Model '{id}' is unavailable because backend '{}' runtime is not ready",
+                model.backend.as_deref().unwrap_or("llama")
+            );
+        }
+        format!("Model '{id}' is unavailable")
+    }
+
+    pub fn default_model_for_capability(&self, capability: &str) -> Result<String> {
+        if let Some(primary) = self.find_available_model(&self.primary_model_id)
+            && primary.supports(capability)
+        {
+            return Ok(primary.id.clone());
+        }
+        if let Some(model) = self
+            .available_models()
+            .find(|model| model.supports(capability))
+        {
+            return Ok(model.id.clone());
+        }
+        let matching = self
+            .manifest
+            .models
+            .iter()
+            .filter(|model| model.supports(capability))
+            .collect::<Vec<_>>();
+        if matching.is_empty() {
+            bail!("No model configured with capability '{capability}'");
+        }
+        let enabled = matching
+            .iter()
+            .filter(|model| model.enabled)
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>();
+        if enabled.is_empty() {
+            bail!("Capability '{capability}' is disabled in configuration");
+        }
+        bail!(
+            "Model '{}' supporting '{capability}' is unavailable (missing model files or runtime)",
+            enabled.join(", ")
+        );
     }
 
     fn resolve_rel_path(&self, rel: &str) -> PathBuf {
-        let p = PathBuf::from(rel);
-        if p.is_absolute() {
-            p
-        } else {
-            self.root_dir.join(p)
-        }
+        resolve_under_root(&self.root_dir, rel)
     }
 
     pub fn llama_server_bin(&self) -> PathBuf {
@@ -333,8 +678,8 @@ impl ModelSupervisor {
         }
 
         let model = self
-            .find_model(&target_id)
-            .with_context(|| format!("Unknown model id '{target_id}'"))?
+            .find_available_model(&target_id)
+            .with_context(|| self.explain_unavailable_model(&target_id))?
             .clone();
 
         // Evict previous GPU model before measuring live free VRAM so swapped models don't collide on CUDA memory.
@@ -370,10 +715,11 @@ impl ModelSupervisor {
         live_free: Option<u64>,
         force_cpu_only: bool,
     ) -> Result<(ManagedChild, u32, i32, bool, bool)> {
+        let (size_mib, mmproj_mib) = effective_model_sizes(&self.root_dir, model);
         let fit = self.hardware.assess_model_fit_with_vram(
             &model.id,
-            model.size_mib,
-            model.mmproj_size_mib.unwrap_or(0.0),
+            size_mib,
+            mmproj_mib,
             self.single_model_mode,
             live_free,
             force_cpu_only,
@@ -392,10 +738,18 @@ impl ModelSupervisor {
         }
 
         let model_path = self.resolve_rel_path(&model.path);
-        let mm_path = model
-            .mmproj_path
-            .as_ref()
-            .map(|p| self.resolve_rel_path(p).display().to_string());
+        if !model_path.is_file() {
+            bail!("Model file not found at {}", model_path.display());
+        }
+        let mm_path = if let Some(p) = model.mmproj_path.as_ref() {
+            let resolved = self.resolve_rel_path(p);
+            if !resolved.is_file() {
+                bail!("Multimodal projector file not found at {}", resolved.display());
+            }
+            Some(resolved.display().to_string())
+        } else {
+            None
+        };
 
         let (ctx, ngl, nkvo, cpu_only) = if gaming_now || force_cpu_only || fit.cpu_only {
             let model_ctx = model.recommended_ctx.unwrap_or(fit.recommended_ctx);
@@ -412,9 +766,11 @@ impl ModelSupervisor {
                 (Some(m_ngl), _) => m_ngl,
                 (None, f_ngl) => f_ngl,
             };
-            let safe_nkvo = model.kv_in_ram.unwrap_or(fit.use_nkvo) || fit.use_nkvo;
+            let safe_nkvo = model.kv_in_ram.unwrap_or(fit.use_nkvo)
+                || fit.use_nkvo
+                || model_ctx > self.hardware.prefer_kv_in_ram_above_ctx;
             (
-                fit.recommended_ctx.min(model_ctx),
+                model_ctx,
                 safe_ngl,
                 safe_nkvo,
                 fit.cpu_only,
@@ -679,32 +1035,16 @@ impl ModelSupervisor {
         }
     }
 
-    async fn run_ephemeral_chat_completion(
-        &self,
-        model_id: &str,
-        messages: Vec<Value>,
-        temperature: f32,
-        max_tokens: u32,
-    ) -> Result<Value> {
-        struct DropKill(Option<ManagedChild>);
-        impl Drop for DropKill {
-            fn drop(&mut self) {
-                if let Some(mut mc) = self.0.take() {
-                    let _ = mc.child.kill();
-                    let _ = mc.child.wait();
-                }
-            }
-        }
-
+    async fn spawn_ephemeral_server(&self, model_id: &str) -> Result<(u16, EphemeralServerHandle)> {
         let model = self
-            .find_model(model_id)
-            .with_context(|| format!("Unknown model id '{model_id}'"))?
+            .find_available_model(model_id)
+            .with_context(|| self.explain_unavailable_model(model_id))?
             .clone();
         let ephemeral_port = self.primary_port + 10;
         let live_free = current_free_vram_mib().or(Some(0));
         let (mc, _ctx, _ngl, _nkvo, _cpu_only) =
             self.spawn_llama_on_port(&model, ephemeral_port, true, live_free, false)?;
-        let mut handle = DropKill(Some(mc));
+        let mut handle = EphemeralServerHandle(Some(mc));
         if let Err(first_err) = self.wait_server_ready(ephemeral_port, 90).await {
             tracing::warn!(
                 "Ephemeral GPU/hybrid consult failed ({first_err}); retrying CPU/RAM offload"
@@ -712,9 +1052,20 @@ impl ModelSupervisor {
             drop(handle);
             let (mc2, ..) =
                 self.spawn_llama_on_port(&model, ephemeral_port, true, live_free, true)?;
-            handle = DropKill(Some(mc2));
+            handle = EphemeralServerHandle(Some(mc2));
             self.wait_server_ready(ephemeral_port, 120).await?;
         }
+        Ok((ephemeral_port, handle))
+    }
+
+    async fn run_ephemeral_chat_completion(
+        &self,
+        model_id: &str,
+        messages: Vec<Value>,
+        temperature: f32,
+        max_tokens: u32,
+    ) -> Result<Value> {
+        let (ephemeral_port, handle) = self.spawn_ephemeral_server(model_id).await?;
         let res = self
             .post_chat_completions(ephemeral_port, model_id, messages, temperature, max_tokens)
             .await;
@@ -759,6 +1110,106 @@ impl ModelSupervisor {
         Ok(body)
     }
 
+    async fn ensure_model_ready_on_port(
+        &self,
+        model_id: &str,
+    ) -> Result<(u16, Option<EphemeralServerHandle>)> {
+        if model_id != self.primary_model_id()
+            && !self.single_model_mode
+            && self.gpu_proc.lock().unwrap().is_none()
+            && is_local_port_alive(self.primary_port)
+        {
+            let (ephemeral_port, handle) = self.spawn_ephemeral_server(model_id).await?;
+            return Ok((ephemeral_port, Some(handle)));
+        }
+
+        self.ensure_gpu_model(model_id)?;
+        if let Err(first_err) = self.wait_server_ready(self.primary_port, 60).await {
+            tracing::warn!(
+                "GPU model '{model_id}' startup failed ({first_err}); retrying CPU/RAM offload (-dev none -ngl 0)"
+            );
+            self.ensure_gpu_model_with_offload(model_id, true)?;
+            self.wait_server_ready(self.primary_port, 90).await?;
+        }
+        Ok((self.primary_port, None))
+    }
+
+    /// Serves an OpenAI `/v1/chat/completions` request (streaming or JSON) while holding
+    /// the serialized operation gate, active inference guard, and any ephemeral child handle.
+    pub async fn openai_chat_completions(
+        self: &Arc<Self>,
+        model_id: &str,
+        mut payload: Value,
+    ) -> Result<OpenAiChatResponse> {
+        let gate = Arc::clone(&self.operation_gate).lock_owned().await;
+        let inference = OwnedInferenceGuard::new(Arc::clone(self));
+        let (port, ephemeral) = self.ensure_model_ready_on_port(model_id).await?;
+        let is_stream = payload
+            .get("stream")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        payload["model"] = json!(model_id);
+        let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+
+        let resp = match self.http.post(&url).json(&payload).send().await {
+            Ok(resp) if resp.status().is_success() => resp,
+            Ok(resp) if ephemeral.is_none() && resp.status().is_server_error() => {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                tracing::warn!(
+                    "OpenAI inference on '{model_id}' returned {status} ({body}); retrying CPU/RAM offload"
+                );
+                self.ensure_gpu_model_with_offload(model_id, true)?;
+                self.wait_server_ready(self.primary_port, 90).await?;
+                self.http.post(&url).json(&payload).send().await?
+            }
+            Ok(resp) if resp.status().is_client_error() => {
+                let status = resp.status().as_u16();
+                let raw = resp.text().await.unwrap_or_default();
+                return Ok(OpenAiChatResponse::UpstreamError {
+                    status,
+                    body: normalize_llama_error_body(&raw),
+                });
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                bail!("Inference error ({status}): {body}");
+            }
+            Err(err) if ephemeral.is_none() => {
+                tracing::warn!(
+                    "OpenAI inference request on '{model_id}' failed ({err}); retrying CPU/RAM offload"
+                );
+                self.ensure_gpu_model_with_offload(model_id, true)?;
+                self.wait_server_ready(self.primary_port, 90).await?;
+                self.http.post(&url).json(&payload).send().await?
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("Inference error ({status}): {body}");
+        }
+
+        let lease = OwnedChatLease {
+            _gate: gate,
+            _inference: inference,
+            _ephemeral: ephemeral,
+        };
+        if is_stream {
+            Ok(OpenAiChatResponse::Stream {
+                response: resp,
+                lease,
+            })
+        } else {
+            let mut body: Value = resp.json().await?;
+            body["model"] = json!(model_id);
+            Ok(OpenAiChatResponse::Json(body))
+        }
+    }
+
     async fn post_embeddings(&self, port: u16, inputs: &[String]) -> Result<Value> {
         let url = format!("http://127.0.0.1:{port}/v1/embeddings");
         let resp = self
@@ -775,18 +1226,15 @@ impl ModelSupervisor {
         Ok(body)
     }
 
-    pub async fn embed_texts(&self, model_id: &str, inputs: &[String]) -> Result<Value> {
+    async fn embed_raw(&self, model_id: &str, inputs: &[String]) -> Result<Value> {
         let _operation = self.operation_gate.lock().await;
         self.active_inference_count.fetch_add(1, Ordering::SeqCst);
         let _guard = InferenceGuard(self);
         let model = self
-            .find_model(model_id)
-            .with_context(|| format!("Unknown model id '{model_id}'"))?;
+            .find_available_model(model_id)
+            .with_context(|| self.explain_unavailable_model(model_id))?;
         if model.backend.as_deref().unwrap_or("llama") != "llama"
-            || !model
-                .capabilities
-                .as_ref()
-                .is_some_and(|caps| caps.iter().any(|c| c == "embeddings"))
+            || !model.supports("embeddings")
         {
             bail!("Model '{model_id}' is not configured for embeddings");
         }
@@ -797,15 +1245,25 @@ impl ModelSupervisor {
             self.ensure_gpu_model_with_offload(model_id, true)?;
             self.wait_server_ready(self.primary_port, 90).await?;
         }
-        let body = match self.post_embeddings(self.primary_port, inputs).await {
-            Ok(body) => body,
+        match self.post_embeddings(self.primary_port, inputs).await {
+            Ok(body) => Ok(body),
             Err(first_err) => {
                 tracing::warn!("Embedding request failed ({first_err}); retrying on CPU/RAM");
                 self.ensure_gpu_model_with_offload(model_id, true)?;
                 self.wait_server_ready(self.primary_port, 90).await?;
-                self.post_embeddings(self.primary_port, inputs).await?
+                self.post_embeddings(self.primary_port, inputs).await
             }
-        };
+        }
+    }
+
+    pub async fn openai_embeddings(&self, model_id: &str, inputs: &[String]) -> Result<Value> {
+        let mut body = self.embed_raw(model_id, inputs).await?;
+        body["model"] = json!(model_id);
+        Ok(body)
+    }
+
+    pub async fn embed_texts(&self, model_id: &str, inputs: &[String]) -> Result<Value> {
+        let body = self.embed_raw(model_id, inputs).await?;
         let vectors = body
             .get("data")
             .and_then(Value::as_array)
@@ -841,8 +1299,8 @@ impl ModelSupervisor {
         self.active_inference_count.fetch_add(1, Ordering::SeqCst);
         let _guard = InferenceGuard(self);
         let model = self
-            .find_model(model_id)
-            .with_context(|| format!("Unknown model id '{model_id}'"))?
+            .find_available_model(model_id)
+            .with_context(|| self.explain_unavailable_model(model_id))?
             .clone();
         if model.backend.as_deref() != Some("stable_diffusion") {
             bail!("Model '{model_id}' is not configured for image generation");
@@ -853,57 +1311,57 @@ impl ModelSupervisor {
             .context("Image model has no text encoder configured")?;
         let encoder = self
             .find_model(encoder_id)
-            .with_context(|| format!("Image encoder '{encoder_id}' is not configured"))?;
+            .with_context(|| self.explain_unavailable_model(encoder_id))?;
         let mut final_prompt = prompt.trim().to_string();
         let mut model_chain = Vec::new();
         if enhance_prompt {
             if let Some(prompt_model_id) = model.prompt_model_id.as_deref() {
-                let prompt_model = self.find_model(prompt_model_id).with_context(|| {
-                    format!("Prompt model '{prompt_model_id}' is not configured")
-                })?;
-                if prompt_model
-                    .capabilities
-                    .as_ref()
-                    .is_some_and(|caps| caps.iter().any(|cap| cap == "chat"))
-                {
-                    tracing::info!(
-                        "Chaining image request through prompt model '{prompt_model_id}' then '{model_id}'"
-                    );
-                    let planning_messages = vec![
-                        json!({
-                            "role":"system",
-                            "content":"Turn the user's image idea into one concise, vivid image-generation prompt for FLUX. Preserve the requested subject, action, setting, and style. Add useful composition, lighting, color, and detail. Return only the prompt, with no explanation, preamble, markdown, or analysis. Do not add text or lettering unless requested."
-                        }),
-                        json!({"role":"user", "content":prompt}),
-                    ];
-                    match self
-                        .chat_completion_raw(Some(prompt_model_id), planning_messages, 0.5, 384)
-                        .await
-                    {
-                        Ok(response) => {
-                            if let Some(refined) = response
-                                .pointer("/choices/0/message/content")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|text| !text.is_empty())
-                            {
-                                final_prompt = refined.to_string();
-                                model_chain.push(prompt_model_id.to_string());
-                            } else {
+                if let Some(prompt_model) = self.find_available_model(prompt_model_id) {
+                    if prompt_model.supports("chat") {
+                        tracing::info!(
+                            "Chaining image request through prompt model '{prompt_model_id}' then '{model_id}'"
+                        );
+                        let planning_messages = vec![
+                            json!({
+                                "role":"system",
+                                "content":"Turn the user's image idea into one concise, vivid image-generation prompt for FLUX. Preserve the requested subject, action, setting, and style. Add useful composition, lighting, color, and detail. Return only the prompt, with no explanation, preamble, markdown, or analysis. Do not add text or lettering unless requested."
+                            }),
+                            json!({"role":"user", "content":prompt}),
+                        ];
+                        match self
+                            .chat_completion_raw(Some(prompt_model_id), planning_messages, 0.5, 384)
+                            .await
+                        {
+                            Ok(response) => {
+                                if let Some(refined) = response
+                                    .pointer("/choices/0/message/content")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|text| !text.is_empty())
+                                {
+                                    final_prompt = refined.to_string();
+                                    model_chain.push(prompt_model_id.to_string());
+                                } else {
+                                    tracing::warn!(
+                                        "Prompt model '{prompt_model_id}' returned an empty prompt; using the original request"
+                                    );
+                                }
+                            }
+                            Err(error) => {
                                 tracing::warn!(
-                                    "Prompt model '{prompt_model_id}' returned an empty prompt; using the original request"
+                                    "Prompt model '{prompt_model_id}' failed ({error}); using the original request"
                                 );
                             }
                         }
-                        Err(error) => {
-                            tracing::warn!(
-                                "Prompt model '{prompt_model_id}' failed ({error}); using the original request"
-                            );
-                        }
+                    } else {
+                        tracing::warn!(
+                            "Configured prompt model '{prompt_model_id}' has no chat capability; using the original request"
+                        );
                     }
                 } else {
                     tracing::warn!(
-                        "Configured prompt model '{prompt_model_id}' has no chat capability; using the original request"
+                        "{}; using the original image prompt directly",
+                        self.explain_unavailable_model(prompt_model_id)
                     );
                 }
             }
@@ -1020,8 +1478,8 @@ impl ModelSupervisor {
         self.active_inference_count.fetch_add(1, Ordering::SeqCst);
         let _guard = InferenceGuard(self);
         let model = self
-            .find_model(model_id)
-            .with_context(|| format!("Unknown model id '{model_id}'"))?;
+            .find_available_model(model_id)
+            .with_context(|| self.explain_unavailable_model(model_id))?;
         if model.backend.as_deref() != Some("onnx") {
             bail!("Model '{model_id}' is not configured for ONNX inference");
         }
@@ -1089,6 +1547,55 @@ impl Drop for ModelSupervisor {
     }
 }
 
+fn normalize_llama_error_body(raw: &str) -> Value {
+    if let Ok(mut parsed) = serde_json::from_str::<Value>(raw) {
+        if parsed.pointer("/error/type").and_then(Value::as_str)
+            == Some("exceed_context_size_error")
+            && let Some(err_obj) = parsed.get_mut("error").and_then(Value::as_object_mut)
+        {
+            err_obj.insert("code".to_string(), json!("context_length_exceeded"));
+        }
+        if parsed.get("error").is_some() {
+            return parsed;
+        }
+    }
+    json!({
+        "error": {
+            "message": raw,
+            "type": "invalid_request_error",
+        }
+    })
+}
+
+fn resolve_under_root(root_dir: &Path, rel: &str) -> PathBuf {
+    let p = PathBuf::from(rel);
+    if p.is_absolute() {
+        p
+    } else {
+        root_dir.join(p)
+    }
+}
+
+fn file_size_mib(path: &Path) -> f64 {
+    std::fs::metadata(path)
+        .map(|meta| meta.len() as f64 / (1024.0 * 1024.0))
+        .unwrap_or(0.0)
+}
+
+fn effective_model_sizes(root_dir: &Path, model: &ManifestModel) -> (f64, f64) {
+    let size_mib = if model.size_mib > 0.0 {
+        model.size_mib
+    } else {
+        file_size_mib(&resolve_under_root(root_dir, &model.path))
+    };
+    let mmproj_mib = match (model.mmproj_size_mib, model.mmproj_path.as_deref()) {
+        (Some(sz), _) if sz > 0.0 => sz,
+        (_, Some(path)) => file_size_mib(&resolve_under_root(root_dir, path)),
+        _ => 0.0,
+    };
+    (size_mib, mmproj_mib)
+}
+
 fn truncate(value: &str, max_chars: usize) -> String {
     let mut chars = value.chars();
     let prefix = chars.by_ref().take(max_chars).collect::<String>();
@@ -1096,5 +1603,256 @@ fn truncate(value: &str, max_chars: usize) -> String {
         format!("{prefix}…")
     } else {
         prefix
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use crate::hardware::{AllocationMode, HardwareProfile};
+    use std::sync::atomic::AtomicUsize;
+
+    static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    pub struct TempRoot {
+        pub path: PathBuf,
+    }
+
+    impl TempRoot {
+        pub fn new(prefix: &str) -> Self {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "aieco-{prefix}-{}-{seq}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        pub fn touch(&self, rel: &str) {
+            let full = self.path.join(rel);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(full, b"stub").unwrap();
+        }
+
+        pub fn write(&self, rel: &str, content: &str) {
+            let full = self.path.join(rel);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(full, content).unwrap();
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    pub fn dummy_hardware() -> HardwareProfile {
+        HardwareProfile {
+            probed_at: "2026-01-01T00:00:00Z".to_string(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            cpu_brand: "Test CPU".to_string(),
+            physical_cores: 4,
+            logical_threads: 8,
+            optimal_threads: 4,
+            ram_total_mib: 32768,
+            ram_available_mib: 16384,
+            memlock_limit_kib: None,
+            load_mode: "none".to_string(),
+            gpus: Vec::new(),
+            total_vram_mib: 0,
+            allocation_mode: AllocationMode::CpuOnly,
+            max_concurrent_gpu_models: 0,
+            tensor_split: None,
+            prefer_kv_in_ram_above_ctx: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{TempRoot, dummy_hardware};
+    use super::*;
+    use crate::config::ModelConfigOverride;
+
+    #[test]
+    fn minimal_manifest_requires_primary_only() {
+        let root = TempRoot::new("minimal");
+        root.touch("runtimes/llama.cpp/llama-b13171/llama-server");
+        root.touch("models/only_primary.gguf");
+        root.write(
+            "models/manifest.toml",
+            r#"
+[[models]]
+id = "custom_primary"
+path = "models/only_primary.gguf"
+capabilities = ["chat"]
+"#,
+        );
+
+        let config = EngineConfig::default();
+        let supervisor =
+            ModelSupervisor::load(root.path.clone(), &config, dummy_hardware()).unwrap();
+        assert_eq!(supervisor.primary_model_id(), "custom_primary");
+        let available = supervisor
+            .available_models()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(available, vec!["custom_primary"]);
+        assert_eq!(
+            supervisor.default_model_for_capability("chat").unwrap(),
+            "custom_primary"
+        );
+        for cap in [
+            "vision",
+            "ocr",
+            "embeddings",
+            "image_generation",
+            "segmentation",
+            "visual_features",
+        ] {
+            assert!(supervisor.default_model_for_capability(cap).is_err());
+        }
+    }
+
+    #[test]
+    fn config_can_disable_change_and_enforce_single_model_mode() {
+        let root = TempRoot::new("config-overrides");
+        root.touch("runtimes/llama.cpp/llama-b13171/llama-server");
+        root.touch("runtimes/llama.cpp/llama-ocr2/bin/llama-server");
+        root.touch("runtimes/onnxruntime/lib/libonnxruntime.so");
+        root.touch("models/chat_a.gguf");
+        root.touch("models/chat_b.gguf");
+        root.touch("models/chat_b_alt.gguf");
+        root.touch("models/think.gguf");
+        root.touch("models/ocr.gguf");
+        root.touch("models/embed.gguf");
+        root.touch("models/seg.onnx");
+        root.write(
+            "models/manifest.toml",
+            r#"
+[lifecycle]
+primary_model = "chat_a"
+
+[[models]]
+id = "chat_a"
+path = "models/chat_a.gguf"
+tier = "always_on_gpu"
+capabilities = ["chat"]
+
+[[models]]
+id = "chat_b"
+path = "models/chat_b.gguf"
+capabilities = ["chat", "vision"]
+
+[[models]]
+id = "think_m"
+path = "models/think.gguf"
+capabilities = ["chat", "thinking"]
+
+[[models]]
+id = "ocr_m"
+backend = "llama_ocr2"
+path = "models/ocr.gguf"
+capabilities = ["ocr", "vision"]
+
+[[models]]
+id = "embed_m"
+path = "models/embed.gguf"
+capabilities = ["embeddings"]
+
+[[models]]
+id = "seg_m"
+backend = "onnx"
+path = "models/seg.onnx"
+capabilities = ["segmentation"]
+"#,
+        );
+
+        let mut config = EngineConfig::default();
+        config.primary_model = Some("chat_b".to_string());
+        config.disabled_models = vec!["ocr_m".to_string(), "seg_m".to_string()];
+        config.models.insert(
+            "think_m".to_string(),
+            ModelConfigOverride {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        );
+        config.models.insert(
+            "chat_b".to_string(),
+            ModelConfigOverride {
+                path: Some("models/chat_b_alt.gguf".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let supervisor =
+            ModelSupervisor::load(root.path.clone(), &config, dummy_hardware()).unwrap();
+        assert_eq!(supervisor.primary_model_id(), "chat_b");
+        assert_eq!(
+            supervisor.find_available_model("chat_b").unwrap().path,
+            "models/chat_b_alt.gguf"
+        );
+        let available = supervisor
+            .available_models()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(available, vec!["chat_a", "chat_b", "embed_m"]);
+        assert!(supervisor.find_available_model("ocr_m").is_none());
+        assert!(supervisor.find_available_model("think_m").is_none());
+        assert!(supervisor.find_available_model("seg_m").is_none());
+        assert!(
+            supervisor
+                .explain_unavailable_model("ocr_m")
+                .contains("disabled")
+        );
+
+        config.single_model_mode = true;
+        let single = ModelSupervisor::load(root.path.clone(), &config, dummy_hardware()).unwrap();
+        let single_available = single
+            .available_models()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(single_available, vec!["chat_b"]);
+        assert!(single.default_model_for_capability("embeddings").is_err());
+    }
+
+    #[test]
+    fn disabled_or_non_chat_primary_is_rejected() {
+        let root = TempRoot::new("bad-primary");
+        root.touch("runtimes/llama.cpp/llama-b13171/llama-server");
+        root.touch("models/primary.gguf");
+        root.touch("models/embed.gguf");
+        root.write(
+            "models/manifest.toml",
+            r#"
+[lifecycle]
+primary_model = "primary"
+
+[[models]]
+id = "primary"
+enabled = false
+path = "models/primary.gguf"
+capabilities = ["chat"]
+
+[[models]]
+id = "embed"
+path = "models/embed.gguf"
+capabilities = ["embeddings"]
+"#,
+        );
+
+        let mut config = EngineConfig::default();
+        assert!(ModelSupervisor::load(root.path.clone(), &config, dummy_hardware()).is_err());
+
+        config.primary_model = Some("embed".to_string());
+        assert!(ModelSupervisor::load(root.path.clone(), &config, dummy_hardware()).is_err());
     }
 }

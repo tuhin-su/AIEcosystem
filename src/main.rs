@@ -13,7 +13,7 @@ use config::{EngineConfig, resolve_engine_home};
 use hardware::HardwareProfile;
 use runtime::ModelSupervisor;
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -55,9 +55,16 @@ enum Commands {
         /// Optional output directory for the built llama-server and libraries.
         #[arg(long)]
         output: Option<PathBuf>,
+        /// Skip building unless an enabled model in config/manifest uses the llama_ocr2 backend.
+        #[arg(long)]
+        if_needed: bool,
     },
     /// Download and prepare the pinned native ONNX Runtime shared library.
-    PrepareOnnxRuntime,
+    PrepareOnnxRuntime {
+        /// Skip preparation unless an enabled model in config/manifest uses the onnx backend.
+        #[arg(long)]
+        if_needed: bool,
+    },
     /// Write the installed service configuration while preserving user settings.
     PrepareInstall {
         #[arg(long)]
@@ -90,14 +97,26 @@ async fn main() -> Result<()> {
     });
     let setup_home = resolve_engine_home(cli.home.as_deref());
     match &command {
-        Commands::BuildOcrRuntime { output } => {
+        Commands::BuildOcrRuntime { output, if_needed } => {
+            if *if_needed
+                && !backend_enabled_in_config(&setup_home, cli.config.as_deref(), "llama_ocr2")?
+            {
+                println!("No enabled OCR model configured; skipping OCR runtime build.");
+                return Ok(());
+            }
             let output = output
                 .clone()
                 .unwrap_or_else(|| setup_home.join("runtimes/llama.cpp/llama-ocr2"));
             setup::build_ocr_runtime(&output, &setup_home.join("target/ocr2-runtime")).await?;
             return Ok(());
         }
-        Commands::PrepareOnnxRuntime => {
+        Commands::PrepareOnnxRuntime { if_needed } => {
+            if *if_needed
+                && !backend_enabled_in_config(&setup_home, cli.config.as_deref(), "onnx")?
+            {
+                println!("No enabled ONNX model configured; skipping ONNX Runtime setup.");
+                return Ok(());
+            }
             setup::prepare_onnx_runtime(&setup_home).await?;
             return Ok(());
         }
@@ -118,22 +137,13 @@ async fn main() -> Result<()> {
         _ => {}
     }
     let home = resolve_engine_home(cli.home.as_deref());
-    let config_path = match cli.config {
-        Some(path) if path.is_absolute() => path,
-        Some(path) => std::env::current_dir()?.join(path),
-        None => home.join("config/config.json"),
-    };
+    let config_path = resolve_config_path(&home, cli.config.as_deref())?;
     let mut config = EngineConfig::load_or_init(&config_path)?;
     config.resolve_paths(&home);
     config.ensure_dirs()?;
     let hardware =
         HardwareProfile::load_or_probe(&config.hardware_profile_path, cli.hardware_update)?;
-    let supervisor = ModelSupervisor::load(
-        home.clone(),
-        &config.manifest_path,
-        hardware,
-        config.single_model_mode,
-    )?;
+    let supervisor = ModelSupervisor::load(home.clone(), &config, hardware)?;
     let mcp_token = config.load_or_create_mcp_token()?;
 
     match command {
@@ -155,10 +165,15 @@ async fn main() -> Result<()> {
                     let encoder_exists = model
                         .encoder_model_id
                         .as_ref()
-                        .and_then(|id| supervisor.find_model(id))
-                        .is_none_or(|encoder| supervisor.resolve_asset(&encoder.path).is_file());
+                        .is_none_or(|id| {
+                            supervisor
+                                .find_model(id)
+                                .is_some_and(|encoder| supervisor.resolve_asset(&encoder.path).is_file())
+                        });
                     json!({
                         "id":model.id,
+                        "enabled":supervisor.is_model_enabled(model),
+                        "available":supervisor.model_is_available(model),
                         "backend":model.backend.as_deref().unwrap_or("llama"),
                         "capabilities":model.capabilities,
                         "path":path,
@@ -175,6 +190,7 @@ async fn main() -> Result<()> {
                 serde_json::to_string_pretty(&serde_json::json!({
                     "service": "aiecosystem-brain",
                     "primary_model": supervisor.primary_model_id(),
+                    "single_model_mode": config.single_model_mode,
                     "runtime": supervisor.status(),
                     "mcp": {
                         "enabled": config.mcp.enabled,
@@ -240,13 +256,32 @@ async fn main() -> Result<()> {
             supervisor.shutdown_all();
         }
         Commands::BuildOcrRuntime { .. }
-        | Commands::PrepareOnnxRuntime
+        | Commands::PrepareOnnxRuntime { .. }
         | Commands::PrepareInstall { .. }
         | Commands::WriteServiceUnit { .. } => {
             unreachable!("setup commands return before loading the model engine")
         }
     }
     Ok(())
+}
+
+fn resolve_config_path(home: &Path, explicit: Option<&Path>) -> Result<PathBuf> {
+    Ok(match explicit {
+        Some(path) if path.is_absolute() => path.to_path_buf(),
+        Some(path) => std::env::current_dir()?.join(path),
+        None => home.join("config/config.json"),
+    })
+}
+
+fn backend_enabled_in_config(home: &Path, explicit_config: Option<&Path>, backend: &str) -> Result<bool> {
+    let config_path = resolve_config_path(home, explicit_config)?;
+    let mut config = EngineConfig::load_existing_or_default(&config_path)?;
+    config.resolve_paths(home);
+    let (manifest, _) = runtime::load_effective_manifest(home, &config)?;
+    Ok(manifest
+        .models
+        .iter()
+        .any(|model| model.enabled && model.backend.as_deref().unwrap_or("llama") == backend))
 }
 
 async fn shutdown_signal() {

@@ -4,9 +4,9 @@
 //! the C++ compiler are invoked as native build tools for the upstream C++
 //! runtimes; no shell or Python setup scripts are required.
 
+use crate::config::EngineConfig;
 use anyhow::{Context, Result, bail};
 use reqwest::Client;
-use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, OpenOptions},
@@ -31,29 +31,15 @@ pub fn prepare_install(source: &Path, install_home: &Path) -> Result<()> {
         .context("Install config has no parent directory")?;
     fs::create_dir_all(parent)?;
 
-    let previous: Value = fs::read(&config_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_else(|| json!({}));
-    let old_values = previous
-        .get("mcp")
-        .and_then(Value::as_object)
-        .or_else(|| previous.get("communicator").and_then(Value::as_object));
-    let bind = old_values
-        .and_then(|values| values.get("http_bind"))
-        .and_then(Value::as_str)
-        .unwrap_or("127.0.0.1:7878");
-    let config = json!({
-        "mcp": {
-            "enabled": true,
-            "http_bind": bind,
-            "token_file": source.join("data/mcp-token"),
-        },
-        "data_dir": source.join("data"),
-        "manifest_path": install_home.join("models/manifest.toml"),
-        "hardware_profile_path": source.join("config/hardware_profile.toml"),
-        "single_model_mode": previous.get("single_model_mode").and_then(Value::as_bool).unwrap_or(false),
-    });
+    let mut config = EngineConfig::load_existing_or_default(&config_path).unwrap_or_default();
+    config.mcp.token_file = source.join("data/mcp-token");
+    config.data_dir = source.join("data");
+    config.manifest_path = if config.manifest_path.is_absolute() {
+        config.manifest_path
+    } else {
+        install_home.join(&config.manifest_path)
+    };
+    config.hardware_profile_path = source.join("config/hardware_profile.toml");
     let bytes = serde_json::to_vec_pretty(&config)?;
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let temporary = parent.join(format!("config.json.{}.{}", std::process::id(), nonce));
@@ -86,7 +72,7 @@ pub fn write_service_unit(install_home: &Path, unit_path: &Path) -> Result<()> {
     if !binary.is_file() {
         bail!("Installed brain binary is missing: {}", binary.display());
     }
-    let quote = |path: &Path| {
+    let quote_arg = |path: &Path| {
         let value = path
             .to_string_lossy()
             .replace('\\', "\\\\")
@@ -94,13 +80,21 @@ pub fn write_service_unit(install_home: &Path, unit_path: &Path) -> Result<()> {
             .replace('%', "%%");
         format!("\"{value}\"")
     };
+    let escape_unit_path = |path: &Path| {
+        path.to_string_lossy().replace('%', "%%")
+    };
+    let config_path = install_home.join("config/config.json");
+    let env_home = format!("AIECO_HOME={}", install_home.display())
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
     let contents = format!(
-        "[Unit]\nDescription=AIEcosystem local model brain MCP service\nAfter=default.target\n\n[Service]\nType=simple\nWorkingDirectory={}\nEnvironment=AIECO_HOME={}\nExecStart={} --home {} --config {}/config/config.json serve\nRestart=on-failure\nRestartSec=5\nNoNewPrivileges=true\nRestrictSUIDSGID=true\nProtectSystem=full\nUMask=0077\nKillMode=mixed\nTimeoutStopSec=15\n\n[Install]\nWantedBy=default.target\n",
-        quote(&install_home),
-        quote(&install_home),
-        quote(&binary),
-        quote(&install_home),
-        quote(&install_home)
+        "[Unit]\nDescription=AIEcosystem local model brain MCP service\nAfter=default.target\n\n[Service]\nType=simple\nWorkingDirectory={}\nEnvironment=\"{}\"\nExecStart={} --home {} --config {} serve\nRestart=on-failure\nRestartSec=5\nNoNewPrivileges=true\nRestrictSUIDSGID=true\nProtectSystem=full\nUMask=0077\nKillMode=mixed\nTimeoutStopSec=15\n\n[Install]\nWantedBy=default.target\n",
+        escape_unit_path(&install_home),
+        env_home,
+        quote_arg(&binary),
+        quote_arg(&install_home),
+        quote_arg(&config_path)
     );
     let parent = unit_path
         .parent()

@@ -11,7 +11,7 @@ SUDO ?= sudo
 AIECO := $(APP_HOME)/target/release/aieco
 
 .DEFAULT_GOAL := help
-.PHONY: all help check build ocr-runtime onnx-runtime clean-old install init-config install-service install-service-unit prod run stop start hardware-update status uninstall clean
+.PHONY: all help check build ocr-runtime onnx-runtime optional-runtimes clean-old install init-config install-service install-service-unit prod run stop start hardware-update status uninstall clean
 
 all: build
 
@@ -45,13 +45,17 @@ ocr-runtime: check-user build
 onnx-runtime: check-user build
 	$(AIECO) --home "$(APP_HOME)" prepare-onnx-runtime
 
+optional-runtimes: check-user build
+	$(AIECO) --home "$(APP_HOME)" build-ocr-runtime --if-needed --output "$(APP_HOME)/runtimes/llama.cpp/llama-ocr2"
+	$(AIECO) --home "$(APP_HOME)" prepare-onnx-runtime --if-needed
+
 clean-old: check-user
 	-systemctl --user disable --now aiecosystem.service 2>/dev/null || true
 	@if [ -e "$(USER_UNIT)" ] || [ -L "$(USER_UNIT)" ]; then rm -f "$(USER_UNIT)"; fi
 	-systemctl --user daemon-reload 2>/dev/null || true
 	@if [ -e "$(BIN_DIR)/aieco" ] || [ -L "$(BIN_DIR)/aieco" ]; then rm -f "$(BIN_DIR)/aieco"; fi
 
-install: build ocr-runtime onnx-runtime
+install: build optional-runtimes
 	@command -v rsync >/dev/null || { echo "rsync is required to install the brain assets." >&2; exit 1; }
 	$(SUDO) install -d -m 755 "$(OPT_HOME)"
 	$(SUDO) rsync -a --delete \
@@ -91,7 +95,7 @@ install-service: install install-service-unit
 
 prod: install-service
 
-run: build ocr-runtime onnx-runtime
+run: build optional-runtimes
 	"$(AIECO)" --home "$(APP_HOME)" serve
 
 stop: check-user

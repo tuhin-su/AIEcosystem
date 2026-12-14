@@ -1,8 +1,38 @@
 use anyhow::{Context, Result, bail};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelConfigOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mmproj_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vae_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encoder_model_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_model_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recommended_ctx: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_layers: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kv_in_ram: Option<bool>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -30,6 +60,14 @@ pub struct EngineConfig {
     pub manifest_path: PathBuf,
     pub hardware_profile_path: PathBuf,
     pub single_model_mode: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_model: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub disabled_models: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled_models: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, ModelConfigOverride>,
 }
 
 impl Default for EngineConfig {
@@ -40,30 +78,41 @@ impl Default for EngineConfig {
             manifest_path: PathBuf::from("models/manifest.toml"),
             hardware_profile_path: PathBuf::from("config/hardware_profile.toml"),
             single_model_mode: false,
+            primary_model: None,
+            disabled_models: Vec::new(),
+            enabled_models: None,
+            models: BTreeMap::new(),
         }
     }
 }
 
 impl EngineConfig {
+    pub fn load_existing_or_default(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read config at {}", path.display()))?;
+        let value: serde_json::Value = serde_json::from_str(&raw)
+            .with_context(|| format!("Invalid JSON in {}", path.display()))?;
+        // Older releases kept MCP settings under `communicator`. Ignore unrelated agent,
+        // plugins, skills, memory, and UI settings during the migration.
+        if value.get("mcp").is_none()
+            && let Some(old) = value.get("communicator")
+        {
+            let mut cfg = Self::default();
+            if let Some(bind) = old.get("http_bind").and_then(|v| v.as_str()) {
+                cfg.mcp.http_bind = bind.to_string();
+            }
+            return Ok(cfg);
+        }
+        serde_json::from_value(value)
+            .with_context(|| format!("Invalid engine config in {}", path.display()))
+    }
+
     pub fn load_or_init(path: &Path) -> Result<Self> {
         if path.exists() {
-            let raw = fs::read_to_string(path)
-                .with_context(|| format!("Failed to read config at {}", path.display()))?;
-            let value: serde_json::Value = serde_json::from_str(&raw)
-                .with_context(|| format!("Invalid JSON in {}", path.display()))?;
-            // Older releases kept MCP settings under `communicator`. Ignore unrelated agent,
-            // plugins, skills, memory, and UI settings during the migration.
-            if value.get("mcp").is_none()
-                && let Some(old) = value.get("communicator")
-            {
-                let mut cfg = Self::default();
-                if let Some(bind) = old.get("http_bind").and_then(|v| v.as_str()) {
-                    cfg.mcp.http_bind = bind.to_string();
-                }
-                return Ok(cfg);
-            }
-            return serde_json::from_value(value)
-                .with_context(|| format!("Invalid engine config in {}", path.display()));
+            return Self::load_existing_or_default(path);
         }
 
         let config = Self::default();

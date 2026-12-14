@@ -2,16 +2,13 @@
 
 AIEcosystem does not include an agent tool hub. It is an inference backend that OpenClaw can call through MCP.
 
-## MCP Endpoint
+## Endpoints
 
-- Transport: Streamable HTTP
-- URL: `http://127.0.0.1:7878/mcp`
-- Authentication: `Authorization: Bearer <token>`
-- Token file: `data/mcp-token` (mode `0600`)
-- Methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, and `tools/call`
-- Advertised tool: `brain_chat`
+- **MCP (Streamable HTTP):** `POST http://127.0.0.1:7878/mcp` (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`; advertises `brain_chat`)
+- **OpenAI-compatible Provider:** `GET /v1/models`, `POST /v1/chat/completions` (JSON and SSE `stream: true`, OpenAI tools & multimodal `image_url`), and `POST /v1/embeddings`
+- **Authentication:** `Authorization: Bearer <token>` using `data/mcp-token` (mode `0600`) or `AIECO_MCP_TOKEN`
 
-The server does not publish resources, prompts, or computer/action tools.
+The server does not publish MCP resources, prompts, or computer/action tools.
 
 ## `brain_chat` — one model brain
 

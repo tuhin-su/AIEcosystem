@@ -34,5 +34,5 @@ The installer copies all manifest models and native model runtimes, downloads th
 
 - MCP binds to `127.0.0.1:7878` by default. Configure another bind only when remote access is intentional and protected by an appropriate network boundary.
 - A generated bearer token is stored in `data/mcp-token` with mode `0600`; `AIECO_MCP_TOKEN` can provide an externally managed token instead.
-- The AIEcosystem communicator exposes only `/mcp`; it has no chat REST, web, WebSocket, or admin routes. The supervised llama.cpp child has its own loopback-only inference port for internal model requests.
+- The AIEcosystem communicator exposes `/mcp`, `/v1/models`, `/v1/chat/completions`, and `/v1/embeddings` behind Bearer auth; it has no web UI, WebSocket, or admin routes. The supervised llama.cpp child has its own loopback-only inference port for internal model requests.
 - The engine refuses to run unless its real, effective, and saved UID/GID are `1000:1000`; Linux `no_new_privs` is inherited by model processes.

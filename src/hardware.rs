@@ -208,6 +208,14 @@ impl HardwareProfile {
                     live_free_vram_mib.unwrap_or(0)
                 )
             };
+            let headroom_mib = usable_ram_mib - total_weights_mib;
+            let cpu_ctx = if headroom_mib >= 12000.0 {
+                65536
+            } else if headroom_mib >= 6000.0 {
+                32768
+            } else {
+                8192
+            };
             return ModelFitAssessment {
                 runnable: true,
                 warning: (total_weights_mib > 5000.0 || !self.gpus.is_empty()).then(|| {
@@ -217,7 +225,7 @@ impl HardwareProfile {
                 }),
                 recommended_ngl: 0,
                 use_nkvo: true,
-                recommended_ctx: 8192,
+                recommended_ctx: cpu_ctx,
                 cpu_only: true,
                 tensor_split: None,
             };

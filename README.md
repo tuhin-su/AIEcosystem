@@ -11,7 +11,7 @@ AIEcosystem does not run an assistant loop or provide chat UI, built-in tools, p
 - The manifest registers eight models and their capabilities. One inference task at a time uses the accelerator to avoid model VRAM collisions.
 - The default chat model is `qwen3_vl_4b_primary`; larger reasoning and specialist models are selected only when needed.
 - Engine-owned inference and setup logic is Rust. Model runtimes are native C++/C binaries and shared libraries; the project has no interpreter-based model worker or setup script.
-- The MCP service listens on `127.0.0.1:7878` by default and exposes only `POST /mcp`.
+- The HTTP service listens on `127.0.0.1:7878` by default and exposes `POST /mcp` (MCP `brain_chat`) plus OpenAI-compatible `GET /v1/models`, `POST /v1/chat/completions`, and `POST /v1/embeddings`.
 - The first launch creates a 256-bit bearer token at `data/mcp-token`, with owner-only file permissions.
 - The process requires `master` (UID:GID `1000:1000`) and sets Linux `no_new_privs`.
 - The engine is stateless. OpenClaw must pass relevant context in every `brain_chat` call.
@@ -42,9 +42,35 @@ journalctl --user -u aiecosystem.service -f
 
 ## Connect OpenClaw
 
-OpenClaw supports remote MCP servers over Streamable HTTP. Add this server to the OpenClaw gateway configuration, keeping the token in the gateway process environment:
+AIEcosystem can serve as both OpenClaw's **primary model provider** (OpenAI-compatible `/v1`) and its **local multi-model MCP tool** (`POST /mcp`). Keep the bearer token from `data/mcp-token` (`aieco status`) in `AIECO_MCP_TOKEN` for the OpenClaw gateway:
 
 ```js
+agents: {
+  defaults: {
+    model: {
+      primary: "aieco/qwen3_vl_4b_primary",
+    },
+  },
+},
+models: {
+  providers: {
+    aieco: {
+      baseUrl: "http://127.0.0.1:7878/v1",
+      api: "openai-completions",
+      apiKey: "${AIECO_MCP_TOKEN}",
+      models: [
+        {
+          id: "qwen3_vl_4b_primary",
+          name: "Qwen3-VL 4B Primary",
+          reasoning: false,
+          input: ["text", "image"],
+          contextWindow: 65536,
+          maxTokens: 8192,
+        },
+      ],
+    },
+  },
+},
 mcp: {
   servers: {
     aiecoBrain: {
@@ -59,7 +85,7 @@ mcp: {
 }
 ```
 
-Set `AIECO_MCP_TOKEN` for the OpenClaw gateway to the contents of the token file shown by `aieco status` (default: `data/mcp-token`). Then verify the connection with:
+Verify the MCP server with:
 
 ```bash
 openclaw mcp doctor aiecoBrain --probe
@@ -69,6 +95,6 @@ OpenClaw will discover one tool, `brain_chat`. Use `operation: "auto"` for ordin
 
 ## Configuration
 
-`config/config.json` contains only the MCP listener, state directory, model manifest, hardware profile, and single-model runtime mode. Set `mcp.enabled` to `false` to disable the listener. `mcp.http_bind` defaults to `127.0.0.1:7878`. `AIECO_MCP_TOKEN`, when set, overrides the token file.
+`config/config.json` configures the MCP listener, state directory, model manifest, hardware profile, and optional model selection overrides (`single_model_mode`, `primary_model`, `disabled_models`, `enabled_models`, and `models` overrides). Minimal installations require only one enabled primary chat model and its `llama.cpp` runtime; optional specialist models and runtimes can be disabled in config or omitted from `models/manifest.toml`. Set `mcp.enabled` to `false` to disable the listener. `mcp.http_bind` defaults to `127.0.0.1:7878`. `AIECO_MCP_TOKEN`, when set, overrides the token file.
 
-See [the operator guide](docs/GUIDE.md), [MCP reference](docs/MCP.md), and [runtime architecture](docs/ARCHITECTURE.md).
+See [the operator guide](docs/GUIDE.md), [agent backend setup](docs/AGENT_BACKEND.md), [MCP reference](docs/MCP.md), and [runtime architecture](docs/ARCHITECTURE.md).

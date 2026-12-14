@@ -15,7 +15,7 @@ Model weights are **not stored in Git**. Download them manually from their upstr
 | `cpsam_segmentation` | Image segmentation | `utils/segmentation/cpsam_fp16.onnx` | Needed for the `segment` operation |
 | `dinov2_features` | Visual feature extraction | `utils/vision_features/DINOv2.onnx` | Needed for the `visual_features` operation |
 
-The manifest includes every model entry. The primary Qwen model is the only default model; the rest are loaded for their specialist operations. Missing files leave that model unavailable until you download them.
+The manifest includes every model entry, and only the primary chat model is required for a minimal setup. Specialist models can be disabled with `enabled = false` in [`manifest.toml`](manifest.toml) or via `config/config.json` (`single_model_mode`, `disabled_models`, `enabled_models`, `primary_model`, or `models` overrides), or removed from the manifest entirely. Missing files leave optional models unavailable until you download them.
 
 ## Folder layout
 
