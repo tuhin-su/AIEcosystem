@@ -451,8 +451,8 @@ pub fn query_live_gpu_telemetry() -> Vec<LiveGpuTelemetry> {
                 name: p[1].to_string(),
                 vram_used_mib: p[2].parse().ok()?,
                 vram_total_mib: p[3].parse().ok()?,
-                gpu_util_pct: p.get(4).and_then(|v| v.parse().ok()),
-                temp_c: p.get(5).and_then(|v| v.parse().ok()),
+                gpu_util_pct: p.get(4).and_then(|v| v.parse::<f32>().ok()).map(|u| u.round() as u32),
+                temp_c: p.get(5).and_then(|v| v.parse::<f32>().ok()).map(|t| t.round() as u32),
             })
         })
         .collect()

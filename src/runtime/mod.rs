@@ -234,6 +234,7 @@ pub struct ModelSupervisor {
     warnings: Mutex<Vec<String>>,
     debug_tx: broadcast::Sender<LiveDebugEvent>,
     live_active_op: Mutex<Option<String>>,
+    live_sys: Mutex<System>,
 }
 
 struct InferenceGuard<'a>(&'a ModelSupervisor);
@@ -481,6 +482,10 @@ impl ModelSupervisor {
         }
 
         let (debug_tx, _) = broadcast::channel(256);
+        let mut live_sys = System::new();
+        live_sys.refresh_memory();
+        live_sys.refresh_cpu_usage();
+        live_sys.refresh_processes(ProcessesToUpdate::All, true);
 
         Ok(Arc::new(Self {
             root_dir,
@@ -511,6 +516,7 @@ impl ModelSupervisor {
             warnings: Mutex::new(init_warnings),
             debug_tx,
             live_active_op: Mutex::new(None),
+            live_sys: Mutex::new(live_sys),
         }))
     }
 
@@ -1228,7 +1234,7 @@ impl ModelSupervisor {
         let gpus = query_live_gpu_telemetry();
         let pid_vram = query_gpu_compute_vram_by_pid();
 
-        let mut sys = System::new();
+        let mut sys = self.live_sys.lock().unwrap();
         sys.refresh_memory();
         sys.refresh_cpu_usage();
         sys.refresh_processes(ProcessesToUpdate::All, true);
@@ -1241,6 +1247,9 @@ impl ModelSupervisor {
         let self_pid = std::process::id();
         let mut processes = Vec::new();
         for (pid, proc_info) in sys.processes() {
+            if proc_info.thread_kind().is_some() {
+                continue;
+            }
             let raw_pid = pid.as_u32();
             let pname = proc_info.name().to_string_lossy().to_string();
             let is_managed = managed_gpu.as_ref().is_some_and(|(mpid, _, _)| *mpid == raw_pid);

@@ -359,11 +359,11 @@ pub async fn run_ps(config: &EngineConfig, watch: bool, as_json: bool) -> Result
             let (cols, _) = terminal_size();
             let mut stdout = io::stdout().lock();
             if is_tty {
-                write!(stdout, "\x1b[H\x1b[2J")?;
+                write!(stdout, "\x1b[H")?;
             }
             write!(stdout, "{}", render_ps_text(&ps, cols))?;
             if is_tty {
-                write!(stdout, "\n{DIM}Live refresh every 1s — press q or Ctrl-C to exit{RESET}")?;
+                write!(stdout, "\n{DIM}Live refresh every 1s — press q or Ctrl-C to exit{RESET}\x1b[J")?;
             }
             stdout.flush()?;
         }
@@ -593,7 +593,7 @@ fn draw_debug_tui(
 ) -> io::Result<()> {
     let (cols, rows) = terminal_size();
     let mut out = io::stdout().lock();
-    write!(out, "\x1b[H\x1b[2J")?;
+    write!(out, "\x1b[H")?;
 
     let header_lines = if let Some(ps) = snapshot {
         let rendered = render_ps_text(ps, cols);
@@ -656,7 +656,7 @@ fn draw_debug_tui(
     )?;
     write!(
         out,
-        "[{follow_badge}]  {BOLD}↑/↓{RESET} scroll  {BOLD}PgUp/PgDn{RESET} page  {BOLD}g/G{RESET} top/live  {BOLD}Space{RESET} pause  {BOLD}c{RESET} clear  {BOLD}q{RESET} quit\x1b[K"
+        "[{follow_badge}]  {BOLD}↑/↓{RESET} scroll  {BOLD}PgUp/PgDn{RESET} page  {BOLD}g/G{RESET} top/live  {BOLD}Space{RESET} pause  {BOLD}c{RESET} clear  {BOLD}q{RESET} quit\x1b[K\x1b[J"
     )?;
     out.flush()
 }
