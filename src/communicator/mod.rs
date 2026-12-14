@@ -1362,6 +1362,7 @@ fn attach_image(messages: &mut Vec<Value>, image: &ImageInput, instruction: Opti
 fn parse_text_inputs(args: &Value) -> Result<Vec<String>> {
     let value = args
         .get("input")
+        .or_else(|| args.get("prompt").filter(|v| v.is_string()))
         .context("Embedding operation requires 'input'")?;
     let inputs = if let Some(text) = value.as_str() {
         vec![text.to_string()]

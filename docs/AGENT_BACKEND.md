@@ -197,6 +197,15 @@ Connect over Streamable HTTP:
          }
        }
      },
+     "tools": {
+       "profile": "full",
+       "codeMode": false,
+       "toolSearch": {
+         "exclude": [
+           {"source": "mcp", "name": "*"}
+         ]
+       }
+     },
      "mcp": {
        "servers": {
          "aiecoBrain": {
@@ -213,8 +222,8 @@ Connect over Streamable HTTP:
    }
    ```
 
-2. **Workspace tool instructions (`~/.openclaw/workspace/TOOLS.md`):**
-   When an agent has many built-in tools (for example `tools.profile = "full"` with >64 tools), deferred tool discovery can hide MCP tool schemas until requested. Adding a short `TOOLS.md` section describing `aiecoBrain` (`brain_chat` operations: `image_generate`, `ocr`, `segment`, `visual_features`, `embed`, `chat`) ensures the primary model knows these local capabilities immediately.
+2. **Keep MCP tools directly visible & add `~/.openclaw/workspace/TOOLS.md`:**
+   When an agent has >64 built-in tools (such as `tools.profile = "full"`), OpenClaw's Tool Search hides MCP tool schemas behind structured search/describe/call tools by default. Setting `tools.codeMode: false` and `tools.toolSearch.exclude: [{"source": "mcp", "name": "*"}]` keeps `brain_chat` directly visible in the model's `tools` list, and adding a short `TOOLS.md` section describing `aiecoBrain` (`image_generate`, `ocr`, `segment`, `visual_features`, `embed`, `chat`) ensures small local models invoke `brain_chat` directly instead of answering with prompt text.
 
 3. **Validate & restart OpenClaw:**
    ```bash

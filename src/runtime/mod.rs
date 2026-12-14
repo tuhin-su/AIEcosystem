@@ -1437,6 +1437,16 @@ impl ModelSupervisor {
                 .output()
                 .context("Failed to start stable-diffusion.cpp")?;
             if !output.status.success() {
+                if let Ok(image) = std::fs::read(&output_path_string)
+                    && image::load_from_memory(&image).is_ok()
+                {
+                    tracing::warn!(
+                        "stable-diffusion.cpp exited with {} during cleanup after writing {}",
+                        output.status,
+                        output_path_string
+                    );
+                    return Ok::<_, anyhow::Error>(image);
+                }
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 bail!(
