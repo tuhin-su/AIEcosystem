@@ -4,6 +4,7 @@ use crate::hardware::{
     current_free_vram_mib, query_gpu_compute_vram_by_pid, query_live_gpu_telemetry,
 };
 use anyhow::{Context, Result, bail};
+use base64::Engine;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -155,6 +156,15 @@ pub struct ImageGenerationResult {
     pub output_path: PathBuf,
     pub bytes: Vec<u8>,
     pub model_chain: Vec<String>,
+}
+
+pub struct ImageUpscaleResult {
+    pub output_path: PathBuf,
+    pub bytes: Vec<u8>,
+    pub input_width: u32,
+    pub input_height: u32,
+    pub output_width: u32,
+    pub output_height: u32,
 }
 
 struct ManagedChild {
@@ -615,6 +625,7 @@ impl ModelSupervisor {
             return false;
         }
         if model.backend.as_deref() == Some("stable_diffusion")
+            && model.supports("image_generation")
             && (model.vae_path.is_none() || model.encoder_model_id.is_none())
         {
             return false;
@@ -1245,6 +1256,7 @@ impl ModelSupervisor {
         };
 
         let self_pid = std::process::id();
+        let cpu_count = sys.cpus().len();
         let mut processes = Vec::new();
         for (pid, proc_info) in sys.processes() {
             if proc_info.thread_kind().is_some() {
@@ -1277,7 +1289,7 @@ impl ModelSupervisor {
                 port,
                 rss_mib: proc_info.memory() / (1024 * 1024),
                 vram_mib: pid_vram.get(&raw_pid).copied().unwrap_or(0),
-                cpu_pct: proc_info.cpu_usage(),
+                cpu_pct: normalize_process_cpu_pct(proc_info.cpu_usage(), cpu_count),
             });
         }
         processes.sort_by_key(|p| if p.role == "daemon" { 0 } else { 1 });
@@ -1346,8 +1358,8 @@ impl ModelSupervisor {
             .map(|s| s.to_string())
             .unwrap_or_else(|| self.primary_model_id());
         let started = Instant::now();
-        self.set_live_op(Some(format!("mcp:chat -> {chosen}")));
-        self.emit_live_event("REQ", Some(&chosen), format!("mcp/chat max_tokens={max_tokens}"));
+        self.set_live_op(Some(format!("api:chat -> {chosen}")));
+        self.emit_live_event("REQ", Some(&chosen), format!("api/chat max_tokens={max_tokens}"));
 
         // If background `aieco serve` owns primary_port and caller asked for a specialist model
         // (e.g. `qwen3_vl_8b_thinking` or `qwen3_14b_heavy`), run ephemerally on primary_port + 10.
@@ -1388,7 +1400,7 @@ impl ModelSupervisor {
                 self.emit_live_event(
                     "DONE",
                     Some(&chosen),
-                    format!("mcp/chat {}ms tokens={comp}", started.elapsed().as_millis()),
+                    format!("api/chat {}ms tokens={comp}", started.elapsed().as_millis()),
                 );
                 self.set_live_op(None);
                 Ok(v)
@@ -1933,6 +1945,163 @@ impl ModelSupervisor {
         })
     }
 
+    pub async fn upscale_image(
+        &self,
+        model_id: &str,
+        image_base64: &str,
+        target_8k: bool,
+        repeats: u32,
+        tile_size: u32,
+        output_dir: &Path,
+    ) -> Result<ImageUpscaleResult> {
+        let _operation = self.operation_gate.lock().await;
+        self.active_inference_count.fetch_add(1, Ordering::SeqCst);
+        let _guard = InferenceGuard(self);
+        let started = Instant::now();
+        let repeats = repeats.clamp(1, 2);
+        let tile_size = tile_size.clamp(64, 512);
+        self.set_live_op(Some(format!("upscale -> {model_id}")));
+        self.emit_live_event(
+            "UPSCALE",
+            Some(model_id),
+            format!("sd-cli repeats={repeats} tile={tile_size} target_8k={target_8k}"),
+        );
+
+        let model = self
+            .find_available_model(model_id)
+            .with_context(|| self.explain_unavailable_model(model_id))?
+            .clone();
+        if model.backend.as_deref() != Some("stable_diffusion") || !model.supports("upscale") {
+            bail!("Model '{model_id}' is not configured for image upscaling");
+        }
+        let model_path = self.resolve_rel_path(&model.path);
+        if !model_path.is_file() {
+            bail!("Upscale model is missing: {}", model_path.display());
+        }
+        let bin = self.stable_diffusion_cli_bin();
+        if !bin.is_file() {
+            bail!("stable-diffusion.cpp CLI not found at {}", bin.display());
+        }
+
+        let raw_bytes = base64::engine::general_purpose::STANDARD
+            .decode(image_base64)
+            .context("Failed to decode base64 input image")?;
+        let decoded =
+            image::load_from_memory(&raw_bytes).context("Failed to decode input image")?;
+        let (input_width, input_height) = (decoded.width(), decoded.height());
+
+        std::fs::create_dir_all(output_dir)?;
+        static UPSCALE_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+        let sequence = UPSCALE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string();
+        let temp_input_path = output_dir.join(format!(".tmp-upscale-in-{stamp}-{sequence}.png"));
+        let output_path = output_dir.join(format!("aieco-upscale-{stamp}-{sequence}.png"));
+
+        // Prepare input image: if 8K is requested on an image smaller than 1920px on the longest
+        // edge, pre-scale to 1920px so a single 4x ESRGAN pass lands cleanly at 7680px (8K).
+        let prepared = if target_8k && input_width.max(input_height) < 1920 && repeats == 1 {
+            let max_edge = input_width.max(input_height).max(1) as f64;
+            let scale = 1920.0 / max_edge;
+            let pre_w = ((input_width as f64 * scale).round() as u32).max(1);
+            let pre_h = ((input_height as f64 * scale).round() as u32).max(1);
+            decoded.resize_exact(pre_w, pre_h, image::imageops::FilterType::Lanczos3)
+        } else {
+            decoded
+        };
+        prepared
+            .save_with_format(&temp_input_path, image::ImageFormat::Png)
+            .context("Failed to write temporary upscale input PNG")?;
+
+        let bin_dir = bin.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+        let model_path_string = model_path.display().to_string();
+        let input_path_string = temp_input_path.display().to_string();
+        let output_path_string = output_path.display().to_string();
+        let threads = self.hardware.optimal_threads.max(1).to_string();
+        let external_primary =
+            self.gpu_proc.lock().unwrap().is_none() && is_local_port_alive(self.primary_port);
+
+        self.unload_gpu_model();
+        let command_result = tokio::task::spawn_blocking(move || {
+            let mut command = Command::new(&bin);
+            command
+                .arg("-M")
+                .arg("upscale")
+                .arg("--upscale-model")
+                .arg(&model_path_string)
+                .arg("-i")
+                .arg(&input_path_string)
+                .arg("-o")
+                .arg(&output_path_string)
+                .arg("--upscale-repeats")
+                .arg(repeats.to_string())
+                .arg("--upscale-tile-size")
+                .arg(tile_size.to_string())
+                .arg("--threads")
+                .arg(threads);
+            if external_primary {
+                command.arg("--backend").arg("cpu");
+            }
+            let output = command
+                .env("LD_LIBRARY_PATH", bin_dir)
+                .output()
+                .context("Failed to start stable-diffusion.cpp")?;
+            let _ = std::fs::remove_file(&input_path_string);
+            if !output.status.success() {
+                if let Ok(image) = std::fs::read(&output_path_string)
+                    && image::image_dimensions(&output_path_string).is_ok()
+                {
+                    tracing::warn!(
+                        "stable-diffusion.cpp exited with {} during cleanup after writing {}",
+                        output.status,
+                        output_path_string
+                    );
+                    return Ok::<_, anyhow::Error>(image);
+                }
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                bail!(
+                    "Image upscale failed: {}",
+                    truncate(&format!("{stderr}\n{stdout}"), 4000)
+                );
+            }
+            let image = std::fs::read(&output_path_string).with_context(|| {
+                format!("Upscale runtime produced no file at {output_path_string}")
+            })?;
+            Ok::<_, anyhow::Error>(image)
+        })
+        .await
+        .context("Image upscale task failed")?;
+        let bytes = command_result?;
+        let (output_width, output_height) =
+            image::image_dimensions(&output_path).unwrap_or((0, 0));
+
+        let restore = if self.always_load_when_idle && !*self.gaming_active.lock().unwrap() {
+            self.ensure_gpu_model(&self.primary_model_id())
+        } else {
+            Ok(())
+        };
+        self.emit_live_event(
+            "DONE",
+            Some(&model.id),
+            format!(
+                "upscaled {input_width}x{input_height} -> {output_width}x{output_height} in {}ms",
+                started.elapsed().as_millis()
+            ),
+        );
+        self.set_live_op(None);
+        if let Err(error) = restore {
+            tracing::warn!("Could not restore primary model after image upscale: {error}");
+        }
+        Ok(ImageUpscaleResult {
+            output_path,
+            bytes,
+            input_width,
+            input_height,
+            output_width,
+            output_height,
+        })
+    }
+
     pub async fn run_onnx_task(
         &self,
         model_id: &str,
@@ -1986,20 +2155,6 @@ impl ModelSupervisor {
         self.emit_live_event("DONE", None, format!("onnx {}ms", started.elapsed().as_millis()));
         self.set_live_op(None);
         Ok(result)
-    }
-
-    pub async fn chat_completion(
-        &self,
-        model_id: Option<&str>,
-        messages: Vec<Value>,
-        temperature: f32,
-        max_tokens: u32,
-    ) -> Result<String> {
-        let _operation = self.operation_gate.lock().await;
-        let body = self
-            .chat_completion_raw(model_id, messages, temperature, max_tokens)
-            .await?;
-        Ok(extract_chat_completion_text(&body))
     }
 }
 
@@ -2082,8 +2237,9 @@ fn clean_openai_chat_response(body: &mut Value, suppress_thinking: bool) {
     }
 }
 
-/// Extracts final assistant text for non-OpenAI (`brain_chat`) callers: strips completed
+/// Extracts final assistant text from an OpenAI chat completion response: strips completed
 /// inline `<think>...</think>` blocks and falls back to `reasoning_content` if `content` is empty.
+#[cfg(test)]
 fn extract_chat_completion_text(body: &Value) -> String {
     let content = body
         .pointer("/choices/0/message/content")
@@ -2264,6 +2420,15 @@ pub(crate) mod test_support {
     }
 }
 
+/// Normalizes `sysinfo::Process::cpu_usage()` (0..100*N) onto the 0..100 host CPU scale.
+fn normalize_process_cpu_pct(raw_cpu_pct: f32, logical_cpus: usize) -> f32 {
+    if !raw_cpu_pct.is_finite() || raw_cpu_pct <= 0.0 {
+        return 0.0;
+    }
+    let cpus = logical_cpus.max(1) as f32;
+    (raw_cpu_pct / cpus).clamp(0.0, 100.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::test_support::{TempRoot, dummy_hardware};
@@ -2303,6 +2468,7 @@ capabilities = ["chat"]
             "ocr",
             "embeddings",
             "image_generation",
+            "upscale",
             "segmentation",
             "visual_features",
         ] {
@@ -2566,5 +2732,45 @@ recommended_ctx = 32768
         assert_eq!(msgs[0]["role"], "system");
         assert_eq!(msgs[2]["role"], "assistant");
         assert_eq!(msgs[2]["content"], "<think>\n</think>\n\n");
+    }
+
+    #[test]
+    fn normalize_process_cpu_pct_scales_to_host_capacity() {
+        assert_eq!(normalize_process_cpu_pct(396.0, 8), 49.5);
+        assert_eq!(normalize_process_cpu_pct(0.0, 8), 0.0);
+        assert_eq!(normalize_process_cpu_pct(-5.0, 8), 0.0);
+        assert_eq!(normalize_process_cpu_pct(f32::NAN, 8), 0.0);
+        assert_eq!(normalize_process_cpu_pct(900.0, 8), 100.0);
+        assert_eq!(normalize_process_cpu_pct(150.0, 0), 100.0);
+    }
+
+    #[test]
+    fn upscale_model_does_not_require_vae_or_encoder() {
+        let root = TempRoot::new("upscale-assets");
+        root.touch("runtimes/llama.cpp/llama-b13171/llama-server");
+        root.touch("runtimes/stable-diffusion.cpp/sd-cli");
+        root.touch("models/primary.gguf");
+        root.touch("models/utils/upscale/4x-UltraSharp.pth");
+        root.write(
+            "models/manifest.toml",
+            r#"
+[[models]]
+id = "primary"
+path = "models/primary.gguf"
+capabilities = ["chat"]
+
+[[models]]
+id = "ultrasharp_upscale"
+backend = "stable_diffusion"
+path = "models/utils/upscale/4x-UltraSharp.pth"
+capabilities = ["upscale"]
+"#,
+        );
+        let sup = ModelSupervisor::load(root.path.clone(), &EngineConfig::default(), dummy_hardware())
+            .unwrap();
+        assert_eq!(
+            sup.default_model_for_capability("upscale").unwrap(),
+            "ultrasharp_upscale"
+        );
     }
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test FLUX image generation (flux_3_klein / FLUX-3-Image-Klein-AD-Q4_K.gguf + ae.safetensors)."""
+"""Test FLUX image generation via /v1/images/generations."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from client import OUT_DIR, brain_chat, print_model_header
+from client import OUT_DIR, post_json, print_model_header
 
 MODEL_ID = "flux_3_klein"
 
@@ -18,9 +18,9 @@ def main() -> int:
     prompt = " ".join(sys.argv[1:]).strip() or "A sleek ginger cat sitting on a sunlit wooden table, sharp fur detail"
     print(f"Prompt      : {prompt}")
 
-    res = brain_chat(
+    res = post_json(
+        "/v1/images/generations",
         {
-            "operation": "image_generate",
             "model": MODEL_ID,
             "prompt": prompt,
             "width": 512,
@@ -31,13 +31,9 @@ def main() -> int:
     )
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     out_file = OUT_DIR / "generated_example.png"
-    for item in res.get("content", []):
-        if item.get("type") == "text":
-            print(item["text"])
-        elif item.get("type") == "image" and item.get("data"):
-            raw = base64.b64decode(item["data"])
-            out_file.write_bytes(raw)
-            print(f"Saved copy  : {out_file} ({len(raw)} bytes)")
+    raw = base64.b64decode(res["data"][0]["b64_json"])
+    out_file.write_bytes(raw)
+    print(f"Saved copy  : {out_file} ({len(raw)} bytes), server_path={res.get('output_path')}")
     assert out_file.is_file() and out_file.stat().st_size > 1000
     return 0
 

@@ -9,7 +9,7 @@ mod setup;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use communicator::{McpState, start_communicator};
+use communicator::{ApiState, start_communicator};
 use config::{EngineConfig, ModelConfigOverride, ModelProfile, resolve_engine_home};
 use hardware::HardwareProfile;
 use runtime::ModelSupervisor;
@@ -22,7 +22,7 @@ use std::time::Duration;
 #[command(
     name = "aieco",
     version,
-    about = "Local model brain for OpenClaw via MCP"
+    about = "Local multi-model inference engine with OpenAI and Ollama-compatible REST APIs"
 )]
 struct Cli {
     /// Engine home directory containing models/, runtimes/, config/, and data/.
@@ -43,13 +43,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Run the background model engine and MCP endpoint.
+    /// Run the background model engine and HTTP API server.
     Serve {
-        /// Start the MCP endpoint without eagerly loading the primary model.
+        /// Start the API server without eagerly loading the primary model.
         #[arg(long)]
         no_model_boot: bool,
     },
-    /// Show model and MCP listener configuration.
+    /// Show model and API listener configuration.
     Status,
     /// Pretty live inventory of configured models and active/primary states.
     Ls {
@@ -228,7 +228,7 @@ async fn main() -> Result<()> {
     let hardware =
         HardwareProfile::load_or_probe(&config.hardware_profile_path, cli.hardware_update)?;
     let supervisor = ModelSupervisor::load(home.clone(), &config, hardware)?;
-    let mcp_token = config.load_or_create_mcp_token()?;
+    let api_token = config.load_or_create_api_token()?;
 
     match command {
         Commands::Ls { .. } | Commands::Ps { .. } | Commands::Debug { .. } => unreachable!(),
@@ -277,19 +277,21 @@ async fn main() -> Result<()> {
                     "primary_model": supervisor.primary_model_id(),
                     "single_model_mode": config.single_model_mode,
                     "runtime": supervisor.status(),
-                    "mcp": {
-                        "enabled": config.mcp.enabled,
-                        "url": format!("http://{}/mcp", config.mcp.http_bind),
-                        "token_file": config.mcp.token_file,
+                    "api": {
+                        "enabled": config.api.enabled,
+                        "url": format!("http://{}", config.api.http_bind),
+                        "openai_base_url": format!("http://{}/v1", config.api.http_bind),
+                        "ollama_base_url": format!("http://{}", config.api.http_bind),
+                        "token_file": config.api.token_file,
                     },
                     "models": models,
                 }))?
             );
         }
         Commands::Serve { no_model_boot } => {
-            if !config.mcp.enabled {
+            if !config.api.enabled {
                 tracing::warn!(
-                    "MCP is disabled in config; the model engine will stay available locally only."
+                    "HTTP API is disabled in config; the model engine will stay available locally only."
                 );
             }
             if !no_model_boot && supervisor.always_load_when_idle {
@@ -297,7 +299,7 @@ async fn main() -> Result<()> {
                 if !gaming.active
                     && let Err(error) = supervisor.ensure_gpu_model(&supervisor.primary_model_id())
                 {
-                    tracing::warn!("Primary model will load on first MCP request: {error}");
+                    tracing::warn!("Primary model will load on first API request: {error}");
                 }
             } else {
                 tracing::info!(
@@ -307,15 +309,15 @@ async fn main() -> Result<()> {
                 );
             }
 
-            let bind = config.mcp.http_bind.clone();
+            let bind = config.api.http_bind.clone();
             let output_dir = config.data_dir.clone();
-            let state = McpState {
+            let state = ApiState {
                 supervisor: supervisor.clone(),
-                token: Arc::from(mcp_token),
+                token: Arc::from(api_token),
                 output_dir,
             };
             let mut server = tokio::spawn(async move {
-                if config.mcp.enabled {
+                if config.api.enabled {
                     start_communicator(state, &bind).await
                 } else {
                     std::future::pending::<Result<()>>().await
@@ -336,7 +338,7 @@ async fn main() -> Result<()> {
                 tokio::select! {
                     result = &mut server => {
                         result??;
-                        anyhow::bail!("MCP listener stopped unexpectedly");
+                        anyhow::bail!("API listener stopped unexpectedly");
                     }
                     _ = shutdown_signal() => break,
                     _ = gaming_tick.tick() => { supervisor.poll_lifecycle_tick(); }

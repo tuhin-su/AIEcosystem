@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared pure-stdlib HTTP/MCP test helper for all AIEcosystem examples."""
+"""Shared pure-stdlib HTTP REST test helper for all AIEcosystem examples."""
 
 from __future__ import annotations
 
@@ -17,8 +17,8 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BASE_URL = os.environ.get("AIECO_BASE_URL", "http://127.0.0.1:7878").rstrip("/")
 DEFAULT_TOKEN_PATHS = [
-    REPO_ROOT / "data/mcp-token",
-    Path("/opt/aiecosystem/data/mcp-token"),
+    REPO_ROOT / "data/api-token",
+    Path("/opt/aiecosystem/data/api-token"),
 ]
 OUT_DIR = Path(__file__).resolve().parent / "out"
 
@@ -60,6 +60,10 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         ],
         "capabilities": ["image_generation"],
     },
+    "ultrasharp_upscale": {
+        "files": ["models/utils/upscale/4x-UltraSharp.pth"],
+        "capabilities": ["upscale"],
+    },
     "cpsam_segmentation": {
         "files": ["models/utils/segmentation/cpsam_fp16.onnx"],
         "capabilities": ["segmentation"],
@@ -72,7 +76,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
 
 
 def load_token() -> str:
-    env_tok = os.environ.get("AIECO_TOKEN", "").strip()
+    env_tok = os.environ.get("AIECO_API_TOKEN", "").strip() or os.environ.get("AIECO_TOKEN", "").strip()
     if env_tok:
         return env_tok
     for path in DEFAULT_TOKEN_PATHS:
@@ -80,7 +84,7 @@ def load_token() -> str:
             tok = path.read_text(encoding="utf-8").strip()
             if tok:
                 return tok
-    raise RuntimeError("Set AIECO_TOKEN or ensure data/mcp-token exists.")
+    raise RuntimeError("Set AIECO_API_TOKEN or ensure data/api-token exists.")
 
 
 def _headers(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -134,24 +138,6 @@ def post_chat_stream(payload: dict[str, Any], timeout: int = 600) -> str:
             if text:
                 chunks.append(text)
     return "".join(chunks)
-
-
-def mcp_call(method: str, params: dict[str, Any] | None = None, req_id: int = 1, timeout: int = 600) -> dict[str, Any]:
-    rpc = {"jsonrpc": "2.0", "id": req_id, "method": method}
-    if params is not None:
-        rpc["params"] = params
-    res = post_json("/mcp", rpc, timeout=timeout)
-    if "error" in res:
-        raise RuntimeError(f"MCP error on {method}: {res['error']}")
-    return res.get("result", res)
-
-
-def brain_chat(arguments: dict[str, Any], timeout: int = 600) -> dict[str, Any]:
-    result = mcp_call("tools/call", {"name": "brain_chat", "arguments": arguments}, timeout=timeout)
-    if result.get("isError"):
-        texts = [c.get("text", "") for c in result.get("content", []) if c.get("type") == "text"]
-        raise RuntimeError(f"brain_chat failed: {' '.join(texts) or result}")
-    return result
 
 
 def ensure_sample_png(path: Path | None = None, width: int = 128, height: int = 128) -> Path:

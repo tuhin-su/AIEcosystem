@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check /v1/models and MCP /mcp (tools/list) against AIEcosystem."""
+"""Check /v1/models and Ollama /api/tags + /api/version against AIEcosystem."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from client import MODEL_CATALOG, get_json, mcp_call
+from client import MODEL_CATALOG, get_json
 
 
 def main() -> int:
@@ -18,14 +18,14 @@ def main() -> int:
         files = ", ".join(MODEL_CATALOG.get(mid, {}).get("files", ["(custom)"]))
         print(
             f"- {mid}: primary={item.get('primary')} active={item.get('active')} "
-            f"ctx={item.get('recommended_ctx')} files=[{files}]"
+            f"ctx={item.get('recommended_ctx')} caps={item.get('capabilities')} files=[{files}]"
         )
 
-    mcp_tools = mcp_call("tools/list")
-    print("\n=== /mcp tools/list ===")
-    for tool in mcp_tools.get("tools", []):
-        props = sorted((tool.get("inputSchema") or {}).get("properties", {}).keys())
-        print(f"- {tool.get('name')}: args={props}")
+    tags_resp = get_json("/api/tags")
+    version_resp = get_json("/api/version")
+    print(f"\n=== /api/tags (Ollama API v{version_resp.get('version')}) ===")
+    for item in tags_resp.get("models", []):
+        print(f"- {item.get('name')}: caps={item.get('capabilities')} primary={item.get('primary')}")
     return 0
 
 

@@ -10,7 +10,8 @@ The authoritative model list is [`models/manifest.toml`](models/manifest.toml). 
 | `unlimited_ocr_2` | OCR and document reading | `models/utils/ocr/Unlimited-OCR-2-BF16.gguf` plus its `mmproj` file | No |
 | `nomic_embed` | Text embeddings | `models/utils/embedding/nomic-embed-text-v1.5.Q8_0.gguf` | No |
 | `flux_3_klein` | Image generation | `models/utils/image_gen/diffusion/FLUX-3-Image-Klein-AD-Q4_K.gguf` with the primary Qwen 4B encoder and `ae.safetensors` VAE | No |
+| `ultrasharp_upscale` | Image upscaling (4x / 8K) | `models/utils/upscale/4x-UltraSharp.pth` | No |
 | `cpsam_segmentation` | Image segmentation | `models/utils/segmentation/cpsam_fp16.onnx` | No |
 | `dinov2_features` | Visual feature vectors | `models/utils/vision_features/DINOv2.onnx` | No |
 
-llama.cpp runs language, vision, OCR, and embedding models. stable-diffusion.cpp runs FLUX 3 Klein, using the primary Qwen model as its text encoder. ONNX Runtime runs CPSAM and DINOv2 on CPU. `make install` copies all listed assets and the runtimes needed by the registry.
+llama.cpp runs language, vision, OCR, and embedding models. stable-diffusion.cpp runs FLUX 3 Klein (using the primary Qwen model as its text encoder) and 4x-UltraSharp ESRGAN upscaling. ONNX Runtime runs CPSAM and DINOv2 on CPU. `make install` copies all listed assets and the runtimes needed by the registry.

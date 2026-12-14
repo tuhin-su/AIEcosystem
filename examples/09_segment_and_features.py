@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
-"""Test ONNX segmentation (cpsam_fp16.onnx) and visual features (DINOv2.onnx)."""
+"""Test ONNX segmentation (/v1/images/segment) and visual features (/v1/images/features)."""
 
 from __future__ import annotations
 
 import base64
-import json
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from client import (
     OUT_DIR,
-    brain_chat,
     ensure_sample_png,
     image_object_from_file,
+    post_json,
     print_model_header,
 )
 
@@ -23,39 +22,34 @@ def main() -> int:
     img_obj = image_object_from_file(img_path)
 
     print_model_header("cpsam_segmentation", "ONNX Segmentation")
-    seg_res = brain_chat(
+    seg_res = post_json(
+        "/v1/images/segment",
         {
-            "operation": "segment",
             "model": "cpsam_segmentation",
             "image": img_obj,
             "point": {"x": 0.5, "y": 0.5},
-        }
+        },
     )
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     mask_path = OUT_DIR / "segment_mask.png"
-    for item in seg_res.get("content", []):
-        if item.get("type") == "text":
-            print(item["text"])
-        elif item.get("type") == "image" and item.get("data"):
-            raw = base64.b64decode(item["data"])
-            mask_path.write_bytes(raw)
-            print(f"Saved mask  : {mask_path} ({len(raw)} bytes)")
+    raw = base64.b64decode(seg_res["mask_png_base64"])
+    mask_path.write_bytes(raw)
+    print(f"Saved mask  : {mask_path} ({len(raw)} bytes)")
     assert mask_path.is_file() and mask_path.stat().st_size > 100
 
     print()
     print_model_header("dinov2_features", "ONNX Visual Features")
-    feat_res = brain_chat(
+    feat_res = post_json(
+        "/v1/images/features",
         {
-            "operation": "visual_features",
             "model": "dinov2_features",
             "image": img_obj,
-        }
+        },
     )
-    feat_json = json.loads(feat_res["content"][0]["text"])
-    vec = feat_json.get("features") or feat_json.get("embedding") or []
-    print(f"Keys        : {sorted(feat_json.keys())}")
-    print(f"Feature dim : {feat_json.get('dimensions', len(vec))}")
-    assert len(vec) > 0 or feat_json.get("dimensions", 0) > 0
+    vec = feat_res.get("features") or feat_res.get("embedding") or []
+    print(f"Keys        : {sorted(feat_res.keys())}")
+    print(f"Feature dim : {feat_res.get('dimensions', len(vec))}")
+    assert len(vec) > 0 or feat_res.get("dimensions", 0) > 0
     return 0
 
 

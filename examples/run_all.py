@@ -18,6 +18,7 @@ QUICK_SCRIPTS = [
     "06_embeddings.py",
     "09_segment_and_features.py",
     "10_profile_import_export.py",
+    "11_upscale_8k.py",
 ]
 
 ALL_SCRIPTS = [
@@ -31,6 +32,7 @@ ALL_SCRIPTS = [
     "08_image_generate.py",
     "09_segment_and_features.py",
     "10_profile_import_export.py",
+    "11_upscale_8k.py",
 ]
 
 

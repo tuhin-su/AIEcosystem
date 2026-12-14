@@ -241,3 +241,16 @@ device = "cpu"
 recommended_ctx = 0
 capabilities = ["visual_features"]
 missing_components = []
+
+[[models]]
+id = "ultrasharp_upscale"
+backend = "stable_diffusion"
+path = "models/utils/upscale/4x-UltraSharp.pth"
+size_mib = 63.9
+architecture = "esrgan"
+purpose = "4x ESRGAN image upscaling up to 8K resolution"
+tier = "on_demand"
+device = "hybrid_gpu_cpu"
+recommended_ctx = 0
+capabilities = ["upscale"]
+missing_components = []

@@ -331,6 +331,8 @@ impl HardwareProfile {
             self.optimal_threads.to_string(),
             "-tb".to_string(),
             batch_threads.to_string(),
+            "--poll".to_string(),
+            "0".to_string(),
             "-lm".to_string(),
             self.load_mode.clone(),
             "-cb".to_string(),
@@ -722,4 +724,35 @@ fn is_on_ac_power() -> bool {
         }
     }
     !saw_any
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_llama_args_disables_busy_polling() {
+        let hw = HardwareProfile {
+            probed_at: "2026-01-01T00:00:00Z".to_string(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            cpu_brand: "Test CPU".to_string(),
+            physical_cores: 4,
+            logical_threads: 8,
+            optimal_threads: 4,
+            ram_total_mib: 32768,
+            ram_available_mib: 24576,
+            memlock_limit_kib: None,
+            load_mode: "none".to_string(),
+            gpus: vec![],
+            total_vram_mib: 0,
+            allocation_mode: AllocationMode::CpuOnly,
+            max_concurrent_gpu_models: 1,
+            tensor_split: None,
+            prefer_kv_in_ram_above_ctx: 16384,
+        };
+        let args = hw.build_llama_args("model.gguf", None, 16384, 0, true, true, None);
+        let poll_pos = args.iter().position(|a| a == "--poll").expect("missing --poll");
+        assert_eq!(args.get(poll_pos + 1).map(String::as_str), Some("0"));
+    }
 }

@@ -23,17 +23,17 @@ const MAGENTA: &str = "\x1b[35m";
 const BLUE: &str = "\x1b[34m";
 
 fn base_url(config: &EngineConfig) -> String {
-    format!("http://{}", config.mcp.http_bind)
+    format!("http://{}", config.api.http_bind)
 }
 
 fn read_existing_token(config: &EngineConfig) -> Option<String> {
-    if let Ok(tok) = std::env::var("AIECO_MCP_TOKEN") {
+    if let Ok(tok) = std::env::var("AIECO_API_TOKEN") {
         let t = tok.trim().to_string();
         if !t.is_empty() {
             return Some(t);
         }
     }
-    std::fs::read_to_string(&config.mcp.token_file)
+    std::fs::read_to_string(&config.api.token_file)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -47,7 +47,7 @@ async fn fetch_live_ps(client: &Client, config: &EngineConfig, token: &str) -> R
         .timeout(Duration::from_secs(3))
         .send()
         .await
-        .with_context(|| format!("Daemon not reachable at {}", config.mcp.http_bind))?;
+        .with_context(|| format!("Daemon not reachable at {}", config.api.http_bind))?;
     if !resp.status().is_success() {
         bail!("GET /v1/ps returned {}", resp.status());
     }
@@ -163,7 +163,7 @@ pub async fn run_ls(home: &Path, config: &EngineConfig, as_json: bool) -> Result
     }
 
     let daemon_tag = if live_ps.is_some() {
-        format!("{GREEN}● live{RESET} ({})", config.mcp.http_bind)
+        format!("{GREEN}● live{RESET} ({})", config.api.http_bind)
     } else {
         format!("{DIM}○ daemon offline (manifest view){RESET}")
     };
@@ -330,7 +330,7 @@ fn render_ps_text(ps: &Value, width: usize) -> String {
 
 pub async fn run_ps(config: &EngineConfig, watch: bool, as_json: bool) -> Result<()> {
     let token = read_existing_token(config)
-        .context("Missing MCP token; ensure the AIEcosystem daemon has been initialized.")?;
+        .context("Missing API token; ensure the AIEcosystem daemon has been initialized.")?;
     let client = Client::new();
     if !watch {
         let ps = fetch_live_ps(&client, config, &token).await?;
@@ -663,7 +663,7 @@ fn draw_debug_tui(
 
 pub async fn run_debug(config: &EngineConfig, no_tui: bool) -> Result<()> {
     let token = read_existing_token(config)
-        .context("Missing MCP token; ensure the AIEcosystem daemon has been initialized.")?;
+        .context("Missing API token; ensure the AIEcosystem daemon has been initialized.")?;
     let url = format!("{}/v1/debug/stream", base_url(config));
     let client = Client::new();
     let mut resp = client
@@ -672,7 +672,7 @@ pub async fn run_debug(config: &EngineConfig, no_tui: bool) -> Result<()> {
         .header("Accept", "text/event-stream")
         .send()
         .await
-        .with_context(|| format!("Daemon not reachable at {}", config.mcp.http_bind))?;
+        .with_context(|| format!("Daemon not reachable at {}", config.api.http_bind))?;
     if !resp.status().is_success() {
         bail!("GET /v1/debug/stream returned {}", resp.status());
     }

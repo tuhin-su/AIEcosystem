@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test multimodal vision chat (qwen3_vl_4b_primary + mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf)."""
+"""Test multimodal vision chat via /v1/chat/completions and Ollama /api/chat."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from client import (
-    brain_chat,
     ensure_sample_png,
     image_object_from_file,
     post_json,
@@ -43,21 +42,27 @@ def main() -> int:
         },
     )
     openai_text = openai_resp["choices"][0]["message"]["content"].strip()
-    print(f"/v1 vision reply : {openai_text}")
+    print(f"/v1 vision reply   : {openai_text}")
     assert openai_text, "Expected non-empty OpenAI vision response"
 
-    mcp_resp = brain_chat(
+    ollama_resp = post_json(
+        "/api/chat",
         {
-            "operation": "vision",
             "model": MODEL_ID,
-            "image": img_obj,
-            "prompt": "Describe what you see in one sentence.",
-            "max_tokens": 96,
-        }
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Describe what you see in one sentence.",
+                    "images": [img_obj["data"]],
+                }
+            ],
+            "stream": False,
+            "options": {"temperature": 0.2, "num_predict": 96},
+        },
     )
-    mcp_text = mcp_resp["content"][0]["text"].strip()
-    print(f"MCP vision reply : {mcp_text}")
-    assert mcp_text, "Expected non-empty MCP vision response"
+    ollama_text = ollama_resp["message"]["content"].strip()
+    print(f"/api/chat reply    : {ollama_text}")
+    assert ollama_text, "Expected non-empty Ollama vision response"
     return 0
 
 

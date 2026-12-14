@@ -22,10 +22,10 @@ help:
 	@echo "  make ocr-runtime      - Build the pinned llama.cpp patch for Unlimited OCR 2"
 	@echo "  make onnx-runtime     - Prepare the pinned native ONNX Runtime library"
 	@echo "  make install          - Install the brain, every model, and all model runtimes under $(OPT_HOME)"
-	@echo "  make install-service  - Install and start the user-level MCP brain service"
-	@echo "  make run              - Run the MCP brain service in the foreground"
+	@echo "  make install-service  - Install and start the user-level API service"
+	@echo "  make run              - Run the API service in the foreground"
 	@echo "  make stop|start       - Stop or start the user service"
-	@echo "  make status           - Show local model and MCP endpoint status"
+	@echo "  make status           - Show local model and API endpoint status"
 	@echo "  make uninstall        - Remove the /opt app and user service; preserve project data"
 
 check-user:
@@ -78,7 +78,7 @@ install: build optional-runtimes
 		$(MAKE) --no-print-directory install-service-unit; \
 		systemctl --user try-restart aiecosystem.service 2>/dev/null || true; \
 	fi
-	@echo "Installed the MCP brain, all configured models, and their model runtimes under $(OPT_HOME)."
+	@echo "Installed the API engine, all configured models, and their model runtimes under $(OPT_HOME)."
 	@echo "The user service runs as $(RUN_USER), UID:GID $(RUN_UID):$(RUN_GID)."
 
 init-config: install
@@ -91,7 +91,7 @@ install-service-unit: check-user
 
 install-service: install install-service-unit
 	systemctl --user enable --now aiecosystem.service
-	@echo "Enabled the user MCP brain service for $(RUN_USER)."
+	@echo "Enabled the user API service for $(RUN_USER)."
 
 prod: install-service
 

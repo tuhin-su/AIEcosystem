@@ -12,6 +12,7 @@ Model weights are **not stored in Git**. Download them manually from their upstr
 | `unlimited_ocr_2` | OCR and document reading | `utils/ocr/Unlimited-OCR-2-BF16.gguf`; `utils/ocr/mmproj-Unlimited-OCR-2-F16.gguf` | Needed for OCR and its image-reading route |
 | `nomic_embed` | Text embeddings | `utils/embedding/nomic-embed-text-v1.5.Q8_0.gguf` | Needed for the `embed` operation |
 | `flux_3_klein` | Image generation | `utils/image_gen/diffusion/FLUX-3-Image-Klein-AD-Q4_K.gguf`; `utils/image_gen/vae/ae.safetensors`; the primary model and its `mmproj` above | Needed for image generation |
+| `ultrasharp_upscale` | Image upscaling (up to 8K) | `utils/upscale/4x-UltraSharp.pth` | Needed for the `upscale` operation |
 | `cpsam_segmentation` | Image segmentation | `utils/segmentation/cpsam_fp16.onnx` | Needed for the `segment` operation |
 | `dinov2_features` | Visual feature extraction | `utils/vision_features/DINOv2.onnx` | Needed for the `visual_features` operation |
 
@@ -34,6 +35,7 @@ models/
     │   └── vae/
     ├── ocr/
     ├── segmentation/
+    ├── upscale/
     └── vision_features/
 ```
 

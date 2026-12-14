@@ -32,7 +32,7 @@ pub fn prepare_install(source: &Path, install_home: &Path) -> Result<()> {
     fs::create_dir_all(parent)?;
 
     let mut config = EngineConfig::load_existing_or_default(&config_path).unwrap_or_default();
-    config.mcp.token_file = source.join("data/mcp-token");
+    config.api.token_file = source.join("data/api-token");
     config.data_dir = source.join("data");
     config.manifest_path = if config.manifest_path.is_absolute() {
         config.manifest_path
@@ -89,7 +89,7 @@ pub fn write_service_unit(install_home: &Path, unit_path: &Path) -> Result<()> {
         .replace('"', "\\\"")
         .replace('%', "%%");
     let contents = format!(
-        "[Unit]\nDescription=AIEcosystem local model brain MCP service\nAfter=default.target\n\n[Service]\nType=simple\nWorkingDirectory={}\nEnvironment=\"{}\"\nExecStart={} --home {} --config {} serve\nRestart=on-failure\nRestartSec=5\nNoNewPrivileges=true\nRestrictSUIDSGID=true\nProtectSystem=full\nUMask=0077\nKillMode=mixed\nTimeoutStopSec=15\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=AIEcosystem local model inference API service\nAfter=default.target\n\n[Service]\nType=simple\nWorkingDirectory={}\nEnvironment=\"{}\"\nExecStart={} --home {} --config {} serve\nRestart=on-failure\nRestartSec=5\nNoNewPrivileges=true\nRestrictSUIDSGID=true\nProtectSystem=full\nUMask=0077\nKillMode=mixed\nTimeoutStopSec=15\n\n[Install]\nWantedBy=default.target\n",
         escape_unit_path(&install_home),
         env_home,
         quote_arg(&binary),

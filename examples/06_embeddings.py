@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""Test embeddings + cosine similarity (nomic_embed / nomic-embed-text-v1.5.Q8_0.gguf)."""
+"""Test embeddings + cosine similarity (nomic_embed) via /api/embed and /v1/embeddings."""
 
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from client import brain_chat, cosine_similarity, post_json, print_model_header
+from client import cosine_similarity, post_json, print_model_header
 
 MODEL_ID = "nomic_embed"
 
@@ -22,11 +21,10 @@ def main() -> int:
         "Baking sourdough bread at home",
     ]
 
-    mcp_res = brain_chat({"operation": "embed", "model": MODEL_ID, "input": texts, "input_type": "document"})
-    parsed = json.loads(mcp_res["content"][0]["text"])
-    vecs = parsed["embeddings"]
-    print(f"MCP dimensions  : {parsed['dimensions']} ({len(vecs)} vectors)")
-    assert len(vecs) == 3 and parsed["dimensions"] == 768
+    ollama_res = post_json("/api/embed", {"model": MODEL_ID, "input": texts})
+    vecs = ollama_res["embeddings"]
+    print(f"/api/embed dims : {ollama_res['dimensions']} ({len(vecs)} vectors)")
+    assert len(vecs) == 3 and ollama_res["dimensions"] == 768
 
     sim_related = cosine_similarity(vecs[0], vecs[1])
     sim_unrelated = cosine_similarity(vecs[0], vecs[2])

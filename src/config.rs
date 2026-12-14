@@ -131,18 +131,18 @@ impl From<&ModelProfile> for ModelConfigOverride {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct McpConfig {
+pub struct ApiConfig {
     pub enabled: bool,
     pub http_bind: String,
     pub token_file: PathBuf,
 }
 
-impl Default for McpConfig {
+impl Default for ApiConfig {
     fn default() -> Self {
         Self {
             enabled: true,
             http_bind: "127.0.0.1:7878".to_string(),
-            token_file: PathBuf::from("data/mcp-token"),
+            token_file: PathBuf::from("data/api-token"),
         }
     }
 }
@@ -150,7 +150,7 @@ impl Default for McpConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EngineConfig {
-    pub mcp: McpConfig,
+    pub api: ApiConfig,
     pub data_dir: PathBuf,
     pub manifest_path: PathBuf,
     pub hardware_profile_path: PathBuf,
@@ -176,7 +176,7 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
-            mcp: McpConfig::default(),
+            api: ApiConfig::default(),
             data_dir: PathBuf::from("data"),
             manifest_path: PathBuf::from("models/manifest.toml"),
             hardware_profile_path: PathBuf::from("config/hardware_profile.toml"),
@@ -202,17 +202,6 @@ impl EngineConfig {
             .with_context(|| format!("Failed to read config at {}", path.display()))?;
         let value: serde_json::Value = serde_json::from_str(&raw)
             .with_context(|| format!("Invalid JSON in {}", path.display()))?;
-        // Older releases kept MCP settings under `communicator`. Ignore unrelated agent,
-        // plugins, skills, memory, and UI settings during the migration.
-        if value.get("mcp").is_none()
-            && let Some(old) = value.get("communicator")
-        {
-            let mut cfg = Self::default();
-            if let Some(bind) = old.get("http_bind").and_then(|v| v.as_str()) {
-                cfg.mcp.http_bind = bind.to_string();
-            }
-            return Ok(cfg);
-        }
         serde_json::from_value(value)
             .with_context(|| format!("Invalid engine config in {}", path.display()))
     }
@@ -243,12 +232,12 @@ impl EngineConfig {
         self.data_dir = resolve_under(home, &self.data_dir);
         self.manifest_path = resolve_under(home, &self.manifest_path);
         self.hardware_profile_path = resolve_under(home, &self.hardware_profile_path);
-        self.mcp.token_file = resolve_under(home, &self.mcp.token_file);
+        self.api.token_file = resolve_under(home, &self.api.token_file);
     }
 
     pub fn ensure_dirs(&self) -> Result<()> {
         fs::create_dir_all(&self.data_dir)?;
-        if let Some(parent) = self.mcp.token_file.parent() {
+        if let Some(parent) = self.api.token_file.parent() {
             fs::create_dir_all(parent)?;
         }
         if let Some(parent) = self.hardware_profile_path.parent() {
@@ -257,23 +246,23 @@ impl EngineConfig {
         Ok(())
     }
 
-    pub fn load_or_create_mcp_token(&self) -> Result<String> {
-        if let Ok(token) = std::env::var("AIECO_MCP_TOKEN") {
+    pub fn load_or_create_api_token(&self) -> Result<String> {
+        if let Ok(token) = std::env::var("AIECO_API_TOKEN") {
             if token.trim().len() < 32 {
-                bail!("AIECO_MCP_TOKEN must contain at least 32 characters");
+                bail!("AIECO_API_TOKEN must contain at least 32 characters");
             }
             return Ok(token.trim().to_string());
         }
-        if self.mcp.token_file.exists() {
-            let token = fs::read_to_string(&self.mcp.token_file)
-                .with_context(|| format!("Failed to read {}", self.mcp.token_file.display()))?;
+        if self.api.token_file.exists() {
+            let token = fs::read_to_string(&self.api.token_file)
+                .with_context(|| format!("Failed to read {}", self.api.token_file.display()))?;
             if token.trim().len() < 32 {
-                bail!("MCP token file is invalid: expected at least 32 characters");
+                bail!("API token file is invalid: expected at least 32 characters");
             }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&self.mcp.token_file, fs::Permissions::from_mode(0o600))?;
+                fs::set_permissions(&self.api.token_file, fs::Permissions::from_mode(0o600))?;
             }
             return Ok(token.trim().to_string());
         }
@@ -284,11 +273,11 @@ impl EngineConfig {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        fs::write(&self.mcp.token_file, format!("{token}\n"))?;
+        fs::write(&self.api.token_file, format!("{token}\n"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&self.mcp.token_file, fs::Permissions::from_mode(0o600))?;
+            fs::set_permissions(&self.api.token_file, fs::Permissions::from_mode(0o600))?;
         }
         Ok(token)
     }

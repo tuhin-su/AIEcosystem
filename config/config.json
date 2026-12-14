@@ -1,8 +1,8 @@
 {
-  "mcp": {
+  "api": {
     "enabled": true,
     "http_bind": "127.0.0.1:7878",
-    "token_file": "data/mcp-token"
+    "token_file": "data/api-token"
   },
   "data_dir": "data",
   "manifest_path": "models/manifest.toml",
