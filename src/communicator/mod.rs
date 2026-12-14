@@ -1,4 +1,6 @@
-use crate::runtime::{ManifestModel, ModelSupervisor, OpenAiChatResponse};
+use crate::runtime::{
+    ManifestModel, ModelSupervisor, OpenAiChatResponse, apply_concise_and_thinking_controls,
+};
 use anyhow::{Context, Result, bail};
 use axum::{
     Json, Router,
@@ -124,10 +126,52 @@ fn messages_contain_image(messages: &[Value]) -> bool {
     })
 }
 
+fn resolve_thinking_and_concise(supervisor: &ModelSupervisor, payload: &Value) -> (bool, bool) {
+    let effort_suppress = payload
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .or_else(|| payload.pointer("/reasoning/effort").and_then(Value::as_str))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .and_then(|level| match level.as_str() {
+            "none" | "minimal" | "off" | "disabled" => Some(true),
+            "low" | "medium" | "high" | "xhigh" | "on" => Some(false),
+            _ => None,
+        });
+    let explicit_suppress = payload
+        .get("disable_thinking")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            payload
+                .get("thinking")
+                .and_then(Value::as_bool)
+                .map(|v| !v)
+        })
+        .or_else(|| {
+            payload
+                .pointer("/chat_template_kwargs/enable_thinking")
+                .and_then(Value::as_bool)
+                .map(|v| !v)
+        })
+        .or_else(|| {
+            payload
+                .pointer("/reasoning/enabled")
+                .and_then(Value::as_bool)
+                .map(|v| !v)
+        })
+        .or(effort_suppress);
+    let suppress_thinking = explicit_suppress.unwrap_or(supervisor.disable_thinking);
+    let concise = payload
+        .get("concise")
+        .and_then(Value::as_bool)
+        .unwrap_or(supervisor.concise_responses);
+    (suppress_thinking, concise)
+}
+
 fn prepare_openai_chat_payload(
     supervisor: &ModelSupervisor,
     mut request: Value,
 ) -> std::result::Result<(String, Value), Response> {
+    let (suppress_thinking, concise) = resolve_thinking_and_concise(supervisor, &request);
     let Some(obj) = request.as_object_mut() else {
         return Err(openai_error(
             StatusCode::BAD_REQUEST,
@@ -181,11 +225,25 @@ fn prepare_openai_chat_payload(
             message["role"] = json!("system");
         }
     }
+    let is_ocr = model.backend.as_deref() == Some("llama_ocr2");
+    apply_concise_and_thinking_controls(
+        messages,
+        model.is_thinking_model(),
+        suppress_thinking,
+        concise && !is_ocr,
+    );
     if obj.get("max_tokens").is_none()
         && let Some(max_completion_tokens) = obj.get("max_completion_tokens").cloned()
     {
         obj.insert("max_tokens".to_string(), max_completion_tokens);
     }
+    obj.remove("disable_thinking");
+    obj.remove("thinking");
+    obj.remove("concise");
+    obj.insert(
+        "_aieco_suppress_thinking".to_string(),
+        json!(suppress_thinking),
+    );
     let model_id = model.id.clone();
     obj.insert("model".to_string(), json!(model_id));
     Ok((model_id, request))
@@ -745,6 +803,13 @@ async fn run_brain_operation(state: &McpState, args: &Value) -> Result<Value> {
             } else if messages.is_empty() {
                 bail!("Operation 'chat' requires messages or a prompt");
             }
+            let (suppress_thinking, concise) = resolve_thinking_and_concise(&state.supervisor, args);
+            apply_concise_and_thinking_controls(
+                &mut messages,
+                model.is_thinking_model(),
+                suppress_thinking,
+                concise && operation != "ocr",
+            );
             let default_temperature = if operation == "ocr" { 0.0 } else { 0.7 };
             let temperature = args
                 .get("temperature")
@@ -1697,5 +1762,17 @@ capabilities = ["chat"]
         )
         .unwrap_err();
         assert_eq!(image_resp.status(), StatusCode::BAD_REQUEST);
+
+        assert_eq!(
+            resolve_thinking_and_concise(&state.supervisor, &json!({"reasoning_effort": "none"})),
+            (true, false)
+        );
+        assert_eq!(
+            resolve_thinking_and_concise(
+                &state.supervisor,
+                &json!({"chat_template_kwargs": {"enable_thinking": false}, "concise": true})
+            ),
+            (true, true)
+        );
     }
 }

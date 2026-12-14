@@ -161,6 +161,10 @@ pub struct EngineConfig {
     pub always_load_when_idle: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idle_unload_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disable_thinking: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub concise_responses: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub disabled_models: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -180,6 +184,8 @@ impl Default for EngineConfig {
             primary_model: None,
             always_load_when_idle: None,
             idle_unload_secs: None,
+            disable_thinking: None,
+            concise_responses: None,
             disabled_models: Vec::new(),
             enabled_models: None,
             models: BTreeMap::new(),

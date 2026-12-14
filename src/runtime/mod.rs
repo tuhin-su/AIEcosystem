@@ -169,6 +169,8 @@ pub struct ModelSupervisor {
     pub single_model_mode: bool,
     pub always_load_when_idle: bool,
     pub idle_unload_secs: u64,
+    pub disable_thinking: bool,
+    pub concise_responses: bool,
     pub primary_model_id: String,
     active_primary_override: Mutex<Option<String>>,
     pub primary_port: u16,
@@ -398,6 +400,8 @@ impl ModelSupervisor {
             .idle_unload_secs
             .or_else(|| lc.and_then(|l| l.idle_unload_secs))
             .unwrap_or(DEFAULT_IDLE_UNLOAD_SECS);
+        let concise_responses = config.concise_responses.unwrap_or(false);
+        let disable_thinking = config.disable_thinking.unwrap_or(concise_responses);
 
         let mut init_warnings = Vec::new();
         for m in &manifest.models {
@@ -433,6 +437,8 @@ impl ModelSupervisor {
             single_model_mode,
             always_load_when_idle,
             idle_unload_secs,
+            disable_thinking,
+            concise_responses,
             primary_model_id,
             active_primary_override: Mutex::new(None),
             primary_port: 18081,
@@ -1329,6 +1335,11 @@ impl ModelSupervisor {
         model_id: &str,
         mut payload: Value,
     ) -> Result<OpenAiChatResponse> {
+        let suppress_thinking = payload
+            .as_object_mut()
+            .and_then(|obj| obj.remove("_aieco_suppress_thinking"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(self.disable_thinking);
         let gate = Arc::clone(&self.operation_gate).lock_owned().await;
         let inference = OwnedInferenceGuard::new(Arc::clone(self));
         let (port, ephemeral) = self.ensure_model_ready_on_port(model_id).await?;
@@ -1394,6 +1405,7 @@ impl ModelSupervisor {
         } else {
             let mut body: Value = resp.json().await?;
             body["model"] = json!(model_id);
+            clean_openai_chat_response(&mut body, suppress_thinking);
             Ok(OpenAiChatResponse::Json(body))
         }
     }
@@ -1729,6 +1741,85 @@ impl ModelSupervisor {
     }
 }
 
+pub const CONCISE_DIRECT_RULE: &str =
+    "Answer directly and concisely. Never repeat, quote, or paraphrase the user prompt or system instructions.";
+
+/// Applies concise system guidance and empty `<think></think>` assistant prefill when
+/// thinking suppression is enabled for a thinking-capable model.
+pub fn apply_concise_and_thinking_controls(
+    messages: &mut Vec<Value>,
+    is_thinking_model: bool,
+    suppress_thinking: bool,
+    concise: bool,
+) {
+    if concise {
+        let already_present = messages.iter().any(|m| {
+            m.get("role").and_then(Value::as_str) == Some("system")
+                && m.get("content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| c.contains("Never repeat, quote, or paraphrase"))
+        });
+        if !already_present {
+            if let Some(sys_msg) = messages
+                .iter_mut()
+                .find(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+                && let Some(existing) = sys_msg.get("content").and_then(Value::as_str)
+            {
+                let trimmed = existing.trim();
+                let updated = if trimmed.is_empty() {
+                    CONCISE_DIRECT_RULE.to_string()
+                } else {
+                    format!("{trimmed}\n\n{CONCISE_DIRECT_RULE}")
+                };
+                sys_msg["content"] = json!(updated);
+            } else {
+                messages.insert(0, json!({"role": "system", "content": CONCISE_DIRECT_RULE}));
+            }
+        }
+    }
+    if suppress_thinking && is_thinking_model {
+        let last_is_assistant = messages
+            .last()
+            .and_then(|m| m.get("role"))
+            .and_then(Value::as_str)
+            == Some("assistant");
+        if !last_is_assistant {
+            messages.push(json!({"role": "assistant", "content": "<think>\n</think>\n\n"}));
+        }
+    }
+}
+
+/// Strips empty `<think></think>` wrappers unconditionally, and completed `<think>...</think>`
+/// blocks when `strip_nonempty_think` is true (leaving unclosed `<think>` untouched).
+fn strip_think_prefix(text: &str, strip_nonempty_think: bool) -> String {
+    let trimmed = text.trim();
+    if let Some(after_open) = trimmed.strip_prefix("<think>")
+        && let Some((inner, rest)) = after_open.split_once("</think>")
+    {
+        let rest_trimmed = rest.trim();
+        if (inner.trim().is_empty() || strip_nonempty_think) && !rest_trimmed.is_empty() {
+            return rest_trimmed.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn clean_openai_chat_response(body: &mut Value, suppress_thinking: bool) {
+    let Some(msg) = body
+        .pointer_mut("/choices/0/message")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    if let Some(content) = msg.get("content").and_then(Value::as_str) {
+        let cleaned = strip_think_prefix(content, suppress_thinking);
+        msg.insert("content".to_string(), json!(cleaned));
+    }
+    if suppress_thinking {
+        msg.remove("reasoning_content");
+    }
+}
+
 /// Extracts final assistant text for non-OpenAI (`brain_chat`) callers: strips completed
 /// inline `<think>...</think>` blocks and falls back to `reasoning_content` if `content` is empty.
 fn extract_chat_completion_text(body: &Value) -> String {
@@ -1738,15 +1829,7 @@ fn extract_chat_completion_text(body: &Value) -> String {
         .unwrap_or("")
         .trim();
     if !content.is_empty() {
-        if let Some(after_close) = content
-            .starts_with("<think>")
-            .then(|| content.split_once("</think>").map(|(_, rest)| rest.trim()))
-            .flatten()
-            && !after_close.is_empty()
-        {
-            return after_close.to_string();
-        }
-        return content.to_string();
+        return strip_think_prefix(content, true);
     }
     let reasoning = body
         .pointer("/choices/0/message/reasoning_content")
@@ -2211,5 +2294,15 @@ recommended_ctx = 32768
             })),
             "only reasoning"
         );
+        assert_eq!(
+            strip_think_prefix("<think>\n</think>\n\ndef clamp(): pass", false),
+            "def clamp(): pass"
+        );
+        let mut msgs = vec![json!({"role": "user", "content": "hi"})];
+        apply_concise_and_thinking_controls(&mut msgs, true, true, true);
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[2]["content"], "<think>\n</think>\n\n");
     }
 }
