@@ -23,10 +23,12 @@ llama_cli = "runtimes/llama.cpp/llama-b13171/llama-cli"
 llama_mtmd_cli = "runtimes/llama.cpp/llama-b13171/llama-mtmd-cli"
 
 [lifecycle]
-# Keep exactly one primary model resident in VRAM whenever not gaming.
+# Ollama-style on-demand lifecycle: load only the requested model when a request arrives,
+# and unload automatically after idle_unload_secs of inactivity (0 idle GPU/RAM load).
 primary_model = "qwen3_vl_4b_primary"
 max_concurrent_gpu_models = 1
-always_load_when_idle = true
+always_load_when_idle = false
+idle_unload_secs = 180
 unload_on_gaming = true
 gaming_poll_interval_secs = 3
 gaming_vram_trigger_mib = 500
@@ -55,15 +57,15 @@ size_mib = 2373.5
 mmproj_size_mib = 432.9
 architecture = "qwen3vl"
 purpose = "Primary local chat model"
-tier = "always_on_gpu"
+tier = "on_demand"
 device = "gpu"
 gpu_layers = -1
 context_limit = 262144
 recommended_ctx = 65536
-estimated_vram_mib = 3300
-estimated_ram_mib = 4900
+estimated_vram_mib = 3700
+estimated_ram_mib = 4200
 kv_in_ram = true
-kv_cache_type = "q8_0"
+kv_cache_type = "q4_0"
 flash_attn = true
 runner = "llama-server"
 launch_args = [

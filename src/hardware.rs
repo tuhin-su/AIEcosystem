@@ -312,6 +312,7 @@ impl HardwareProfile {
         ngl: i32,
         use_nkvo: bool,
         cpu_only: bool,
+        kv_cache_type: Option<&str>,
     ) -> Vec<String> {
         let batch_threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -351,15 +352,19 @@ impl HardwareProfile {
                 "0".to_string(),
             ]);
         } else {
+            let kv_type = kv_cache_type
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("q8_0");
             args.extend([
                 "-ngl".to_string(),
                 ngl.to_string(),
                 "-fa".to_string(),
                 "on".to_string(),
                 "-ctk".to_string(),
-                "q8_0".to_string(),
+                kv_type.to_string(),
                 "-ctv".to_string(),
-                "q8_0".to_string(),
+                kv_type.to_string(),
             ]);
             if use_nkvo {
                 args.push("-nkvo".to_string());

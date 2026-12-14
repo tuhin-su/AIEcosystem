@@ -1,4 +1,4 @@
-use crate::config::EngineConfig;
+use crate::config::{EngineConfig, ModelProfile};
 use crate::hardware::{
     GamingStatus, HardwareProfile, check_gaming_and_power_with_vram, current_free_vram_mib,
 };
@@ -31,9 +31,13 @@ pub struct ManifestRuntimes {
     pub onnxruntime_lib: Option<String>,
 }
 
+pub const DEFAULT_IDLE_UNLOAD_SECS: u64 = 180;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ManifestLifecycle {
     pub primary_model: Option<String>,
+    pub always_load_when_idle: Option<bool>,
+    pub idle_unload_secs: Option<u64>,
     pub gaming_poll_interval_secs: Option<u64>,
     pub gaming_vram_trigger_mib: Option<u64>,
     pub gaming_reload_cooldown_secs: Option<u64>,
@@ -63,6 +67,7 @@ pub struct ManifestModel {
     pub recommended_ctx: Option<u32>,
     pub gpu_layers: Option<i32>,
     pub kv_in_ram: Option<bool>,
+    pub kv_cache_type: Option<String>,
 }
 
 fn enabled_by_default() -> bool {
@@ -84,6 +89,9 @@ impl ManifestModel {
 #[derive(Debug, Clone, Serialize)]
 pub struct EngineRuntimeStatus {
     pub active_gpu_model: Option<String>,
+    pub always_load_when_idle: bool,
+    pub idle_unload_secs: u64,
+    pub idle_for_secs: Option<u64>,
     pub gaming_mode: bool,
     pub gaming_reason: Option<String>,
     pub on_ac_power: bool,
@@ -153,7 +161,10 @@ pub struct ModelSupervisor {
     pub manifest: ManifestFile,
     pub hardware: HardwareProfile,
     pub single_model_mode: bool,
+    pub always_load_when_idle: bool,
+    pub idle_unload_secs: u64,
     pub primary_model_id: String,
+    active_primary_override: Mutex<Option<String>>,
     pub primary_port: u16,
     pub operation_gate: Arc<tokio::sync::Mutex<()>>,
     http: Client,
@@ -214,6 +225,15 @@ pub fn load_effective_manifest(
             if let Some(ref prompt_id) = override_cfg.prompt_model_id {
                 model.prompt_model_id = (!prompt_id.trim().is_empty()).then(|| prompt_id.clone());
             }
+            if let Some(ref purpose) = override_cfg.purpose {
+                model.purpose = (!purpose.trim().is_empty()).then(|| purpose.clone());
+            }
+            if let Some(size_mib) = override_cfg.size_mib {
+                model.size_mib = size_mib;
+            }
+            if let Some(mmproj_size_mib) = override_cfg.mmproj_size_mib {
+                model.mmproj_size_mib = Some(mmproj_size_mib);
+            }
             if let Some(ref tier) = override_cfg.tier {
                 model.tier = tier.clone();
             }
@@ -228,6 +248,10 @@ pub fn load_effective_manifest(
             }
             if let Some(kv_in_ram) = override_cfg.kv_in_ram {
                 model.kv_in_ram = Some(kv_in_ram);
+            }
+            if let Some(ref kv_cache_type) = override_cfg.kv_cache_type {
+                model.kv_cache_type =
+                    (!kv_cache_type.trim().is_empty()).then(|| kv_cache_type.clone());
             }
         } else if let Some(ref path) = override_cfg.path {
             manifest.models.push(ManifestModel {
@@ -255,9 +279,9 @@ pub fn load_effective_manifest(
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_string),
-                purpose: None,
-                size_mib: 0.0,
-                mmproj_size_mib: None,
+                purpose: override_cfg.purpose.clone(),
+                size_mib: override_cfg.size_mib.unwrap_or(0.0),
+                mmproj_size_mib: override_cfg.mmproj_size_mib,
                 tier: override_cfg
                     .tier
                     .clone()
@@ -266,6 +290,7 @@ pub fn load_effective_manifest(
                 recommended_ctx: override_cfg.recommended_ctx,
                 gpu_layers: override_cfg.gpu_layers,
                 kv_in_ram: override_cfg.kv_in_ram,
+                kv_cache_type: override_cfg.kv_cache_type.clone(),
             });
         } else {
             tracing::warn!(
@@ -358,6 +383,15 @@ impl ModelSupervisor {
     ) -> Result<Arc<Self>> {
         let (manifest, primary_model_id) = load_effective_manifest(&root_dir, config)?;
         let single_model_mode = config.single_model_mode;
+        let lc = manifest.lifecycle.as_ref();
+        let always_load_when_idle = config
+            .always_load_when_idle
+            .or_else(|| lc.and_then(|l| l.always_load_when_idle))
+            .unwrap_or(false);
+        let idle_unload_secs = config
+            .idle_unload_secs
+            .or_else(|| lc.and_then(|l| l.idle_unload_secs))
+            .unwrap_or(DEFAULT_IDLE_UNLOAD_SECS);
 
         let mut init_warnings = Vec::new();
         for m in &manifest.models {
@@ -391,7 +425,10 @@ impl ModelSupervisor {
             manifest,
             hardware,
             single_model_mode,
+            always_load_when_idle,
+            idle_unload_secs,
             primary_model_id,
+            active_primary_override: Mutex::new(None),
             primary_port: 18081,
             operation_gate: Arc::new(tokio::sync::Mutex::new(())),
             http: Client::builder()
@@ -411,8 +448,68 @@ impl ModelSupervisor {
         }))
     }
 
-    pub fn primary_model_id(&self) -> String {
+    pub fn configured_primary_model_id(&self) -> String {
         self.primary_model_id.clone()
+    }
+
+    pub fn primary_model_id(&self) -> String {
+        self.active_primary_override
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| self.primary_model_id.clone())
+    }
+
+    /// Promotes any available chat-capable model named in a request to act as the
+    /// active primary model until the engine unloads on idle or switches again.
+    pub fn activate_request_primary(&self, model_id: &str) {
+        let Some(model) = self.find_available_model(model_id) else {
+            return;
+        };
+        let is_chat_llama = matches!(
+            model.backend.as_deref().unwrap_or("llama"),
+            "llama" | "llama_ocr2"
+        ) && model.supports("chat");
+        if !is_chat_llama {
+            return;
+        }
+        let next = (model.id != self.primary_model_id).then(|| model.id.clone());
+        let mut guard = self.active_primary_override.lock().unwrap();
+        if *guard != next {
+            if let Some(ref active) = next {
+                tracing::info!("Request named model '{active}'; promoting it to act as active primary");
+            } else {
+                tracing::info!("Restored configured primary model '{}'", self.primary_model_id);
+            }
+            *guard = next;
+        }
+    }
+
+    pub fn export_model_profile(&self, model_id: &str, set_as_primary: bool) -> Result<ModelProfile> {
+        let model = self
+            .find_model(model_id)
+            .with_context(|| format!("Model '{model_id}' is not registered"))?;
+        let (size_mib, mmproj_size_mib) = effective_model_sizes(&self.root_dir, model);
+        Ok(ModelProfile {
+            schema_version: 1,
+            id: model.id.clone(),
+            backend: model.backend.clone(),
+            path: model.path.clone(),
+            mmproj_path: model.mmproj_path.clone(),
+            vae_path: model.vae_path.clone(),
+            encoder_model_id: model.encoder_model_id.clone(),
+            prompt_model_id: model.prompt_model_id.clone(),
+            purpose: model.purpose.clone(),
+            size_mib: (size_mib > 0.0).then_some(size_mib),
+            mmproj_size_mib: (mmproj_size_mib > 0.0).then_some(mmproj_size_mib),
+            tier: Some(model.tier.clone()),
+            capabilities: model.capabilities.clone(),
+            recommended_ctx: model.recommended_ctx,
+            gpu_layers: model.gpu_layers,
+            kv_in_ram: model.kv_in_ram,
+            kv_cache_type: model.kv_cache_type.clone(),
+            set_as_primary: set_as_primary.then_some(true),
+        })
     }
 
     pub fn is_model_enabled(&self, model: &ManifestModel) -> bool {
@@ -766,9 +863,10 @@ impl ModelSupervisor {
                 (Some(m_ngl), _) => m_ngl,
                 (None, f_ngl) => f_ngl,
             };
-            let safe_nkvo = model.kv_in_ram.unwrap_or(fit.use_nkvo)
-                || fit.use_nkvo
-                || model_ctx > self.hardware.prefer_kv_in_ram_above_ctx;
+            let safe_nkvo = match model.kv_in_ram {
+                Some(explicit) => explicit || fit.use_nkvo,
+                None => fit.use_nkvo || model_ctx > self.hardware.prefer_kv_in_ram_above_ctx,
+            };
             (
                 model_ctx,
                 safe_ngl,
@@ -784,6 +882,7 @@ impl ModelSupervisor {
             ngl,
             nkvo,
             cpu_only,
+            model.kv_cache_type.as_deref(),
         );
         if model
             .capabilities
@@ -843,10 +942,17 @@ impl ModelSupervisor {
             let _ = proc.child.wait();
             tracing::info!("Unloaded model '{}'", proc.model_id);
         }
+        *self.attached_external_gpu.lock().unwrap() = false;
+        *self.gaming_last_used_at.lock().unwrap() = None;
+    }
+
+    pub fn unload_to_idle(&self) {
+        self.unload_gpu_model();
+        *self.active_primary_override.lock().unwrap() = None;
     }
 
     pub fn shutdown_all(&self) {
-        self.unload_gpu_model();
+        self.unload_to_idle();
     }
 
     fn collect_known_pids(&self) -> HashSet<u32> {
@@ -868,7 +974,47 @@ impl ModelSupervisor {
         check_gaming_and_power_with_vram(&own_pids, vram_trig, &hints, need_free_vram)
     }
 
-    pub fn poll_gaming_tick(&self) -> GamingStatus {
+    fn reap_dead_gpu_proc(&self) -> Option<String> {
+        let mut guard = self.gpu_proc.lock().unwrap();
+        if let Some(ref mut proc) = *guard {
+            match proc.child.try_wait() {
+                Ok(None) => return Some(proc.model_id.clone()),
+                Ok(Some(exit_status)) => {
+                    let id = proc.model_id.clone();
+                    guard.take();
+                    *self.gaming_last_used_at.lock().unwrap() = None;
+                    *self.active_primary_override.lock().unwrap() = None;
+                    tracing::warn!("Reaped exited llama-server for '{id}' ({exit_status})");
+                    return None;
+                }
+                Err(_) => return Some(proc.model_id.clone()),
+            }
+        }
+        None
+    }
+
+    fn should_idle_unload_now(&self) -> Option<u64> {
+        let has_loaded = self.reap_dead_gpu_proc().is_some();
+        let active = self.active_inference_count.load(Ordering::SeqCst);
+        let elapsed = self
+            .gaming_last_used_at
+            .lock()
+            .unwrap()
+            .map(|t| t.elapsed().as_secs());
+        if should_idle_unload(
+            has_loaded,
+            self.always_load_when_idle,
+            self.idle_unload_secs,
+            active,
+            elapsed,
+        ) {
+            elapsed
+        } else {
+            None
+        }
+    }
+
+    pub fn poll_lifecycle_tick(&self) -> GamingStatus {
         let lc = self.manifest.lifecycle.as_ref();
         let cooldown = lc.and_then(|l| l.gaming_reload_cooldown_secs).unwrap_or(45);
         let min_free = lc
@@ -898,7 +1044,7 @@ impl ModelSupervisor {
                 );
             }
             if !busy_or_recent {
-                self.unload_gpu_model();
+                self.unload_to_idle();
             }
         } else if was_active {
             let mut ended = self.gaming_ended_at.lock().unwrap();
@@ -909,28 +1055,51 @@ impl ModelSupervisor {
                 *self.gaming_active.lock().unwrap() = false;
                 *self.gaming_reason.lock().unwrap() = None;
                 *ended = None;
-                tracing::info!("Gaming Mode ended; reloading primary model");
-                let primary = self.primary_model_id();
-                let _ = self.ensure_gpu_model(&primary);
+                if self.always_load_when_idle {
+                    tracing::info!("Gaming Mode ended; reloading primary model");
+                    let primary = self.primary_model_id();
+                    let _ = self.ensure_gpu_model(&primary);
+                } else {
+                    tracing::info!("Gaming Mode ended; staying unloaded until next request");
+                }
             }
+        } else if let Some(idle_secs) = self.should_idle_unload_now()
+            && let Ok(_gate) = self.operation_gate.try_lock()
+            && let Some(confirmed_idle) = self.should_idle_unload_now()
+        {
+            tracing::info!(
+                "Model idle for {}s (limit {}s); unloading to free RAM/VRAM",
+                confirmed_idle.max(idle_secs),
+                self.idle_unload_secs
+            );
+            self.unload_to_idle();
         }
         status
     }
 
     pub fn status(&self) -> EngineRuntimeStatus {
         let active_gpu_model = self
-            .gpu_proc
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|p| p.model_id.clone())
+            .reap_dead_gpu_proc()
             .or_else(|| {
                 (*self.attached_external_gpu.lock().unwrap()
                     || is_local_port_alive(self.primary_port))
                 .then(|| format!("{} (external/serve)", self.primary_model_id()))
             });
+        let idle_for_secs = if active_gpu_model.is_some()
+            && self.active_inference_count.load(Ordering::SeqCst) == 0
+        {
+            self.gaming_last_used_at
+                .lock()
+                .unwrap()
+                .map(|t| t.elapsed().as_secs())
+        } else {
+            None
+        };
         EngineRuntimeStatus {
             active_gpu_model,
+            always_load_when_idle: self.always_load_when_idle,
+            idle_unload_secs: self.idle_unload_secs,
+            idle_for_secs,
             gaming_mode: *self.gaming_active.lock().unwrap(),
             gaming_reason: self.gaming_reason.lock().unwrap().clone(),
             on_ac_power: *self.on_ac_power.lock().unwrap(),
@@ -942,6 +1111,16 @@ impl ModelSupervisor {
         let url = format!("http://127.0.0.1:{port}/health");
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
         while Instant::now() < deadline {
+            if port == self.primary_port {
+                let mut guard = self.gpu_proc.lock().unwrap();
+                if let Some(ref mut proc) = *guard
+                    && let Ok(Some(status)) = proc.child.try_wait()
+                {
+                    let id = proc.model_id.clone();
+                    guard.take();
+                    bail!("llama-server for '{id}' exited during startup ({status})");
+                }
+            }
             if let Ok(resp) = self.http.get(&url).send().await
                 && resp.status().is_success()
             {
@@ -1461,7 +1640,7 @@ impl ModelSupervisor {
         })
         .await
         .context("Image generation task failed")?;
-        let restore = if !*self.gaming_active.lock().unwrap() {
+        let restore = if self.always_load_when_idle && !*self.gaming_active.lock().unwrap() {
             self.ensure_gpu_model(&self.primary_model_id())
         } else {
             Ok(())
@@ -1544,6 +1723,20 @@ impl ModelSupervisor {
             .to_string();
         Ok(text)
     }
+}
+
+pub fn should_idle_unload(
+    has_loaded_model: bool,
+    always_load_when_idle: bool,
+    idle_unload_secs: u64,
+    active_inference_count: usize,
+    elapsed_since_last_use_secs: Option<u64>,
+) -> bool {
+    has_loaded_model
+        && !always_load_when_idle
+        && idle_unload_secs > 0
+        && active_inference_count == 0
+        && elapsed_since_last_use_secs.is_some_and(|elapsed| elapsed >= idle_unload_secs)
 }
 
 pub fn is_local_port_alive(port: u16) -> bool {
@@ -1864,5 +2057,90 @@ capabilities = ["embeddings"]
 
         config.primary_model = Some("embed".to_string());
         assert!(ModelSupervisor::load(root.path.clone(), &config, dummy_hardware()).is_err());
+    }
+
+    #[test]
+    fn ollama_idle_unload_and_lifecycle_config_work() {
+        assert!(!should_idle_unload(false, false, 180, 0, Some(500)));
+        assert!(!should_idle_unload(true, true, 180, 0, Some(500)));
+        assert!(!should_idle_unload(true, false, 0, 0, Some(500)));
+        assert!(!should_idle_unload(true, false, 180, 1, Some(500)));
+        assert!(!should_idle_unload(true, false, 180, 0, Some(179)));
+        assert!(!should_idle_unload(true, false, 180, 0, None));
+        assert!(should_idle_unload(true, false, 180, 0, Some(180)));
+
+        let root = TempRoot::new("ollama-lifecycle");
+        root.touch("runtimes/llama.cpp/llama-b13171/llama-server");
+        root.touch("models/primary.gguf");
+        root.write(
+            "models/manifest.toml",
+            r#"
+[lifecycle]
+primary_model = "primary"
+always_load_when_idle = false
+idle_unload_secs = 90
+
+[[models]]
+id = "primary"
+path = "models/primary.gguf"
+capabilities = ["chat"]
+"#,
+        );
+        let mut config = EngineConfig::default();
+        let sup = ModelSupervisor::load(root.path.clone(), &config, dummy_hardware()).unwrap();
+        assert!(!sup.always_load_when_idle);
+        assert_eq!(sup.idle_unload_secs, 90);
+
+        config.always_load_when_idle = Some(true);
+        config.idle_unload_secs = Some(420);
+        let overridden = ModelSupervisor::load(root.path.clone(), &config, dummy_hardware()).unwrap();
+        assert!(overridden.always_load_when_idle);
+        assert_eq!(overridden.idle_unload_secs, 420);
+    }
+
+    #[test]
+    fn request_named_model_promotes_to_primary_and_profile_exports() {
+        let root = TempRoot::new("dynamic-primary-profile");
+        root.touch("runtimes/llama.cpp/llama-b13171/llama-server");
+        root.touch("models/chat_a.gguf");
+        root.touch("models/chat_b.gguf");
+        root.write(
+            "models/manifest.toml",
+            r#"
+[lifecycle]
+primary_model = "chat_a"
+
+[[models]]
+id = "chat_a"
+path = "models/chat_a.gguf"
+capabilities = ["chat"]
+
+[[models]]
+id = "chat_b"
+path = "models/chat_b.gguf"
+purpose = "Imported reasoning model"
+capabilities = ["chat", "thinking"]
+recommended_ctx = 32768
+"#,
+        );
+        let config = EngineConfig::default();
+        let sup = ModelSupervisor::load(root.path.clone(), &config, dummy_hardware()).unwrap();
+        assert_eq!(sup.primary_model_id(), "chat_a");
+        sup.activate_request_primary("chat_b");
+        assert_eq!(sup.primary_model_id(), "chat_b");
+        assert_eq!(sup.configured_primary_model_id(), "chat_a");
+        sup.unload_to_idle();
+        assert_eq!(sup.primary_model_id(), "chat_a");
+
+        let profile = sup.export_model_profile("chat_b", true).unwrap();
+        assert_eq!(profile.id, "chat_b");
+        assert_eq!(profile.set_as_primary, Some(true));
+        let mut imported_cfg = EngineConfig::default();
+        imported_cfg
+            .models
+            .insert(profile.id.clone(), (&profile).into());
+        imported_cfg.primary_model = Some(profile.id.clone());
+        let sup2 = ModelSupervisor::load(root.path.clone(), &imported_cfg, dummy_hardware()).unwrap();
+        assert_eq!(sup2.configured_primary_model_id(), "chat_b");
     }
 }

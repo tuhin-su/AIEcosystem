@@ -201,6 +201,8 @@ async fn openai_models_endpoint(State(state): State<McpState>, headers: HeaderMa
         );
     }
     let primary_id = state.supervisor.primary_model_id();
+    let configured_primary_id = state.supervisor.configured_primary_model_id();
+    let active_gpu_id = state.supervisor.status().active_gpu_model;
     let data = state
         .supervisor
         .available_models()
@@ -217,6 +219,10 @@ async fn openai_models_endpoint(State(state): State<McpState>, headers: HeaderMa
                 "created": 0,
                 "owned_by": "aiecosystem",
                 "primary": model.id == primary_id,
+                "configured_primary": model.id == configured_primary_id,
+                "active": active_gpu_id.as_deref() == Some(model.id.as_str()),
+                "recommended_ctx": model.recommended_ctx,
+                "purpose": model.purpose,
                 "capabilities": model.capabilities,
             })
         })
@@ -237,10 +243,18 @@ async fn openai_chat_completions_endpoint(
             "Invalid or missing bearer token",
         );
     }
+    let explicit_named_model = request
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|m| !m.is_empty() && !matches!(m, "default" | "primary"));
     let (model_id, payload) = match prepare_openai_chat_payload(&state.supervisor, request) {
         Ok(parsed) => parsed,
         Err(response) => return response,
     };
+    if explicit_named_model {
+        state.supervisor.activate_request_primary(&model_id);
+    }
     match state
         .supervisor
         .openai_chat_completions(&model_id, payload)
@@ -621,6 +635,9 @@ async fn run_brain_operation(state: &McpState, args: &Value) -> Result<Value> {
         .and_then(Value::as_str)
         .unwrap_or("auto");
     let requested_model = args.get("model").and_then(Value::as_str);
+    if let Some(explicit) = requested_model.map(str::trim).filter(|m| !m.is_empty()) {
+        state.supervisor.activate_request_primary(explicit);
+    }
     let mut routed_args = args.clone();
     let operation = if operation_arg == "auto" && requested_model.is_none() {
         if state.supervisor.available_models().count() > 1 {

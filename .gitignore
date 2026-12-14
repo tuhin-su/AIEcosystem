@@ -1,6 +1,9 @@
 /target
 /runtimes/
 /data/
+/examples/out/
+__pycache__/
+*.py[cod]
 /\.venv/
 /config/users.json
 /config/hardware_profile.toml
