@@ -84,6 +84,12 @@ impl ManifestModel {
             .as_ref()
             .is_some_and(|capabilities| capabilities.iter().any(|item| item == capability))
     }
+
+    pub fn is_thinking_model(&self) -> bool {
+        self.supports("thinking")
+            || self.supports("deep_reasoning")
+            || self.supports("heavy_reasoning")
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1261,11 +1267,14 @@ impl ModelSupervisor {
         max_tokens: u32,
     ) -> Result<Value> {
         let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
-        let is_ocr = self
-            .find_model(model_id)
-            .is_some_and(|model| model.backend.as_deref() == Some("llama_ocr2"));
+        let model = self.find_model(model_id);
+        let is_ocr = model.is_some_and(|m| m.backend.as_deref() == Some("llama_ocr2"));
+        let is_thinking = model.is_some_and(ManifestModel::is_thinking_model);
         let (top_p, min_p, repeat_penalty, presence_penalty, frequency_penalty) = if is_ocr {
             (1.0, 0.0, 1.0, 0.0, 0.0)
+        } else if is_thinking {
+            // Preserve natural chain-of-thought sampling for thinking/reasoning models.
+            (0.95, 0.0, 1.05, 0.0, 0.0)
         } else {
             (0.88, 0.06, 1.24, 0.55, 0.45)
         };
@@ -1716,13 +1725,45 @@ impl ModelSupervisor {
         let body = self
             .chat_completion_raw(model_id, messages, temperature, max_tokens)
             .await?;
-        let text = body
-            .pointer("/choices/0/message/content")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        Ok(text)
+        Ok(extract_chat_completion_text(&body))
     }
+}
+
+/// Extracts final assistant text for non-OpenAI (`brain_chat`) callers: strips completed
+/// inline `<think>...</think>` blocks and falls back to `reasoning_content` if `content` is empty.
+fn extract_chat_completion_text(body: &Value) -> String {
+    let content = body
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if !content.is_empty() {
+        if let Some(after_close) = content
+            .starts_with("<think>")
+            .then(|| content.split_once("</think>").map(|(_, rest)| rest.trim()))
+            .flatten()
+            && !after_close.is_empty()
+        {
+            return after_close.to_string();
+        }
+        return content.to_string();
+    }
+    let reasoning = body
+        .pointer("/choices/0/message/reasoning_content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if reasoning.is_empty() {
+        return String::new();
+    }
+    if body
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+        == Some("length")
+    {
+        return format!("[Incomplete reasoning — increase max_tokens]\n{reasoning}");
+    }
+    reasoning.to_string()
 }
 
 pub fn should_idle_unload(
@@ -2142,5 +2183,33 @@ recommended_ctx = 32768
         imported_cfg.primary_model = Some(profile.id.clone());
         let sup2 = ModelSupervisor::load(root.path.clone(), &imported_cfg, dummy_hardware()).unwrap();
         assert_eq!(sup2.configured_primary_model_id(), "chat_b");
+    }
+
+    #[test]
+    fn extract_chat_completion_text_handles_thinking_outputs() {
+        assert_eq!(
+            extract_chat_completion_text(&json!({
+                "choices": [{"finish_reason": "stop", "message": {"content": "Final answer"}}]
+            })),
+            "Final answer"
+        );
+        assert_eq!(
+            extract_chat_completion_text(&json!({
+                "choices": [{"finish_reason": "stop", "message": {"content": "<think>\nstep 1\n</think>\n\ndef f(): pass"}}]
+            })),
+            "def f(): pass"
+        );
+        assert_eq!(
+            extract_chat_completion_text(&json!({
+                "choices": [{"finish_reason": "length", "message": {"content": "", "reasoning_content": "half thought"}}]
+            })),
+            "[Incomplete reasoning — increase max_tokens]\nhalf thought"
+        );
+        assert_eq!(
+            extract_chat_completion_text(&json!({
+                "choices": [{"finish_reason": "stop", "message": {"content": "", "reasoning_content": "only reasoning"}}]
+            })),
+            "only reasoning"
+        );
     }
 }

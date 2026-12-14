@@ -20,13 +20,13 @@ def main() -> int:
             "model": MODEL_ID,
             "prompt": "Write a concise Python function `is_valid_port(port: int) -> bool` checking 1..65535.",
             "temperature": 0.2,
-            "max_tokens": 300,
+            "max_tokens": 1536,
         },
         timeout=600,
     )
     text = resp["content"][0]["text"].strip()
     print(text)
-    assert text, "Expected non-empty response from qwen3_14b_heavy"
+    assert text and "def is_valid_port" in text, "Expected non-empty Python function from qwen3_14b_heavy"
     return 0
 
 

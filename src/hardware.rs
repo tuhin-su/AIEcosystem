@@ -334,8 +334,6 @@ impl HardwareProfile {
             "-lm".to_string(),
             self.load_mode.clone(),
             "-cb".to_string(),
-            "--cache-reuse".to_string(),
-            "256".to_string(),
             "--no-warmup".to_string(),
         ];
 

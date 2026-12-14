@@ -26,13 +26,15 @@ def main() -> int:
                 }
             ],
             "temperature": 0.2,
-            "max_tokens": 384,
+            "max_tokens": 1536,
         },
     )
     msg = resp["choices"][0]["message"]
-    print(f"/v1 reply      : {msg.get('content', '').strip()}")
+    v1_text = (msg.get("content") or "").strip()
+    print(f"/v1 reply      : {v1_text}")
     if msg.get("reasoning_content"):
         print(f"Reasoning preview: {msg['reasoning_content'][:140].strip()}...")
+    assert v1_text, "Expected non-empty /v1 content from qwen3_vl_8b_thinking"
 
     models = get_json("/v1/models")["data"]
     entry = next(m for m in models if m["id"] == MODEL_ID)
@@ -44,10 +46,12 @@ def main() -> int:
             "operation": "chat",
             "model": MODEL_ID,
             "prompt": "Give one security tip for reviewing CTF web login forms.",
-            "max_tokens": 256,
+            "max_tokens": 1536,
         }
     )
-    print(f"MCP reply      : {mcp_res['content'][0]['text'].strip()}")
+    mcp_text = mcp_res["content"][0]["text"].strip()
+    print(f"MCP reply      : {mcp_text}")
+    assert mcp_text, "Expected non-empty MCP reply from qwen3_vl_8b_thinking"
     return 0
 
 
