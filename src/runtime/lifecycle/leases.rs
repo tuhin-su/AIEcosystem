@@ -39,7 +39,7 @@ impl Drop for OwnedInferenceGuard {
 }
 
 pub struct OwnedChatLease {
-    pub(crate) _gate: tokio::sync::OwnedMutexGuard<()>,
-    pub(crate) _inference: OwnedInferenceGuard,
+    pub(crate) _gate: Option<tokio::sync::OwnedMutexGuard<()>>,
+    pub(crate) _inference: Option<OwnedInferenceGuard>,
     pub(crate) _ephemeral: Option<EphemeralServerHandle>,
 }
