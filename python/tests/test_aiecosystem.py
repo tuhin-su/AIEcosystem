@@ -163,7 +163,8 @@ class _UnixMockServer:
                         "ok": True,
                         "response": {
                             "model": req.get("model", "nomic_embed"),
-                            "dimensions": 2,
+                            "dimensions": req.get("dimensions", 2),
+                            "task_type": req.get("task_type"),
                             "embeddings": [[1.0, 0.0], [0.0, 1.0]],
                         },
                     }
@@ -187,9 +188,30 @@ class _UnixMockServer:
                         "output_size": [2048, 2048],
                     }
                 elif action == "segment":
-                    resp = {"ok": True, "response": {"mask_area": 42, "image_b64": req.get("image")}}
+                    resp = {
+                        "ok": True,
+                        "response": {
+                            "mask_area": 42,
+                            "image_b64": req.get("image"),
+                            "instance_count": 2,
+                            "instances": [{"id": 1, "area_px": 100}, {"id": 2, "area_px": 80}],
+                            "embedding": [0.5, 0.5],
+                            "cellprob_threshold": req.get("cellprob_threshold"),
+                            "include_flows": req.get("include_flows", False),
+                        },
+                    }
                 elif action == "features":
-                    resp = {"ok": True, "response": {"dim": 768, "image_b64": req.get("image")}}
+                    resp = {
+                        "ok": True,
+                        "response": {
+                            "dim": 768,
+                            "image_b64": req.get("image"),
+                            "features": [1.0, 0.0],
+                            "patch_grid": [16, 16],
+                            "patches": [[1.0, 0.0]] if req.get("include_patches") else [],
+                            "image_size": req.get("image_size"),
+                        },
+                    }
                 else:
                     resp = {"ok": False, "error": f"unexpected {action}"}
                 conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
@@ -557,6 +579,118 @@ class TestPythonSdk(unittest.TestCase):
             finally:
                 httpd.shutdown()
                 httpd.server_close()
+
+    def test_full_model_capabilities_exposed_in_sdk(self) -> None:
+        from aiecosystem import FeaturesResult, SegmentResult
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _make_fake_home(home)
+            sock_path = home / "data/brain.sock"
+            srv = _UnixMockServer(sock_path)
+            try:
+                brain = Brain(home=home)
+                # 1. Chat: tools, ask_json, reasoning_effort
+                chat = ChatModel(brain, "primary_chat")
+                jres = chat.ask_json("return json", schema={"name": "out", "schema": {"type": "object"}})
+                self.assertEqual(srv.requests[-1]["payload"]["response_format"]["type"], "json_schema")
+                self.assertIn("[primary_chat]", jres.text)
+
+                tres = chat.ask(
+                    "call tool",
+                    tools=[{"type": "function", "function": {"name": "ping"}}],
+                    tool_choice="auto",
+                    reasoning_effort="low",
+                )
+                self.assertEqual(srv.requests[-1]["payload"]["tool_choice"], "auto")
+                self.assertEqual(srv.requests[-1]["payload"]["reasoning_effort"], "low")
+                self.assertEqual(tres.tool_calls, [])
+
+                # 2. OCR: multi-page list of images
+                ocr_res = OcrModel(brain).read([b"page1", b"page2"], prompt=None)
+                content_parts = srv.requests[-1]["payload"]["messages"][-1]["content"]
+                self.assertEqual(sum(1 for p in content_parts if p["type"] == "image_url"), 2)
+                self.assertIn("[unlimited_ocr_2]", ocr_res.text)
+
+                # 3. Embeddings: task_type + Matryoshka dimensions
+                emb_m = EmbeddingModel(brain)
+                q_emb = emb_m.embed_query("search term", dimensions=256)
+                self.assertEqual(srv.requests[-1]["task_type"], "search_query")
+                self.assertEqual(q_emb.dimensions, 256)
+                emb_m.embed_documents(["doc one", "doc two"], dimensions=128)
+                self.assertEqual(srv.requests[-1]["task_type"], "search_document")
+
+                # 4. FLUX: full sampling controls + inpaint
+                gen = ImageGenModel(brain, "flux_3_klein")
+                img = gen.generate(
+                    "neon bridge",
+                    steps=24,
+                    cfg_scale=2.5,
+                    guidance=4.0,
+                    sampling_method="dpm++2m",
+                    seed=777,
+                    negative_prompt="blurry",
+                )
+                gen_req = srv.requests[-1]
+                self.assertEqual(gen_req["steps"], 24)
+                self.assertEqual(gen_req["cfg_scale"], 2.5)
+                self.assertEqual(gen_req["guidance"], 4.0)
+                self.assertEqual(gen_req["sampling_method"], "dpm++2m")
+                self.assertEqual(gen_req["seed"], 777)
+                self.assertEqual(gen_req["negative_prompt"], "blurry")
+
+                inpainted = gen.inpaint(img, b"mask_png", "replace sky", strength=0.85)
+                self.assertIn("mask_image", srv.requests[-1])
+                self.assertIn("init_image", srv.requests[-1])
+                self.assertAlmostEqual(srv.requests[-1]["strength"], 0.85)
+                self.assertIsInstance(inpainted, ImageResult)
+
+                # 5. ONNX CPSAM + DINOv2 rich outputs (dict-compatible + typed helpers)
+                seg = OnnxModel(brain, "cpsam_segmentation").segment(
+                    img,
+                    cellprob_threshold=0.6,
+                    min_size=25,
+                    include_flows=True,
+                )
+                self.assertIsInstance(seg, SegmentResult)
+                self.assertEqual(seg.instance_count, 2)
+                self.assertEqual(seg.embedding, [0.5, 0.5])
+                self.assertEqual(srv.requests[-1]["cellprob_threshold"], 0.6)
+                self.assertTrue(srv.requests[-1]["include_flows"])
+
+                feats = OnnxModel(brain, "dinov2_features").features(
+                    img,
+                    include_patches=True,
+                    image_size=224,
+                )
+                self.assertIsInstance(feats, FeaturesResult)
+                self.assertEqual(feats.patch_grid, (16, 16))
+                self.assertEqual(len(feats.patches), 1)
+                self.assertAlmostEqual(feats.cosine([1.0, 0.0]), 1.0)
+                self.assertEqual(srv.requests[-1]["image_size"], 224)
+
+                # 6. Omitted or empty model_id auto-selects the default model per capability
+                default_gen = ImageGenModel(brain)
+                self.assertEqual(default_gen.model_id, "flux_3_klein")
+                self.assertEqual(bytes(default_gen.generate("default gen")), b"GEN_PNG_BYTES")
+
+                empty_gen = ImageGenModel(brain, model_id="")
+                self.assertEqual(empty_gen.model_id, "flux_3_klein")
+                self.assertEqual(bytes(empty_gen.generate("empty gen")), b"GEN_PNG_BYTES")
+
+                self.assertEqual(OcrModel(brain).model_id, "unlimited_ocr_2")
+                self.assertEqual(EmbeddingModel(brain).model_id, "nomic_embed")
+                self.assertEqual(ChatModel(brain).model_id, "primary")
+
+                # OnnxModel(brain) with no model_id auto-routes segment vs features
+                onnx_default = OnnxModel(brain)
+                self.assertEqual(onnx_default.model_id, "")
+                self.assertEqual(onnx_default.segment(img).instance_count, 2)
+                self.assertEqual(srv.requests[-1].get("model"), None)
+                self.assertEqual(onnx_default.features(img).patch_grid, (16, 16))
+                self.assertEqual(srv.requests[-1].get("model"), None)
+            finally:
+                srv.close()
 
 
 if __name__ == "__main__":

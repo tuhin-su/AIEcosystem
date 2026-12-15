@@ -17,32 +17,49 @@ pub struct InternalDelegationRequest {
     pub ref_images: Option<Vec<String>>,
     pub init_image: Option<String>,
     pub strength: Option<f32>,
+    pub steps: Option<u32>,
+    pub cfg_scale: Option<f32>,
+    pub guidance: Option<f32>,
+    pub seed: Option<i64>,
+    pub negative_prompt: Option<String>,
+    pub sampling_method: Option<String>,
+    pub mask_image: Option<String>,
+    pub control_image: Option<String>,
+    pub control_strength: Option<f32>,
+    pub dimensions: Option<usize>,
+    pub task_type: Option<String>,
     pub scale: Option<u32>,
     pub tile_size: Option<u32>,
     pub image_base64: Option<String>,
     pub image_path: Option<String>,
+    pub images: Option<Vec<String>>,
     pub point: Option<[f32; 2]>,
+    pub cellprob_threshold: Option<f32>,
+    pub min_size: Option<usize>,
+    pub include_flows: Option<bool>,
+    pub include_patches: Option<bool>,
+    pub image_size: Option<u32>,
 }
 
 pub(crate) fn model_delegation_param_spec(backend: &str, caps: &[String]) -> String {
     let has = |c: &str| caps.iter().any(|x| x == c);
     if has("embeddings") {
-        return "inputs:string[] | prompt:string".to_string();
+        return "inputs:string[] | prompt:string, dimensions?:usize, task_type?:'search_query'|'search_document'|'clustering'|'classification'".to_string();
     }
     if has("image_generation") {
-        return "prompt:string, width?:u32, height?:u32, enhance_prompt?:bool, image_base64?|image_path?, ref_images?:string[], strength?:f32".to_string();
+        return "prompt:string, width?:u32, height?:u32, enhance_prompt?:bool, ref_images?:string[], init_image?:string, strength?:f32, steps?:u32, cfg_scale?:f32, guidance?:f32, seed?:i64, negative_prompt?:string, sampling_method?:string, mask_image?:string, control_image?:string, control_strength?:f32".to_string();
     }
     if has("image_upscale") || has("upscale") {
         return "image_base64|image_path, scale?:4|8, tile_size?:u32".to_string();
     }
     if backend == "onnx" {
         if has("segmentation") {
-            return "image_base64|image_path, point?:[x,y]".to_string();
+            return "image_base64|image_path, cellprob_threshold?:f32, min_size?:usize, include_flows?:bool".to_string();
         }
-        return "image_base64|image_path".to_string();
+        return "image_base64|image_path, include_patches?:bool, image_size?:u32".to_string();
     }
     if has("vision") || has("ocr") {
-        return "prompt:string, system?:string, temperature?:f32, max_tokens?:u32, disable_thinking?:bool, image_base64?|image_path?".to_string();
+        return "prompt:string, system?:string, temperature?:f32, max_tokens?:u32, disable_thinking?:bool, image_base64?|image_path?|images?:string[]".to_string();
     }
     "prompt:string, system?:string, temperature?:f32, max_tokens?:u32, disable_thinking?:bool".to_string()
 }

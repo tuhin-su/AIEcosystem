@@ -9,19 +9,61 @@ from .types import (
     AIEcosystemError,
     ChatResult,
     EmbeddingResult,
+    FeaturesResult,
     ImageInput,
     ImageResult,
     ModelInfo,
+    SegmentResult,
     UpscaleResult,
 )
+
+
+def _resolve_backend(backend: Any) -> Any:
+    if backend is None:
+        from .brain import Brain
+
+        return Brain(auto_start=True)
+    if isinstance(backend, str):
+        kind = backend.strip().lower()
+        if kind in ("", "aiecosystem", "brain", "local"):
+            from .brain import Brain
+
+            return Brain(auto_start=True)
+        if kind in ("api", "http", "apiclient"):
+            from .api_client import APIClient
+
+            return APIClient()
+        raise AIEcosystemError(
+            f"Unsupported backend '{backend}'. Pass a Brain/APIClient instance or 'aiecosystem' / 'api'."
+        )
+    return backend
+
+
+def _resolve_default_model_id(
+    backend: Any, model_id: str | None, capability: str | None = None
+) -> str:
+    cleaned = (model_id or "").strip()
+    if cleaned and cleaned != "default":
+        return cleaned
+    if capability == "chat":
+        return "primary"
+    if capability and hasattr(backend, "models"):
+        try:
+            matches = backend.models.by_capability(capability)
+            if matches:
+                primary = next((m for m in matches if getattr(m, "is_primary", False)), None)
+                return (primary or matches[0]).id
+        except Exception:
+            pass
+    return ""
 
 
 class ModelHandle:
     """Universal handle for ANY built-in, --register'ed, or .xz-imported model."""
 
-    def __init__(self, backend: Any, model_id: str, **default_params: Any) -> None:
-        self._backend = backend
-        self.model_id = model_id
+    def __init__(self, backend: Any = None, model_id: str | None = None, **default_params: Any) -> None:
+        self._backend = _resolve_backend(backend)
+        self.model_id = (model_id or "").strip()
         self.defaults: dict[str, Any] = dict(default_params)
 
     def with_params(self, **params: Any) -> ModelHandle:
@@ -69,7 +111,7 @@ class ModelHandle:
         caps = set(info.capabilities) if info else set()
         merged = {**self.defaults, **params}
         if "embeddings" in caps:
-            return self._backend.embed(input_data, model=self.model_id)
+            return self._backend.embed(input_data, model=self.model_id, **merged)
         if "image_generation" in caps:
             return self._backend.generate_image(str(input_data), model=self.model_id, **merged)
         if "upscale" in caps or "image_upscale" in caps:
@@ -77,7 +119,7 @@ class ModelHandle:
         if "segmentation" in caps:
             return self._backend.segment(input_data, model=self.model_id, **merged)
         if "visual_features" in caps:
-            return self._backend.features(input_data, model=self.model_id)
+            return self._backend.features(input_data, model=self.model_id, **merged)
         if "ocr" in caps and "chat" not in caps:
             return self._backend.ocr(input_data, model=self.model_id, **merged)
         return self._backend.chat(input_data, model=self.model_id, **merged)
@@ -86,48 +128,76 @@ class ModelHandle:
 class ChatModel(ModelHandle):
     """Chat / reasoning / vision model handle with pin-point sampling and Brain scoping controls."""
 
-    def __init__(self, backend: Any, model_id: str | None = None, **default_params: Any) -> None:
-        resolved = model_id or "primary"
-        super().__init__(backend, resolved, **default_params)
+    def __init__(self, backend: Any = None, model_id: str | None = None, **default_params: Any) -> None:
+        resolved_backend = _resolve_backend(backend)
+        resolved = _resolve_default_model_id(resolved_backend, model_id, "chat")
+        super().__init__(resolved_backend, resolved, **default_params)
 
     def ask(self, prompt: str, **params: Any) -> ChatResult:
         merged = {**self.defaults, **params}
-        return self._backend.chat(prompt, model=self.model_id, **merged)
+        return self._backend.chat(prompt, model=self.model_id or None, **merged)
+
+    def ask_json(
+        self,
+        prompt: str,
+        schema: dict[str, Any] | None = None,
+        **params: Any,
+    ) -> ChatResult:
+        """Requests structured JSON output (via json_object or json_schema response_format)."""
+        fmt: dict[str, Any] = (
+            {"type": "json_schema", "json_schema": schema}
+            if schema is not None
+            else {"type": "json_object"}
+        )
+        return self.ask(prompt, response_format=fmt, **params)
 
     def chat(self, messages: list[dict[str, Any]], **params: Any) -> ChatResult:
         merged = {**self.defaults, **params}
-        return self._backend.chat(messages, model=self.model_id, **merged)
+        return self._backend.chat(messages, model=self.model_id or None, **merged)
 
 
 class OcrModel(ModelHandle):
-    def __init__(self, backend: Any, model_id: str = "unlimited_ocr_2", **default_params: Any) -> None:
-        super().__init__(backend, model_id, **default_params)
+    def __init__(self, backend: Any = None, model_id: str | None = None, **default_params: Any) -> None:
+        resolved_backend = _resolve_backend(backend)
+        resolved = _resolve_default_model_id(resolved_backend, model_id, "ocr")
+        super().__init__(resolved_backend, resolved, **default_params)
 
     def read(
         self,
-        image: ImageInput,
-        prompt: str = "Extract all text accurately as markdown.",
+        image: ImageInput | list[ImageInput] | tuple[ImageInput, ...],
+        prompt: str | None = "Extract all text accurately as markdown.",
         **params: Any,
     ) -> ChatResult:
         merged = {**self.defaults, **params}
-        return self._backend.ocr(image, prompt=prompt, model=self.model_id, **merged)
+        return self._backend.ocr(image, prompt=prompt, model=self.model_id or None, **merged)
 
 
 class EmbeddingModel(ModelHandle):
-    def __init__(self, backend: Any, model_id: str = "nomic_embed", **default_params: Any) -> None:
-        super().__init__(backend, model_id, **default_params)
+    def __init__(self, backend: Any = None, model_id: str | None = None, **default_params: Any) -> None:
+        resolved_backend = _resolve_backend(backend)
+        resolved = _resolve_default_model_id(resolved_backend, model_id, "embeddings")
+        super().__init__(resolved_backend, resolved, **default_params)
 
-    def embed(self, inputs: str | list[str]) -> EmbeddingResult:
-        return self._backend.embed(inputs, model=self.model_id)
+    def embed(self, inputs: str | list[str], **params: Any) -> EmbeddingResult:
+        merged = {**self.defaults, **params}
+        return self._backend.embed(inputs, model=self.model_id or None, **merged)
+
+    def embed_query(self, query: str, **params: Any) -> EmbeddingResult:
+        return self.embed(query, task_type="search_query", **params)
+
+    def embed_documents(self, docs: list[str], **params: Any) -> EmbeddingResult:
+        return self.embed(docs, task_type="search_document", **params)
 
 
 class ImageGenModel(ModelHandle):
-    def __init__(self, backend: Any, model_id: str = "flux_3_klein", **default_params: Any) -> None:
-        super().__init__(backend, model_id, **default_params)
+    def __init__(self, backend: Any = None, model_id: str | None = None, **default_params: Any) -> None:
+        resolved_backend = _resolve_backend(backend)
+        resolved = _resolve_default_model_id(resolved_backend, model_id, "image_generation")
+        super().__init__(resolved_backend, resolved, **default_params)
 
     def generate(self, prompt: str, **params: Any) -> ImageResult:
         merged = {**self.defaults, **params}
-        return self._backend.generate_image(prompt, model=self.model_id, **merged)
+        return self._backend.generate_image(prompt, model=self.model_id or None, **merged)
 
     def edit(
         self,
@@ -138,29 +208,57 @@ class ImageGenModel(ModelHandle):
         """Reference-guided image-to-image editing with one or more reference images."""
         return self.generate(prompt, ref_images=image, **params)
 
+    def inpaint(
+        self,
+        image: ImageInput,
+        mask_image: ImageInput,
+        prompt: str,
+        *,
+        strength: float = 0.85,
+        **params: Any,
+    ) -> ImageResult:
+        """Masked image-to-image inpainting using init_image + mask_image."""
+        return self.generate(
+            prompt,
+            init_image=image,
+            mask_image=mask_image,
+            strength=strength,
+            **params,
+        )
+
 
 class UpscaleModel(ModelHandle):
-    def __init__(self, backend: Any, model_id: str = "ultrasharp_upscale", **default_params: Any) -> None:
-        super().__init__(backend, model_id, **default_params)
+    def __init__(self, backend: Any = None, model_id: str | None = None, **default_params: Any) -> None:
+        resolved_backend = _resolve_backend(backend)
+        resolved = _resolve_default_model_id(resolved_backend, model_id, "upscale")
+        super().__init__(resolved_backend, resolved, **default_params)
 
     def upscale(self, image: ImageInput, **params: Any) -> UpscaleResult:
         merged = {**self.defaults, **params}
-        return self._backend.upscale(image, model=self.model_id, **merged)
+        return self._backend.upscale(image, model=self.model_id or None, **merged)
 
 
 class OnnxModel(ModelHandle):
-    def __init__(self, backend: Any, model_id: str = "cpsam_segmentation", **default_params: Any) -> None:
-        super().__init__(backend, model_id, **default_params)
+    def __init__(self, backend: Any = None, model_id: str | None = None, **default_params: Any) -> None:
+        resolved_backend = _resolve_backend(backend)
+        # Keep model_id empty when omitted so .segment() and .features() each auto-select their own default model.
+        resolved = (model_id or "").strip()
+        if resolved == "default":
+            resolved = ""
+        super().__init__(resolved_backend, resolved, **default_params)
 
     def segment(
         self,
         image: ImageInput,
         point: tuple[float, float] | list[float] | None = None,
-    ) -> dict[str, Any]:
-        return self._backend.segment(image, point=point, model=self.model_id)
+        **params: Any,
+    ) -> SegmentResult:
+        merged = {**self.defaults, **params}
+        return self._backend.segment(image, point=point, model=self.model_id or None, **merged)
 
-    def features(self, image: ImageInput) -> dict[str, Any]:
-        return self._backend.features(image, model=self.model_id)
+    def features(self, image: ImageInput, **params: Any) -> FeaturesResult:
+        merged = {**self.defaults, **params}
+        return self._backend.features(image, model=self.model_id or None, **merged)
 
 
 class ModelSet:

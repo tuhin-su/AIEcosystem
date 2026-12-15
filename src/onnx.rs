@@ -14,9 +14,26 @@ use ort::{
     value::{DynValue, Tensor, TensorElementType, ValueType},
 };
 use serde_json::{Value, json};
-use std::{collections::HashMap, io::Cursor, path::Path, sync::OnceLock};
+use std::{
+    collections::{HashMap, VecDeque},
+    io::Cursor,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+};
 
 static ENVIRONMENT: OnceLock<std::result::Result<Environment, String>> = OnceLock::new();
+static SESSION_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<Session>>>>> = OnceLock::new();
+
+#[derive(Debug, Clone, Default)]
+pub struct OnnxTaskOptions {
+    pub point: Option<(f32, f32)>,
+    pub cellprob_threshold: Option<f32>,
+    pub flow_threshold: Option<f32>,
+    pub min_size: Option<usize>,
+    pub include_flows: bool,
+    pub include_patches: bool,
+    pub image_size: Option<u32>,
+}
 
 #[derive(Clone, Copy)]
 enum ImageLayout {
@@ -48,6 +65,40 @@ fn environment(library: &Path) -> Result<&'static Environment> {
     initialized
         .as_ref()
         .map_err(|message| anyhow!(message.clone()))
+}
+
+fn get_or_load_session(
+    model_path: &Path,
+    runtime_library: &Path,
+    threads: usize,
+) -> Result<Arc<Mutex<Session>>> {
+    let cache = SESSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = std::fs::canonicalize(model_path).unwrap_or_else(|_| model_path.to_path_buf());
+    if let Some(existing) = cache.lock().unwrap().get(&key).cloned() {
+        return Ok(existing);
+    }
+
+    let env = environment(runtime_library)?;
+    let builder = Session::builder(env).map_err(|error| anyhow!(error.to_string()))?;
+    let builder = builder
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|error| anyhow!(error.to_string()))?;
+    let builder = builder
+        .with_intra_threads(threads.max(1))
+        .map_err(|error| anyhow!(error.to_string()))?;
+    let mut builder = builder
+        .with_inter_threads(1)
+        .map_err(|error| anyhow!(error.to_string()))?;
+    let session = builder.commit_from_file(model_path).map_err(|error| {
+        anyhow!(
+            "Could not load ONNX model {}: {error}",
+            model_path.display()
+        )
+    })?;
+    let arc = Arc::new(Mutex::new(session));
+    let mut guard = cache.lock().unwrap();
+    let entry = guard.entry(key).or_insert_with(|| Arc::clone(&arc));
+    Ok(Arc::clone(entry))
 }
 
 fn tensor_meta(name: &str, dtype: &ValueType) -> Result<TensorMeta> {
@@ -140,10 +191,44 @@ fn image_layout(
     Ok((layout, height, width, tensor_shape))
 }
 
-fn make_image_tensor(image: &RgbImage, meta: &TensorMeta, features_task: bool) -> Result<DynValue> {
-    let (layout, height, width, shape) =
-        image_layout(meta, if features_task { 518 } else { 1024 })?;
+fn percentile_bounds(resized: &RgbImage) -> (f32, f32) {
+    let mut vals: Vec<u8> = resized.pixels().flat_map(|p| p.0).collect();
+    if vals.is_empty() {
+        return (0.0, 255.0);
+    }
+    vals.sort_unstable();
+    let n = vals.len();
+    let low = vals[(n / 100).min(n - 1)] as f32;
+    let high = vals[((n * 99) / 100).min(n - 1)] as f32;
+    if (high - low) > 1.0 {
+        (low, high)
+    } else {
+        (0.0, 255.0)
+    }
+}
+
+fn make_image_tensor(
+    image: &RgbImage,
+    meta: &TensorMeta,
+    features_task: bool,
+    requested_size: Option<u32>,
+    cellpose_norm: bool,
+) -> Result<(DynValue, usize, usize)> {
+    let fallback = if features_task {
+        let s = requested_size.unwrap_or(518).clamp(112, 1036) as usize;
+        // DINOv2 ViT-14 requires H and W divisible by patch size 14.
+        ((s / 14).max(8)) * 14
+    } else {
+        requested_size.unwrap_or(1024).clamp(64, 2048) as usize
+    };
+    let (layout, height, width, shape) = image_layout(meta, fallback)?;
     let resized = image::imageops::resize(image, width as u32, height as u32, FilterType::Triangle);
+    let (p_low, p_high) = if cellpose_norm {
+        percentile_bounds(&resized)
+    } else {
+        (0.0, 255.0)
+    };
+    let p_span = (p_high - p_low).max(1e-5);
     let is_channel_first = matches!(layout, ImageLayout::Nchw | ImageLayout::Chw);
     let mut values = Vec::with_capacity((width * height * 3).max(1));
     let mut push_pixel = |x: u32, y: u32, channel: usize| {
@@ -154,6 +239,8 @@ fn make_image_tensor(image: &RgbImage, meta: &TensorMeta, features_task: bool) -
             const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
             const STD: [f32; 3] = [0.229, 0.224, 0.225];
             values.push((raw / 255.0 - MEAN[channel]) / STD[channel]);
+        } else if cellpose_norm {
+            values.push(((raw - p_low) / p_span).clamp(0.0, 1.0));
         } else {
             const MEAN: [f32; 3] = [123.675, 116.28, 103.53];
             const STD: [f32; 3] = [58.395, 57.12, 57.375];
@@ -179,7 +266,8 @@ fn make_image_tensor(image: &RgbImage, meta: &TensorMeta, features_task: bool) -
         }
     }
 
-    tensor_from_f32(meta.element_type, shape, values)
+    let tensor = tensor_from_f32(meta.element_type, shape, values)?;
+    Ok((tensor, height, width))
 }
 
 fn shape_with_defaults(meta: &TensorMeta, fallback: &[usize]) -> Vec<usize> {
@@ -263,7 +351,7 @@ fn make_prompt_tensor(
             (vec![2], vec![original_height as f32, original_width as f32])
         } else {
             bail!(
-                "CPSAM input '{}' needs an unsupported preprocessing adapter",
+                "ONNX input '{}' needs an unsupported preprocessing adapter",
                 meta.name
             )
         };
@@ -338,7 +426,36 @@ fn output_tensor_f32(value: &DynValue) -> Result<(Vec<usize>, Vec<f32>)> {
     Ok((shape, data))
 }
 
-fn run_features(outputs: &ort::session::SessionOutputs<'_>, model_id: &str) -> Result<Value> {
+fn l2_normalize_vec(mut vec: Vec<f32>) -> Vec<f32> {
+    let norm = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if norm.is_finite() && norm > 0.0 {
+        for value in &mut vec {
+            *value /= norm;
+        }
+    }
+    vec
+}
+
+fn round_json_vec(vec: &[f32]) -> Vec<Value> {
+    vec.iter()
+        .map(|value| {
+            let rounded = (value * 10_000_000.0).round() / 10_000_000.0;
+            if rounded.is_finite() {
+                json!(rounded)
+            } else {
+                Value::Null
+            }
+        })
+        .collect()
+}
+
+fn run_features(
+    outputs: &ort::session::SessionOutputs<'_>,
+    model_id: &str,
+    input_height: usize,
+    input_width: usize,
+    include_patches: bool,
+) -> Result<Value> {
     let index = outputs
         .keys()
         .position(|name| {
@@ -355,10 +472,12 @@ fn run_features(outputs: &ort::session::SessionOutputs<'_>, model_id: &str) -> R
         .context("DINOv2 returned no output tensors")?;
     let (shape, data) = output_tensor_f32(value)?;
     let output_shape = shape.clone();
-    let mut features = match shape.as_slice() {
+
+    let (cls_raw, patch_tokens, grid_h, grid_w) = match shape.as_slice() {
         [_batch, channels, height, width] => {
             let count = channels.saturating_mul(*height).saturating_mul(*width);
-            data.get(..count.min(data.len()))
+            let cls = data
+                .get(..count.min(data.len()))
                 .unwrap_or(&[])
                 .chunks((*height).saturating_mul(*width).max(1))
                 .map(|plane| {
@@ -366,45 +485,385 @@ fn run_features(outputs: &ort::session::SessionOutputs<'_>, model_id: &str) -> R
                         / plane.len().max(1) as f32
                 })
                 .take(*channels)
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (cls, Vec::new(), *height, *width)
         }
-        [_batch, _tokens, width] => data.get(..(*width).min(data.len())).unwrap_or(&[]).to_vec(),
-        [_batch, width] => data.get(..(*width).min(data.len())).unwrap_or(&[]).to_vec(),
-        [_] => data,
+        [_batch, tokens, width] => {
+            let cls = data.get(..(*width).min(data.len())).unwrap_or(&[]).to_vec();
+            let num_patches = tokens.saturating_sub(1);
+            let expected_gh = (input_height / 14).max(1);
+            let expected_gw = (input_width / 14).max(1);
+            let (gh, gw) = if expected_gh * expected_gw == num_patches {
+                (expected_gh, expected_gw)
+            } else {
+                let side = (num_patches as f64).sqrt().round() as usize;
+                if side * side == num_patches {
+                    (side, side)
+                } else {
+                    (1, num_patches)
+                }
+            };
+            let mut patches = Vec::with_capacity(num_patches);
+            for t in 1..*tokens {
+                let start = t * (*width);
+                let end = (start + *width).min(data.len());
+                if end > start {
+                    patches.push(data[start..end].to_vec());
+                }
+            }
+            (cls, patches, gh, gw)
+        }
+        [_batch, width] => (
+            data.get(..(*width).min(data.len())).unwrap_or(&[]).to_vec(),
+            Vec::new(),
+            0,
+            0,
+        ),
+        [_] => (data, Vec::new(), 0, 0),
         _ => bail!("DINOv2 returned an unsupported feature tensor shape {shape:?}"),
     };
-    let norm = features.iter().map(|v| v * v).sum::<f32>().sqrt();
-    if norm.is_finite() && norm > 0.0 {
-        for value in &mut features {
-            *value /= norm;
-        }
-    }
-    let rounded = features
+
+    let features = l2_normalize_vec(cls_raw);
+    let patch_saliency: Vec<Value> = patch_tokens
         .iter()
-        .map(|value| {
-            let rounded = (value * 10_000_000.0).round() / 10_000_000.0;
-            if rounded.is_finite() {
-                json!(rounded)
-            } else {
-                Value::Null
-            }
+        .map(|tok| {
+            let l2 = tok.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let rounded = (l2 * 10_000.0).round() / 10_000.0;
+            json!(if rounded.is_finite() { rounded } else { 0.0 })
         })
-        .collect::<Vec<_>>();
-    Ok(json!({
+        .collect();
+
+    let mut out = json!({
         "model": model_id,
         "backend": "CPUExecutionProvider",
         "output_shape": output_shape,
+        "input_size": [input_width, input_height],
         "dimensions": features.len(),
-        "features": rounded,
-    }))
+        "features": round_json_vec(&features),
+        "patch_grid": [grid_h, grid_w],
+        "patch_count": patch_tokens.len(),
+        "patch_saliency": patch_saliency,
+    });
+    if include_patches {
+        let norm_patches: Vec<Vec<Value>> = patch_tokens
+            .into_iter()
+            .map(|tok| round_json_vec(&l2_normalize_vec(tok)))
+            .collect();
+        out["patches"] = json!(norm_patches);
+    }
+    Ok(out)
+}
+
+fn sigmoid(x: f32) -> f32 {
+    if x >= 0.0 {
+        let z = (-x).exp();
+        1.0 / (1.0 + z)
+    } else {
+        let z = x.exp();
+        z / (1.0 + z)
+    }
+}
+
+fn encode_gray_png(gray: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Result<String> {
+    let source = GrayImage::from_raw(src_w, src_h, gray.to_vec())
+        .context("Mask tensor size did not match its shape")?;
+    let resized = image::imageops::resize(&source, dst_w, dst_h, FilterType::Nearest);
+    let mut png = Cursor::new(Vec::new());
+    DynamicImage::ImageLuma8(resized).write_to(&mut png, ImageFormat::Png)?;
+    Ok(BASE64.encode(png.into_inner()))
+}
+
+fn encode_instance_rgb_png(
+    labels: &[u32],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<String> {
+    let mut rgb = vec![0u8; (src_w as usize) * (src_h as usize) * 3];
+    for (idx, &id) in labels.iter().enumerate() {
+        if id == 0 {
+            continue;
+        }
+        // Deterministic vivid palette per instance id
+        let r = ((id.wrapping_mul(73).wrapping_add(41)) % 205 + 50) as u8;
+        let g = ((id.wrapping_mul(151).wrapping_add(89)) % 205 + 50) as u8;
+        let b = ((id.wrapping_mul(211).wrapping_add(137)) % 205 + 50) as u8;
+        let off = idx * 3;
+        rgb[off] = r;
+        rgb[off + 1] = g;
+        rgb[off + 2] = b;
+    }
+    let img = RgbImage::from_raw(src_w, src_h, rgb)
+        .context("Instance label map size did not match its shape")?;
+    let resized = image::imageops::resize(&img, dst_w, dst_h, FilterType::Nearest);
+    let mut png = Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(resized).write_to(&mut png, ImageFormat::Png)?;
+    Ok(BASE64.encode(png.into_inner()))
+}
+
+#[derive(Clone, Debug)]
+struct InstanceSummary {
+    id: u32,
+    area: usize,
+    bbox: [u32; 4],
+    centroid: [f32; 2],
+}
+
+/// Runs Cellpose gradient-flow tracking over `[dY, dX]` for foreground pixels (`cellprob >= thresh`),
+/// clustering converged endpoints into separate object instances.
+fn cellpose_flows_to_instances(
+    dy: &[f32],
+    dx: &[f32],
+    probs: &[f32],
+    w: usize,
+    h: usize,
+    prob_threshold: f32,
+    min_size: usize,
+) -> (Vec<u32>, Vec<InstanceSummary>) {
+    let n = w * h;
+    let mut fg_indices = Vec::new();
+    for i in 0..n {
+        if probs[i].is_finite() && probs[i] >= prob_threshold {
+            fg_indices.push(i);
+        }
+    }
+    if fg_indices.is_empty() {
+        return (vec![0; n], Vec::new());
+    }
+
+    // Normalize flows per pixel and integrate Euler steps
+    let mut unit_dy = vec![0.0f32; n];
+    let mut unit_dx = vec![0.0f32; n];
+    for i in 0..n {
+        let fy = if dy[i].is_finite() { dy[i] } else { 0.0 };
+        let fx = if dx[i].is_finite() { dx[i] } else { 0.0 };
+        let mag = (fy * fy + fx * fx).sqrt();
+        if mag > 1e-6 {
+            let step = mag.min(1.0) / mag;
+            unit_dy[i] = fy * step;
+            unit_dx[i] = fx * step;
+        }
+    }
+
+    let n_iter = 160;
+    let mut end_coords = Vec::with_capacity(fg_indices.len());
+    let mut hist = vec![0u32; n];
+    let max_y = (h - 1) as f32;
+    let max_x = (w - 1) as f32;
+
+    for &idx in &fg_indices {
+        let mut py = (idx / w) as f32;
+        let mut px = (idx % w) as f32;
+        for _ in 0..n_iter {
+            let iy = (py.round() as isize).clamp(0, (h - 1) as isize) as usize;
+            let ix = (px.round() as isize).clamp(0, (w - 1) as isize) as usize;
+            let k = iy * w + ix;
+            py = (py + unit_dy[k]).clamp(0.0, max_y);
+            px = (px + unit_dx[k]).clamp(0.0, max_x);
+        }
+        let fy = (py.round() as usize).min(h - 1);
+        let fx = (px.round() as usize).min(w - 1);
+        let dest = fy * w + fx;
+        hist[dest] = hist[dest].saturating_add(1);
+        end_coords.push((idx, dest));
+    }
+
+    // Group dense sink bins (hist >= 2) into connected sink components via 8-connected BFS
+    let mut bin_label = vec![0u32; n];
+    let mut next_label = 1u32;
+    let mut queue = VecDeque::new();
+    for pos in 0..n {
+        if hist[pos] >= 2 && bin_label[pos] == 0 {
+            bin_label[pos] = next_label;
+            queue.push_back(pos);
+            while let Some(cur) = queue.pop_front() {
+                let cy = cur / w;
+                let cx = cur % w;
+                for dy_off in -2isize..=2 {
+                    for dx_off in -2isize..=2 {
+                        let ny = cy as isize + dy_off;
+                        let nx = cx as isize + dx_off;
+                        if ny >= 0 && ny < h as isize && nx >= 0 && nx < w as isize {
+                            let npos = (ny as usize) * w + (nx as usize);
+                            if hist[npos] >= 1 && bin_label[npos] == 0 {
+                                bin_label[npos] = next_label;
+                                queue.push_back(npos);
+                            }
+                        }
+                    }
+                }
+            }
+            next_label += 1;
+        }
+    }
+
+    let mut raw_labels = vec![0u32; n];
+    let mut counts: HashMap<u32, usize> = HashMap::new();
+    for (src, dest) in end_coords {
+        let lbl = bin_label[dest];
+        if lbl > 0 {
+            raw_labels[src] = lbl;
+            *counts.entry(lbl).or_insert(0) += 1;
+        }
+    }
+
+    // Filter tiny fragments and re-index instance IDs sequentially 1..K
+    let mut remap: HashMap<u32, u32> = HashMap::new();
+    let mut final_id = 1u32;
+    for (&old_id, &cnt) in &counts {
+        if cnt >= min_size {
+            remap.insert(old_id, final_id);
+            final_id += 1;
+        }
+    }
+
+    let mut final_labels = vec![0u32; n];
+    let mut accum: HashMap<u32, (usize, u32, u32, u32, u32, u64, u64)> = HashMap::new();
+    for (idx, &old) in raw_labels.iter().enumerate() {
+        if let Some(&new_id) = remap.get(&old) {
+            final_labels[idx] = new_id;
+            let y = (idx / w) as u32;
+            let x = (idx % w) as u32;
+            let entry = accum
+                .entry(new_id)
+                .or_insert((0, x, y, x, y, 0, 0));
+            entry.0 += 1;
+            entry.1 = entry.1.min(x);
+            entry.2 = entry.2.min(y);
+            entry.3 = entry.3.max(x);
+            entry.4 = entry.4.max(y);
+            entry.5 += x as u64;
+            entry.6 += y as u64;
+        }
+    }
+
+    let mut summaries: Vec<InstanceSummary> = accum
+        .into_iter()
+        .map(|(id, (area, min_x, min_y, max_x, max_y, sum_x, sum_y))| InstanceSummary {
+            id,
+            area,
+            bbox: [min_x, min_y, max_x, max_y],
+            centroid: [sum_x as f32 / area as f32, sum_y as f32 / area as f32],
+        })
+        .collect();
+    summaries.sort_by(|a, b| b.area.cmp(&a.area));
+
+    (final_labels, summaries)
 }
 
 fn run_segment(
     outputs: &ort::session::SessionOutputs<'_>,
     model_id: &str,
-    width: u32,
-    height: u32,
+    orig_width: u32,
+    orig_height: u32,
+    opts: &OnnxTaskOptions,
 ) -> Result<Value> {
+    // Check if this is Cellpose-SAM (`flows_cellprob` output [B, 3, H, W])
+    if let Some(flows_val) = outputs.get("flows_cellprob") {
+        let (shape, data) = output_tensor_f32(flows_val)?;
+        if let [_, 3, out_h, out_w] = shape.as_slice() {
+            let plane = out_h.saturating_mul(*out_w);
+            let dy = data.get(0..plane).unwrap_or(&[]);
+            let dx = data.get(plane..2 * plane).unwrap_or(&[]);
+            let logits = data.get(2 * plane..3 * plane).unwrap_or(&[]);
+            let probs: Vec<f32> = logits.iter().map(|&v| sigmoid(v)).collect();
+            let prob_thresh = opts.cellprob_threshold.unwrap_or(0.5).clamp(0.01, 0.99);
+            let min_size = opts.min_size.unwrap_or(15).max(1);
+
+            let fg_pixels: Vec<u8> = probs
+                .iter()
+                .map(|&p| if p.is_finite() && p >= prob_thresh { 255 } else { 0 })
+                .collect();
+            let fg_count = fg_pixels.iter().filter(|&&v| v > 0).count();
+            let cellprob_mean = if probs.is_empty() {
+                0.0
+            } else {
+                probs.iter().sum::<f32>() / probs.len() as f32
+            };
+
+            let (labels, instances) = cellpose_flows_to_instances(
+                dy,
+                dx,
+                &probs,
+                *out_w,
+                *out_h,
+                prob_thresh,
+                min_size,
+            );
+
+            let mask_png_b64 = encode_gray_png(
+                &fg_pixels,
+                *out_w as u32,
+                *out_h as u32,
+                orig_width,
+                orig_height,
+            )?;
+            let inst_png_b64 = encode_instance_rgb_png(
+                &labels,
+                *out_w as u32,
+                *out_h as u32,
+                orig_width,
+                orig_height,
+            )?;
+
+            let sx = orig_width as f32 / (*out_w as f32).max(1.0);
+            let sy = orig_height as f32 / (*out_h as f32).max(1.0);
+            let inst_json: Vec<Value> = instances
+                .iter()
+                .map(|inst| {
+                    json!({
+                        "id": inst.id,
+                        "area_px": ((inst.area as f32) * sx * sy).round() as u64,
+                        "bbox": [
+                            (inst.bbox[0] as f32 * sx).round() as u32,
+                            (inst.bbox[1] as f32 * sy).round() as u32,
+                            ((inst.bbox[2] + 1) as f32 * sx).round() as u32,
+                            ((inst.bbox[3] + 1) as f32 * sy).round() as u32,
+                        ],
+                        "centroid": [
+                            (inst.centroid[0] * sx * 10.0).round() / 10.0,
+                            (inst.centroid[1] * sy * 10.0).round() / 10.0,
+                        ],
+                    })
+                })
+                .collect();
+
+            let mut result = json!({
+                "model": model_id,
+                "backend": "CPUExecutionProvider",
+                "mode": "cellpose_sam_flows",
+                "mask_width": orig_width,
+                "mask_height": orig_height,
+                "mask_png_base64": mask_png_b64,
+                "instance_mask_png_base64": inst_png_b64,
+                "instance_count": inst_json.len(),
+                "instances": inst_json,
+                "cellprob_threshold": prob_thresh,
+                "cellprob_mean": (cellprob_mean * 10_000.0).round() / 10_000.0,
+                "foreground_ratio": ((fg_count as f32 / plane.max(1) as f32) * 10_000.0).round() / 10_000.0,
+            });
+
+            if let Some(embed_val) = outputs.get("embed_stub")
+                && let Ok((_, embed_vec)) = output_tensor_f32(embed_val)
+            {
+                let norm_emb = l2_normalize_vec(embed_vec);
+                result["embedding"] = json!(round_json_vec(&norm_emb));
+            }
+            if opts.include_flows {
+                result["flow_grid"] = json!([*out_w, *out_h]);
+                result["cellprob"] = json!(
+                    probs
+                        .iter()
+                        .map(|p| (p * 1000.0).round() / 1000.0)
+                        .collect::<Vec<_>>()
+                );
+            }
+            return Ok(result);
+        }
+    }
+
+    // Generic SAM / semantic mask ONNX fallback
     let index = outputs
         .keys()
         .position(|name| name.to_ascii_lowercase().contains("mask"))
@@ -423,10 +882,10 @@ fn run_segment(
     let output_name = outputs
         .keys()
         .nth(index)
-        .context("CPSAM returned no output tensors")?;
+        .context("Segmentation model returned no output tensors")?;
     let value = outputs
         .get(output_name)
-        .context("CPSAM returned no output tensors")?;
+        .context("Segmentation model returned no output tensors")?;
     let (shape, data) = output_tensor_f32(value)?;
     let (mask_width, mask_height, mut mask_values) = match shape.as_slice() {
         [_, channels, out_height, out_width] => {
@@ -486,10 +945,10 @@ fn run_segment(
             (*out_width as u32, *out_height as u32, values)
         }
         [out_height, out_width] => (*out_width as u32, *out_height as u32, data),
-        _ => bail!("CPSAM returned a non-spatial mask with shape {shape:?}"),
+        _ => bail!("Segmentation model returned a non-spatial mask with shape {shape:?}"),
     };
     if mask_width == 0 || mask_height == 0 {
-        bail!("CPSAM returned an empty mask");
+        bail!("Segmentation model returned an empty mask");
     }
     let finite_min = mask_values
         .iter()
@@ -517,28 +976,25 @@ fn run_segment(
             }
         })
         .collect::<Vec<u8>>();
-    let source = GrayImage::from_raw(mask_width, mask_height, pixels)
-        .context("CPSAM mask tensor size did not match its shape")?;
-    let resized = image::imageops::resize(&source, width, height, FilterType::Nearest);
-    let mut png = Cursor::new(Vec::new());
-    DynamicImage::ImageLuma8(resized).write_to(&mut png, ImageFormat::Png)?;
+    let mask_png_b64 = encode_gray_png(&pixels, mask_width, mask_height, orig_width, orig_height)?;
     Ok(json!({
         "model": model_id,
         "backend": "CPUExecutionProvider",
-        "mask_width": width,
-        "mask_height": height,
-        "mask_png_base64": BASE64.encode(png.into_inner()),
+        "mode": "mask",
+        "mask_width": orig_width,
+        "mask_height": orig_height,
+        "mask_png_base64": mask_png_b64,
     }))
 }
 
-/// Runs a DINOv2 feature extraction or CPSAM segmentation request.
+/// Runs a DINOv2 feature extraction or CPSAM segmentation request using cached ONNX sessions.
 pub fn run(
     model_path: &Path,
     runtime_library: &Path,
     model_id: &str,
     task: &str,
     image_base64: &str,
-    point: Option<(f32, f32)>,
+    options: &OnnxTaskOptions,
     threads: usize,
 ) -> Result<Value> {
     let raw = BASE64
@@ -549,28 +1005,22 @@ pub fn run(
         .to_rgb8();
     let original_width = image.width();
     let original_height = image.height();
-    let environment = environment(runtime_library)?;
-    let builder = Session::builder(environment).map_err(|error| anyhow!(error.to_string()))?;
-    let builder = builder
-        .with_optimization_level(GraphOptimizationLevel::Level3)
-        .map_err(|error| anyhow!(error.to_string()))?;
-    let builder = builder
-        .with_intra_threads(threads.max(1))
-        .map_err(|error| anyhow!(error.to_string()))?;
-    let mut builder = builder
-        .with_inter_threads(1)
-        .map_err(|error| anyhow!(error.to_string()))?;
-    let mut session = builder.commit_from_file(model_path).map_err(|error| {
-        anyhow!(
-            "Could not load ONNX model {}: {error}",
-            model_path.display()
-        )
-    })?;
+
+    let session_arc = get_or_load_session(model_path, runtime_library, threads)?;
+    let mut session = session_arc
+        .lock()
+        .map_err(|_| anyhow!("ONNX session lock poisoned"))?;
+
     let inputs = session
         .inputs()
         .iter()
         .map(|outlet| tensor_meta(outlet.name(), outlet.dtype()))
         .collect::<Result<Vec<_>>>()?;
+    let is_cpsam = session
+        .outputs()
+        .iter()
+        .any(|o| o.name() == "flows_cellprob");
+
     let image_index = inputs
         .iter()
         .position(|meta| {
@@ -579,23 +1029,108 @@ pub fn run(
         })
         .or_else(|| (inputs.len() == 1).then_some(0))
         .context("ONNX model has no direct image input")?;
+
     let mut feed: HashMap<String, DynValue> = HashMap::new();
-    feed.insert(
-        inputs[image_index].name.clone(),
-        make_image_tensor(&image, &inputs[image_index], task == "features")?,
-    );
+    let (img_tensor, used_h, used_w) = make_image_tensor(
+        &image,
+        &inputs[image_index],
+        task == "features",
+        options.image_size,
+        is_cpsam,
+    )?;
+    feed.insert(inputs[image_index].name.clone(), img_tensor);
     for (index, meta) in inputs.iter().enumerate() {
         if index != image_index {
             feed.insert(
                 meta.name.clone(),
-                make_prompt_tensor(meta, original_width, original_height, point)?,
+                make_prompt_tensor(meta, original_width, original_height, options.point)?,
             );
         }
     }
     let outputs = session.run(feed)?;
     match task {
-        "features" => run_features(&outputs, model_id),
-        "segment" => run_segment(&outputs, model_id, original_width, original_height),
+        "features" => run_features(&outputs, model_id, used_h, used_w, options.include_patches),
+        "segment" => run_segment(&outputs, model_id, original_width, original_height, options),
         other => bail!("Unsupported ONNX task '{other}'"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cellpose_flows_separate_two_converging_blobs() {
+        // 32x32 grid with two 5x5 cell blobs whose flows converge to (8,8) and (24,24)
+        let (w, h) = (32, 32);
+        let mut dy = vec![0.0f32; w * h];
+        let mut dx = vec![0.0f32; w * h];
+        let mut probs = vec![0.0f32; w * h];
+        for (cy, cx) in [(8usize, 8usize), (24usize, 24usize)] {
+            for y in (cy - 3)..=(cy + 3) {
+                for x in (cx - 3)..=(cx + 3) {
+                    let i = y * w + x;
+                    probs[i] = 0.95;
+                    dy[i] = cy as f32 - y as f32;
+                    dx[i] = cx as f32 - x as f32;
+                }
+            }
+        }
+        let (labels, summaries) = cellpose_flows_to_instances(&dy, &dx, &probs, w, h, 0.5, 10);
+        assert_eq!(summaries.len(), 2);
+        assert_ne!(labels[8 * w + 8], 0);
+        assert_ne!(labels[24 * w + 24], 0);
+        assert_ne!(labels[8 * w + 8], labels[24 * w + 24]);
+    }
+
+    #[test]
+    fn real_cpsam_and_dinov2_models_extract_full_outputs_when_present() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let lib = root.join("runtimes/onnxruntime/lib/libonnxruntime.so");
+        let cpsam = root.join("models/utils/segmentation/cpsam_fp16.onnx");
+        let dinov2 = root.join("models/utils/vision_features/DINOv2.onnx");
+        let img = root.join("examples/lady.jpg");
+        if !(lib.is_file() && cpsam.is_file() && dinov2.is_file() && img.is_file()) {
+            return;
+        }
+        let img_b64 = BASE64.encode(std::fs::read(&img).unwrap());
+
+        let seg = run(
+            &cpsam,
+            &lib,
+            "cpsam_segmentation",
+            "segment",
+            &img_b64,
+            &OnnxTaskOptions {
+                include_flows: true,
+                ..Default::default()
+            },
+            4,
+        )
+        .unwrap();
+        assert_eq!(seg["mode"], "cellpose_sam_flows");
+        assert!(seg["mask_png_base64"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(seg["instance_mask_png_base64"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(seg["embedding"].as_array().map(Vec::len), Some(256));
+        assert_eq!(seg["flow_grid"], json!([256, 256]));
+
+        let feat = run(
+            &dinov2,
+            &lib,
+            "dinov2_features",
+            "features",
+            &img_b64,
+            &OnnxTaskOptions {
+                include_patches: true,
+                image_size: Some(224),
+                ..Default::default()
+            },
+            4,
+        )
+        .unwrap();
+        assert_eq!(feat["dimensions"], 768);
+        assert_eq!(feat["patch_grid"], json!([16, 16]));
+        assert_eq!(feat["patch_count"], 256);
+        assert_eq!(feat["patches"].as_array().map(Vec::len), Some(256));
     }
 }

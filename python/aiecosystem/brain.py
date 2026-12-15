@@ -21,8 +21,10 @@ from .types import (
     ChatResult,
     DebugEvent,
     EmbeddingResult,
+    FeaturesResult,
     ImageInput,
     ImageResult,
+    SegmentResult,
     UpscaleResult,
     encode_image_input,
     image_to_data_url,
@@ -49,6 +51,11 @@ def _build_chat_payload(
     stop: str | list[str] | None = None,
     seed: int | None = None,
     response_format: dict[str, Any] | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: str | dict[str, Any] | None = None,
+    parallel_tool_calls: bool | None = None,
+    reasoning_effort: str | None = None,
+    include_thinking: bool | None = None,
     disable_thinking: bool | None = None,
     concise: bool | None = None,
     internal_brain: bool | None = None,
@@ -75,6 +82,8 @@ def _build_chat_payload(
     payload: dict[str, Any] = {"messages": messages}
     if model:
         payload["model"] = model
+    if include_thinking is True and disable_thinking is None:
+        disable_thinking = False
     optional = {
         "temperature": temperature,
         "max_tokens": max_tokens,
@@ -88,6 +97,10 @@ def _build_chat_payload(
         "stop": stop,
         "seed": seed,
         "response_format": response_format,
+        "tools": tools,
+        "tool_choice": tool_choice,
+        "parallel_tool_calls": parallel_tool_calls,
+        "reasoning_effort": reasoning_effort,
         "disable_thinking": disable_thinking,
         "concise": concise,
         "internal_brain": internal_brain,
@@ -196,6 +209,11 @@ class Brain:
         stop: str | list[str] | None = None,
         seed: int | None = None,
         response_format: dict[str, Any] | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
+        parallel_tool_calls: bool | None = None,
+        reasoning_effort: str | None = None,
+        include_thinking: bool | None = None,
         disable_thinking: bool | None = None,
         concise: bool | None = None,
         internal_brain: bool | None = None,
@@ -220,6 +238,11 @@ class Brain:
             stop=stop,
             seed=seed,
             response_format=response_format,
+            tools=tools,
+            tool_choice=tool_choice,
+            parallel_tool_calls=parallel_tool_calls,
+            reasoning_effort=reasoning_effort,
+            include_thinking=include_thinking,
             disable_thinking=disable_thinking,
             concise=concise,
             internal_brain=internal_brain,
@@ -235,22 +258,34 @@ class Brain:
 
     def ocr(
         self,
-        image: ImageInput,
-        prompt: str = "Extract all text accurately as markdown.",
+        image: ImageInput | list[ImageInput] | tuple[ImageInput, ...],
+        prompt: str | None = "Extract all text accurately as markdown.",
         *,
-        model: str = "unlimited_ocr_2",
+        model: str | None = None,
         **params: Any,
     ) -> ChatResult:
-        return self.chat(prompt, model=model, images=[image], **params)
+        pages = normalize_image_list(image)
+        text = "" if prompt is None else prompt
+        target_model = (model or "").strip()
+        if not target_model:
+            matches = self.models.by_capability("ocr")
+            target_model = matches[0].id if matches else "unlimited_ocr_2"
+        return self.chat(text, model=target_model, images=pages, **params)
 
     def embed(
         self,
         inputs: str | list[str],
         *,
+        dimensions: int | None = None,
+        task_type: str | None = None,
         model: str | None = None,
     ) -> EmbeddingResult:
         items = [inputs] if isinstance(inputs, str) else list(inputs)
         req: dict[str, Any] = {"inputs": items}
+        if dimensions is not None:
+            req["dimensions"] = int(dimensions)
+        if task_type is not None:
+            req["task_type"] = task_type
         if model:
             req["model"] = model
         resp = self.transport.request("embed", req)["response"]
@@ -271,6 +306,15 @@ class Brain:
         ref_images: ImageInput | list[ImageInput] | tuple[ImageInput, ...] | None = None,
         init_image: ImageInput | None = None,
         strength: float | None = None,
+        steps: int | None = None,
+        cfg_scale: float | None = None,
+        guidance: float | None = None,
+        sampling_method: str | None = None,
+        seed: int | None = None,
+        negative_prompt: str | None = None,
+        mask_image: ImageInput | None = None,
+        control_image: ImageInput | None = None,
+        control_strength: float | None = None,
         model: str | None = None,
     ) -> ImageResult:
         req: dict[str, Any] = {
@@ -287,13 +331,37 @@ class Brain:
             req["init_image"] = encode_image_input(init_image)[1]
         if strength is not None:
             req["strength"] = float(strength)
+        if steps is not None:
+            req["steps"] = int(steps)
+        if cfg_scale is not None:
+            req["cfg_scale"] = float(cfg_scale)
+        if guidance is not None:
+            req["guidance"] = float(guidance)
+        if sampling_method is not None:
+            req["sampling_method"] = sampling_method
+        if seed is not None:
+            req["seed"] = int(seed)
+        if negative_prompt is not None:
+            req["negative_prompt"] = negative_prompt
+        if mask_image is not None:
+            req["mask_image"] = encode_image_input(mask_image)[1]
+        if control_image is not None:
+            req["control_image"] = encode_image_input(control_image)[1]
+        if control_strength is not None:
+            req["control_strength"] = float(control_strength)
         if model:
             req["model"] = model
         resp = self.transport.request("generate_image", req)
         out_path = Path(resp["output_path"]) if resp.get("output_path") else None
         bytes_data = out_path.read_bytes() if out_path and out_path.is_file() else b""
+        resolved_model = (
+            resp.get("model")
+            or (resp.get("model_chain") or [None])[-1]
+            or model
+            or ""
+        )
         return ImageResult(
-            model=model or "flux_3_klein",
+            model=resolved_model,
             output_path=out_path,
             bytes_data=bytes_data,
             width=width,
@@ -326,7 +394,7 @@ class Brain:
         in_sz = resp.get("input_size") or [0, 0]
         out_sz = resp.get("output_size") or [0, 0]
         return UpscaleResult(
-            model=model or "ultrasharp_upscale",
+            model=resp.get("model") or model or "",
             output_path=out_path,
             input_size=(int(in_sz[0]), int(in_sz[1])),
             output_size=(int(out_sz[0]), int(out_sz[1])),
@@ -339,24 +407,42 @@ class Brain:
         image: ImageInput,
         *,
         point: tuple[float, float] | list[float] | None = None,
+        cellprob_threshold: float | None = None,
+        flow_threshold: float | None = None,
+        min_size: int | None = None,
+        include_flows: bool = False,
         model: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> SegmentResult:
         _mime, b64 = encode_image_input(image)
         req: dict[str, Any] = {"image": b64}
         if point is not None:
             req["point"] = [float(point[0]), float(point[1])]
+        if cellprob_threshold is not None:
+            req["cellprob_threshold"] = float(cellprob_threshold)
+        if flow_threshold is not None:
+            req["flow_threshold"] = float(flow_threshold)
+        if min_size is not None:
+            req["min_size"] = int(min_size)
+        if include_flows:
+            req["include_flows"] = True
         if model:
             req["model"] = model
-        return self.transport.request("segment", req)["response"]
+        return SegmentResult(self.transport.request("segment", req)["response"])
 
     def features(
         self,
         image: ImageInput,
         *,
+        include_patches: bool = False,
+        image_size: int | None = None,
         model: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> FeaturesResult:
         _mime, b64 = encode_image_input(image)
         req: dict[str, Any] = {"image": b64}
+        if include_patches:
+            req["include_patches"] = True
+        if image_size is not None:
+            req["image_size"] = int(image_size)
         if model:
             req["model"] = model
-        return self.transport.request("features", req)["response"]
+        return FeaturesResult(self.transport.request("features", req)["response"])

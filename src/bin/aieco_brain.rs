@@ -1,6 +1,8 @@
 use aiecosystem::config::{EngineConfig, resolve_engine_home};
 use aiecosystem::hardware::HardwareProfile;
-use aiecosystem::runtime::{ImageGenerationOptions, ModelSupervisor, OpenAiChatResponse};
+use aiecosystem::runtime::{
+    EmbeddingOptions, ImageGenerationOptions, ModelSupervisor, OnnxTaskOptions, OpenAiChatResponse,
+};
 use aiecosystem::security;
 use anyhow::Result;
 use clap::Parser;
@@ -188,7 +190,7 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
             }
         }
         "embed" => {
-            let model_id = match req.get("model").and_then(Value::as_str) {
+            let model_id = match requested_model_id(&req) {
                 Some(id) => id.to_string(),
                 None => match sup.default_model_for_capability("embeddings") {
                     Ok(id) => id,
@@ -214,13 +216,25 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
             if inputs.is_empty() {
                 return json!({"ok": false, "error": "embed requires 'input' or 'inputs'"});
             }
-            match sup.embed_texts(&model_id, &inputs).await {
+            let emb_opts = EmbeddingOptions {
+                dimensions: req
+                    .get("dimensions")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize)
+                    .filter(|&v| v > 0),
+                task_type: req
+                    .get("task_type")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+            };
+            match sup.embed_texts(&model_id, &inputs, &emb_opts).await {
                 Ok(res) => json!({"ok": true, "response": res}),
                 Err(err) => json!({"ok": false, "error": err.to_string()}),
             }
         }
         "generate_image" => {
-            let model_id = match req.get("model").and_then(Value::as_str) {
+            let model_id = match requested_model_id(&req) {
                 Some(id) => id.to_string(),
                 None => match sup.default_model_for_capability("image_generation") {
                     Ok(id) => id,
@@ -264,10 +278,55 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
                 .get("strength")
                 .and_then(Value::as_f64)
                 .map(|v| (v as f32).clamp(0.0, 1.0));
+            let mask_image_base64 = req
+                .get("mask_image")
+                .or_else(|| req.get("mask"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let control_image_base64 = req
+                .get("control_image")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let opts = ImageGenerationOptions {
                 ref_images_base64,
                 init_image_base64,
                 strength,
+                steps: req
+                    .get("steps")
+                    .and_then(Value::as_u64)
+                    .map(|v| (v as u32).clamp(1, 100)),
+                cfg_scale: req
+                    .get("cfg_scale")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .map(|v| v as f32),
+                guidance: req
+                    .get("guidance")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .map(|v| v as f32),
+                sampling_method: req
+                    .get("sampling_method")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                seed: req.get("seed").and_then(Value::as_i64),
+                negative_prompt: req
+                    .get("negative_prompt")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                mask_image_base64,
+                control_image_base64,
+                control_strength: req
+                    .get("control_strength")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .map(|v| (v as f32).clamp(0.0, 2.0)),
             };
             let enhance = req
                 .get("enhance_prompt")
@@ -282,6 +341,7 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
             {
                 Ok(res) => json!({
                     "ok": true,
+                    "model": model_id,
                     "output_path": res.output_path,
                     "bytes": res.bytes.len(),
                     "model_chain": res.model_chain,
@@ -290,7 +350,7 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
             }
         }
         "upscale" => {
-            let model_id = match req.get("model").and_then(Value::as_str) {
+            let model_id = match requested_model_id(&req) {
                 Some(id) => id.to_string(),
                 None => match sup.default_model_for_capability("upscale") {
                     Ok(id) => id,
@@ -310,6 +370,7 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
             {
                 Ok(res) => json!({
                     "ok": true,
+                    "model": model_id,
                     "output_path": res.output_path,
                     "input_size": [res.input_width, res.input_height],
                     "output_size": [res.output_width, res.output_height],
@@ -324,7 +385,7 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
             } else {
                 ("visual_features", "features")
             };
-            let model_id = match req.get("model").and_then(Value::as_str) {
+            let model_id = match requested_model_id(&req) {
                 Some(id) => id.to_string(),
                 None => match sup.default_model_for_capability(cap) {
                     Ok(id) => id,
@@ -341,8 +402,37 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
                     None
                 }
             });
+            let onnx_opts = OnnxTaskOptions {
+                point,
+                cellprob_threshold: req
+                    .get("cellprob_threshold")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .map(|v| v as f32),
+                flow_threshold: req
+                    .get("flow_threshold")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .map(|v| v as f32),
+                min_size: req
+                    .get("min_size")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize),
+                include_flows: req
+                    .get("include_flows")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                include_patches: req
+                    .get("include_patches")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                image_size: req
+                    .get("image_size")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32),
+            };
             match sup
-                .run_onnx_task(&model_id, task, "image/png", image_b64, point)
+                .run_onnx_task(&model_id, task, "image/png", image_b64, &onnx_opts)
                 .await
             {
                 Ok(res) => json!({"ok": true, "response": res}),
@@ -351,6 +441,13 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
         }
         other => json!({"ok": false, "error": format!("unknown action '{other}'")}),
     }
+}
+
+fn requested_model_id(req: &Value) -> Option<&str> {
+    req.get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "default")
 }
 
 async fn shutdown_signal() {

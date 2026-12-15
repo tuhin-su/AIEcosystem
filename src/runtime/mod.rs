@@ -43,12 +43,105 @@ use manifest::default_tier;
 pub use media::{ImageGenerationResult, ImageUpscaleResult};
 pub use telemetry::{EngineRuntimeStatus, LiveDebugEvent, LiveProcessEntry, LivePsSnapshot};
 
+pub use crate::onnx::OnnxTaskOptions;
+
+#[derive(Debug, Clone, Default)]
+pub struct EmbeddingOptions {
+    pub dimensions: Option<usize>,
+    pub task_type: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ImageGenerationOptions {
     pub ref_images_base64: Vec<String>,
     pub init_image_base64: Option<String>,
     pub strength: Option<f32>,
+    pub steps: Option<u32>,
+    pub cfg_scale: Option<f32>,
+    pub guidance: Option<f32>,
+    pub sampling_method: Option<String>,
+    pub seed: Option<i64>,
+    pub negative_prompt: Option<String>,
+    pub mask_image_base64: Option<String>,
+    pub control_image_base64: Option<String>,
+    pub control_strength: Option<f32>,
 }
+
+const KNOWN_EMBED_PREFIXES: [&str; 4] = [
+    "search_query:",
+    "search_document:",
+    "clustering:",
+    "classification:",
+];
+
+fn prepare_embedding_inputs(inputs: &[String], task_type: Option<&str>) -> Result<Vec<String>> {
+    let prefix = match task_type.map(str::trim).filter(|s| !s.is_empty()) {
+        None => return Ok(inputs.to_vec()),
+        Some(t) => match t.to_ascii_lowercase().as_str() {
+            "search_query" | "query" => "search_query:",
+            "search_document" | "document" | "doc" => "search_document:",
+            "clustering" | "cluster" => "clustering:",
+            "classification" | "classify" => "classification:",
+            other => bail!(
+                "Unsupported embedding task_type '{other}'. Use search_query, search_document, clustering, or classification."
+            ),
+        },
+    };
+    Ok(inputs
+        .iter()
+        .map(|text| {
+            let trimmed = text.trim_start();
+            if KNOWN_EMBED_PREFIXES
+                .iter()
+                .any(|p| trimmed.starts_with(p))
+            {
+                text.clone()
+            } else {
+                format!("{prefix} {text}")
+            }
+        })
+        .collect())
+}
+
+fn truncate_and_normalize_embedding(mut vec: Vec<f32>, dimensions: Option<usize>) -> Vec<f32> {
+    if let Some(dim) = dimensions
+        && dim > 0
+        && dim < vec.len()
+    {
+        vec.truncate(dim);
+        let norm = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if norm.is_finite() && norm > 0.0 {
+            for v in &mut vec {
+                *v /= norm;
+            }
+        }
+    }
+    vec
+}
+
+const VALID_SD_SAMPLERS: [&str; 21] = [
+    "euler",
+    "euler_a",
+    "heun",
+    "dpm2",
+    "dpm++2s_a",
+    "dpm++2m",
+    "dpm++2mv2",
+    "ipndm",
+    "ipndm_v",
+    "lcm",
+    "ddim_trailing",
+    "tcd",
+    "res_multistep",
+    "res_2s",
+    "er_sde",
+    "euler_cfg_pp",
+    "euler_a_cfg_pp",
+    "euler_ge",
+    "dpm++2m_sde",
+    "dpm++2m_sde_bt",
+    "lms",
+];
 
 struct TempFilesGuard(Vec<PathBuf>);
 
@@ -84,9 +177,22 @@ fn build_sd_image_gen_args(
     external_primary: bool,
     ref_image_paths: &[String],
     init_image_path: Option<&str>,
-    strength: Option<f32>,
+    mask_image_path: Option<&str>,
+    control_image_path: Option<&str>,
+    options: &ImageGenerationOptions,
     output_path: &str,
-) -> Vec<String> {
+) -> Result<Vec<String>> {
+    let steps = options.steps.unwrap_or(16).clamp(1, 100);
+    let cfg_scale = options.cfg_scale.unwrap_or(1.0).clamp(0.0, 30.0);
+    let sampler = match options.sampling_method.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            if !VALID_SD_SAMPLERS.contains(&s) {
+                bail!("Unsupported sampling_method '{s}'");
+            }
+            s.to_string()
+        }
+        None => "euler".to_string(),
+    };
     let mut args = vec![
         "--diffusion-model".to_string(),
         model_path.to_string(),
@@ -97,11 +203,11 @@ fn build_sd_image_gen_args(
         "--prompt".to_string(),
         prompt.to_string(),
         "--steps".to_string(),
-        "16".to_string(),
+        steps.to_string(),
         "--cfg-scale".to_string(),
-        "1.0".to_string(),
+        format!("{cfg_scale:.2}"),
         "--sampling-method".to_string(),
-        "euler".to_string(),
+        sampler,
         "--width".to_string(),
         width.to_string(),
         "--height".to_string(),
@@ -109,6 +215,18 @@ fn build_sd_image_gen_args(
         "--threads".to_string(),
         threads.to_string(),
     ];
+    if let Some(neg) = options.negative_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("-n".to_string());
+        args.push(neg.to_string());
+    }
+    if let Some(guidance) = options.guidance {
+        args.push("--guidance".to_string());
+        args.push(format!("{:.2}", guidance.clamp(0.0, 30.0)));
+    }
+    if let Some(seed) = options.seed {
+        args.push("--seed".to_string());
+        args.push(seed.to_string());
+    }
     for ref_path in ref_image_paths {
         args.push("-r".to_string());
         args.push(ref_path.clone());
@@ -116,9 +234,21 @@ fn build_sd_image_gen_args(
     if let Some(init_path) = init_image_path {
         args.push("-i".to_string());
         args.push(init_path.to_string());
-        if let Some(s) = strength {
+        if let Some(s) = options.strength {
             args.push("--strength".to_string());
             args.push(format!("{:.3}", s.clamp(0.0, 1.0)));
+        }
+    }
+    if let Some(mask_path) = mask_image_path {
+        args.push("--mask".to_string());
+        args.push(mask_path.to_string());
+    }
+    if let Some(ctrl_path) = control_image_path {
+        args.push("--control-image".to_string());
+        args.push(ctrl_path.to_string());
+        if let Some(cs) = options.control_strength {
+            args.push("--control-strength".to_string());
+            args.push(format!("{:.3}", cs.clamp(0.0, 2.0)));
         }
     }
     if external_primary {
@@ -131,7 +261,7 @@ fn build_sd_image_gen_args(
     }
     args.push("--output".to_string());
     args.push(output_path.to_string());
-    args
+    Ok(args)
 }
 
 pub struct ModelSupervisor {
@@ -416,6 +546,150 @@ pub fn load_effective_manifest(
     }
 
     Ok((manifest, primary_model_id))
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DelegationArtifact {
+    pub model: String,
+    pub kind: String,
+    pub path: String,
+}
+
+#[derive(Debug, Default)]
+struct DelegationExchangeState {
+    last_text: Option<String>,
+    last_image_path: Option<PathBuf>,
+    last_image_mime: Option<String>,
+    last_image_base64: Option<String>,
+    hop_images_for_caller: Vec<(String, String)>,
+    artifacts: Vec<DelegationArtifact>,
+}
+
+impl DelegationExchangeState {
+    fn record_image(
+        &mut self,
+        model_id: &str,
+        kind: &str,
+        path: PathBuf,
+        mime: &str,
+        b64: String,
+        attach_to_caller: bool,
+    ) {
+        self.last_image_path = Some(path.clone());
+        self.last_image_mime = Some(mime.to_string());
+        self.last_image_base64 = Some(b64.clone());
+        if attach_to_caller {
+            self.hop_images_for_caller.push((mime.to_string(), b64));
+        }
+        self.artifacts.push(DelegationArtifact {
+            model: model_id.to_string(),
+            kind: kind.to_string(),
+            path: path.display().to_string(),
+        });
+    }
+}
+
+fn substitute_prev_placeholder(raw: &str, exchange: &DelegationExchangeState) -> String {
+    let text_repl = exchange.last_text.as_deref().unwrap_or("");
+    let path_repl = exchange
+        .last_image_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| text_repl.to_string());
+    let trimmed = raw.trim();
+    if trimmed == "$prev" || trimmed == "{prev}" {
+        return if exchange.last_text.is_some() {
+            text_repl.to_string()
+        } else {
+            path_repl
+        };
+    }
+    raw.replace("$prev", text_repl).replace("{prev}", text_repl)
+}
+
+fn cosine_similarity_slice(a: &[f32], b: &[f32]) -> f32 {
+    let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    let na = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let nb = b.iter().map(|y| y * y).sum::<f32>().sqrt();
+    if na > 0.0 && nb > 0.0 {
+        ((dot / (na * nb)) * 10_000.0).round() / 10_000.0
+    } else {
+        0.0
+    }
+}
+
+fn summarize_embeddings_for_brain(res: &Value) -> String {
+    let vectors: Vec<Vec<f32>> = res
+        .get("embeddings")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|row| {
+                    row.as_array()
+                        .map(|nums| {
+                            nums.iter()
+                                .filter_map(|v| v.as_f64().map(|n| n as f32))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut pairwise = Vec::new();
+    if (2..=8).contains(&vectors.len()) {
+        for i in 0..vectors.len() {
+            for j in (i + 1)..vectors.len() {
+                pairwise.push(json!({
+                    "pair": [i, j],
+                    "cosine": cosine_similarity_slice(&vectors[i], &vectors[j]),
+                }));
+            }
+        }
+    }
+    let preview: Vec<Vec<f32>> = vectors
+        .iter()
+        .take(4)
+        .map(|v| v.iter().take(8).copied().collect())
+        .collect();
+    json!({
+        "model": res.get("model"),
+        "dimensions": res.get("dimensions"),
+        "task_type": res.get("task_type"),
+        "count": vectors.len(),
+        "pairwise_cosine": pairwise,
+        "preview_first_8_dims": preview,
+    })
+    .to_string()
+}
+
+fn summarize_features_for_brain(res: &Value) -> String {
+    let mut summary = res.clone();
+    if let Some(obj) = summary.as_object_mut() {
+        if let Some(feats) = obj.remove("features").and_then(|v| v.as_array().cloned()) {
+            let preview: Vec<Value> = feats.into_iter().take(8).collect();
+            obj.insert("features_preview_8".to_string(), json!(preview));
+        }
+        if let Some(patches) = obj.remove("patches").and_then(|v| v.as_array().map(|a| a.len())) {
+            obj.insert("patches_extracted".to_string(), json!(patches));
+        }
+        if let Some(saliency) = obj.remove("patch_saliency").and_then(|v| v.as_array().cloned()) {
+            let mut indexed: Vec<(usize, f64)> = saliency
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| v.as_f64().map(|s| (i, s)))
+                .collect();
+            indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let top: Vec<Value> = indexed
+                .into_iter()
+                .take(5)
+                .map(|(i, s)| json!({"patch": i, "saliency": s}))
+                .collect();
+            obj.insert("top_salient_patches".to_string(), json!(top));
+        }
+    }
+    summary.to_string()
 }
 
 impl ModelSupervisor {
@@ -1872,7 +2146,7 @@ impl ModelSupervisor {
             // Preserve natural chain-of-thought sampling for thinking/reasoning models.
             (0.95, 0.0, 1.05, 0.0, 0.0)
         } else {
-            (0.88, 0.06, 1.24, 0.55, 0.45)
+            (0.90, 0.05, 1.08, 0.1, 0.05)
         };
         let payload = json!({
             "messages": messages,
@@ -1989,6 +2263,10 @@ impl ModelSupervisor {
             self.build_internal_brain_prompt_scoped(model_id, allowed_models.as_deref());
         let mut working_messages = inject_internal_brain_system_prompt(base_messages, &brain_prompt);
         let mut delegation_chain: Vec<String> = Vec::new();
+        let mut exchange = DelegationExchangeState::default();
+        let caller_supports_vision = self
+            .find_available_model(model_id)
+            .is_some_and(|m| m.supports("vision"));
 
         for hop in 0..=max_hops {
             // Keep decision hops non-streaming so we can intercept <aieco_delegate>;
@@ -2048,6 +2326,7 @@ impl ModelSupervisor {
                                     &req,
                                     &working_messages,
                                     suppress_thinking,
+                                    &mut exchange,
                                 )
                                 .await
                             {
@@ -2069,18 +2348,31 @@ impl ModelSupervisor {
                         }
 
                         working_messages.push(json!({"role": "assistant", "content": content}));
-                        working_messages.push(json!({
-                            "role": "user",
-                            "content": format!(
-                                "{}\nSynthesize these peer results seamlessly as one unified brain and answer the user directly without exposing internal tags.",
-                                combined_results.join("\n\n")
-                            )
-                        }));
+                        let synthesis_text = format!(
+                            "{}\nSynthesize these peer results seamlessly as one unified brain (or issue another <aieco_delegate> step if refinement is needed) and answer the user directly without exposing internal tags.",
+                            combined_results.join("\n\n")
+                        );
+                        let hop_images = std::mem::take(&mut exchange.hop_images_for_caller);
+                        if caller_supports_vision && !hop_images.is_empty() {
+                            let mut parts = vec![json!({"type": "text", "text": synthesis_text})];
+                            for (mime, b64) in hop_images {
+                                parts.push(json!({
+                                    "type": "image_url",
+                                    "image_url": {"url": format!("data:{mime};base64,{b64}")}
+                                }));
+                            }
+                            working_messages.push(json!({"role": "user", "content": parts}));
+                        } else {
+                            working_messages.push(json!({"role": "user", "content": synthesis_text}));
+                        }
                         continue;
                     }
 
                     if !delegation_chain.is_empty() {
                         body["aieco_delegation_chain"] = json!(delegation_chain);
+                    }
+                    if !exchange.artifacts.is_empty() {
+                        body["aieco_artifacts"] = json!(exchange.artifacts);
                     }
                     return Ok(OpenAiChatResponse::Json(body));
                 }
@@ -2431,21 +2723,45 @@ impl ModelSupervisor {
         res
     }
 
-    pub async fn openai_embeddings(&self, model_id: &str, inputs: &[String]) -> Result<Value> {
-        let mut body = self.embed_raw(model_id, inputs).await?;
+    pub async fn openai_embeddings(
+        &self,
+        model_id: &str,
+        inputs: &[String],
+        opts: &EmbeddingOptions,
+    ) -> Result<Value> {
+        let prepared = prepare_embedding_inputs(inputs, opts.task_type.as_deref())?;
+        let mut body = self.embed_raw(model_id, &prepared).await?;
         body["model"] = json!(model_id);
+        if let Some(dim) = opts.dimensions
+            && let Some(items) = body.get_mut("data").and_then(Value::as_array_mut)
+        {
+            for item in items {
+                if let Some(arr) = item.get("embedding").and_then(Value::as_array) {
+                    let vec: Vec<f32> = arr.iter().filter_map(|n| n.as_f64().map(|v| v as f32)).collect();
+                    let truncated = truncate_and_normalize_embedding(vec, Some(dim));
+                    item["embedding"] = json!(truncated);
+                }
+            }
+        }
         Ok(body)
     }
 
-    pub async fn embed_texts(&self, model_id: &str, inputs: &[String]) -> Result<Value> {
-        let body = self.embed_raw(model_id, inputs).await?;
+    pub async fn embed_texts(
+        &self,
+        model_id: &str,
+        inputs: &[String],
+        opts: &EmbeddingOptions,
+    ) -> Result<Value> {
+        let prepared = prepare_embedding_inputs(inputs, opts.task_type.as_deref())?;
+        let body = self.embed_raw(model_id, &prepared).await?;
         let vectors = body
             .get("data")
             .and_then(Value::as_array)
             .context("Embedding server returned no data array")?
             .iter()
             .map(|item| {
-                item.get("embedding")
+                let raw = item
+                    .get("embedding")
                     .and_then(Value::as_array)
                     .context("Embedding server returned an invalid vector")?
                     .iter()
@@ -2454,11 +2770,17 @@ impl ModelSupervisor {
                             .map(|v| v as f32)
                             .context("Embedding vector contains a non-number")
                     })
-                    .collect::<Result<Vec<_>>>()
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(truncate_and_normalize_embedding(raw, opts.dimensions))
             })
             .collect::<Result<Vec<_>>>()?;
         let dimensions = vectors.first().map_or(0, Vec::len);
-        Ok(json!({"model": model_id, "dimensions": dimensions, "embeddings": vectors}))
+        Ok(json!({
+            "model": model_id,
+            "dimensions": dimensions,
+            "task_type": opts.task_type,
+            "embeddings": vectors
+        }))
     }
 
     pub async fn generate_image(
@@ -2629,6 +2951,24 @@ impl ModelSupervisor {
         } else {
             None
         };
+        let mask_path_string = if let Some(mask_b64) = options.mask_image_base64.as_deref() {
+            let mask_path = output_dir.join(format!(".tmp-mask-{stamp}-{sequence}.png"));
+            write_temp_png_from_base64(mask_b64, &mask_path)?;
+            let s = mask_path.display().to_string();
+            _temp_guard.0.push(mask_path);
+            Some(s)
+        } else {
+            None
+        };
+        let ctrl_path_string = if let Some(ctrl_b64) = options.control_image_base64.as_deref() {
+            let ctrl_path = output_dir.join(format!(".tmp-ctrl-{stamp}-{sequence}.png"));
+            write_temp_png_from_base64(ctrl_b64, &ctrl_path)?;
+            let s = ctrl_path.display().to_string();
+            _temp_guard.0.push(ctrl_path);
+            Some(s)
+        } else {
+            None
+        };
 
         let prompt = final_prompt;
         let bin_dir = bin.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
@@ -2650,9 +2990,11 @@ impl ModelSupervisor {
             external_primary,
             &ref_paths,
             init_path_string.as_deref(),
-            options.strength,
+            mask_path_string.as_deref(),
+            ctrl_path_string.as_deref(),
+            options,
             &output_path_string,
-        );
+        )?;
 
         self.unload_gpu_slots();
         let command_result = tokio::task::spawn_blocking(move || {
@@ -2871,9 +3213,9 @@ impl ModelSupervisor {
         task: &str,
         _image_mime: &str,
         image_base64: &str,
-        point: Option<(f32, f32)>,
+        options: &OnnxTaskOptions,
     ) -> Result<Value> {
-        let _operation = self.operation_gate.lock().await;
+        // ONNX runs on CPU with cached sessions; do not block behind GPU operation_gate.
         self.active_inference_count.fetch_add(1, Ordering::SeqCst);
         let _guard = InferenceGuard(self);
         let started = Instant::now();
@@ -2901,6 +3243,7 @@ impl ModelSupervisor {
         let model_id = model_id.to_string();
         let task = task.to_string();
         let image_base64 = image_base64.to_string();
+        let options = options.clone();
         let threads = self.hardware.optimal_threads.max(1);
         let result = tokio::task::spawn_blocking(move || {
             crate::onnx::run(
@@ -2909,7 +3252,7 @@ impl ModelSupervisor {
                 &model_id,
                 &task,
                 &image_base64,
-                point,
+                &options,
                 threads,
             )
         })
@@ -2990,16 +3333,39 @@ impl ModelSupervisor {
         })
     }
 
-    /// Applies `disable_thinking` / `thinking` / `concise` controls in-place for direct non-HTTP callers.
+    /// Applies `disable_thinking` / `thinking` / `reasoning_effort` / `concise` controls in-place for direct non-HTTP callers.
     pub fn normalize_chat_controls(&self, model: &ManifestModel, payload: &mut Value) {
         let Some(obj) = payload.as_object_mut() else {
             return;
         };
+        let effort_suppress = obj
+            .get("reasoning_effort")
+            .and_then(Value::as_str)
+            .or_else(|| obj.get("reasoning").and_then(|r| r.get("effort")).and_then(Value::as_str))
+            .map(|s| s.trim().to_ascii_lowercase())
+            .and_then(|level| match level.as_str() {
+                "none" | "minimal" | "off" | "disabled" => Some(true),
+                "low" | "medium" | "high" | "xhigh" | "on" => Some(false),
+                _ => None,
+            });
         let suppress = obj
             .remove("disable_thinking")
             .and_then(|v| v.as_bool())
             .or_else(|| obj.remove("thinking").and_then(|v| v.as_bool()).map(|v| !v))
             .or_else(|| obj.remove("think").and_then(|v| v.as_bool()).map(|v| !v))
+            .or_else(|| {
+                obj.get("chat_template_kwargs")
+                    .and_then(|k| k.get("enable_thinking"))
+                    .and_then(Value::as_bool)
+                    .map(|v| !v)
+            })
+            .or_else(|| {
+                obj.get("reasoning")
+                    .and_then(|r| r.get("enabled"))
+                    .and_then(Value::as_bool)
+                    .map(|v| !v)
+            })
+            .or(effort_suppress)
             .unwrap_or(self.disable_thinking);
         let concise = obj
             .remove("concise")
@@ -3064,11 +3430,15 @@ impl ModelSupervisor {
         }
 
         lines.push(
-            "Protocol: To invoke one peer, reply ONLY with <aieco_delegate>{\"model\":\"<id_or_capability>\",\"prompt\":\"<task>\"}</aieco_delegate>. To invoke multiple peers in one turn, use a JSON array: <aieco_delegate>[{...},{...}]</aieco_delegate>."
+            "Protocol: To invoke one peer, reply ONLY with <aieco_delegate>{\"model\":\"<id_or_capability>\",\"prompt\":\"<task>\"}</aieco_delegate>. To chain multiple peers sequentially in one turn, return a JSON array: <aieco_delegate>[{...},{...}]</aieco_delegate>."
                 .to_string(),
         );
         lines.push(
-            "Unified rule: Never expose <aieco_delegate> tags or internal routing to the user. Synthesize peer outputs into one seamless response."
+            "Data passing & collaboration: Use \"$prev\" (or \"{prev}\") in prompt, inputs, image_path, ref_images, init_image, or mask_image to feed the previous step's text or generated/upscaled/segmented image directly into the next model (e.g. chat -> flux_3_klein -> ultrasharp_upscale -> cpsam_segmentation, or ocr -> thinking -> nomic_embed). When no image_path is given, peers automatically inherit the latest produced or conversation image; generated/upscaled/mask images are also shown back to vision callers so you can inspect and refine results across hops."
+                .to_string(),
+        );
+        lines.push(
+            "Unified rule: Answer directly when your own capabilities suffice; delegate when a specialist peer yields higher accuracy or a required modality. Never expose <aieco_delegate> tags or internal routing to the user."
                 .to_string(),
         );
         lines.join("\n")
@@ -3081,6 +3451,7 @@ impl ModelSupervisor {
         req: &InternalDelegationRequest,
         conversation_messages: &[Value],
         suppress_thinking: bool,
+        exchange: &mut DelegationExchangeState,
     ) -> Result<String> {
         let model = self
             .find_available_model(target_id)
@@ -3094,18 +3465,31 @@ impl ModelSupervisor {
             let prompt_text = req
                 .prompt
                 .as_deref()
-                .map(str::trim)
+                .map(|s| substitute_prev_placeholder(s, exchange))
+                .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-                .unwrap_or("Assist with the user's request.");
+                .unwrap_or_else(|| "Assist with the user's request.".to_string());
 
-            let image_data_url = self.resolve_delegation_image_data_url(req, conversation_messages)?;
-            let user_content = if let Some(url) = image_data_url
-                && model.supports("vision")
+            let mut img_urls = Vec::new();
+            if let Some(imgs) = req.images.as_ref() {
+                for raw in imgs {
+                    if let Some((mime, b64)) = self.resolve_single_image_ref(raw, exchange)? {
+                        img_urls.push(format!("data:{mime};base64,{b64}"));
+                    }
+                }
+            }
+            if img_urls.is_empty()
+                && let Some((mime, b64)) =
+                    self.resolve_delegation_image_with_exchange(req, exchange, conversation_messages)?
             {
-                json!([
-                    {"type": "text", "text": prompt_text},
-                    {"type": "image_url", "image_url": {"url": url}}
-                ])
+                img_urls.push(format!("data:{mime};base64,{b64}"));
+            }
+            let user_content = if !img_urls.is_empty() && model.supports("vision") {
+                let mut parts = vec![json!({"type": "text", "text": prompt_text})];
+                for url in img_urls {
+                    parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
+                }
+                json!(parts)
             } else {
                 json!(prompt_text)
             };
@@ -3137,11 +3521,15 @@ impl ModelSupervisor {
                 target_payload["max_tokens"] = json!(max_tok);
             }
             return match self.run_single_chat_completion(&model.id, &mut target_payload).await? {
-                OpenAiChatResponse::Json(body) => Ok(body
-                    .pointer("/choices/0/message/content")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string()),
+                OpenAiChatResponse::Json(body) => {
+                    let text = body
+                        .pointer("/choices/0/message/content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    exchange.last_text = Some(text.clone());
+                    Ok(text)
+                }
                 OpenAiChatResponse::UpstreamError { status, body } => {
                     bail!("Target model '{}' returned {status}: {body}", model.id);
                 }
@@ -3152,45 +3540,97 @@ impl ModelSupervisor {
         }
 
         if model.supports("embeddings") {
-            let inputs = if let Some(list) = req.inputs.as_ref().filter(|v| !v.is_empty()) {
-                list.clone()
+            let inputs: Vec<String> = if let Some(list) = req.inputs.as_ref().filter(|v| !v.is_empty()) {
+                list.iter()
+                    .map(|s| substitute_prev_placeholder(s, exchange))
+                    .collect()
             } else if let Some(prompt) = req.prompt.as_deref().filter(|s| !s.trim().is_empty()) {
-                vec![prompt.trim().to_string()]
+                vec![substitute_prev_placeholder(prompt, exchange).trim().to_string()]
+            } else if let Some(prev) = exchange.last_text.as_deref().filter(|s| !s.trim().is_empty()) {
+                vec![prev.to_string()]
             } else {
                 bail!("Embeddings delegation requires 'inputs' or 'prompt'");
             };
-            let res = self.embed_texts(&model.id, &inputs).await?;
-            return Ok(serde_json::to_string(&res)?);
+            let emb_opts = EmbeddingOptions {
+                dimensions: req.dimensions,
+                task_type: req.task_type.clone(),
+            };
+            let res = self.embed_texts(&model.id, &inputs, &emb_opts).await?;
+            let summary = summarize_embeddings_for_brain(&res);
+            exchange.last_text = Some(summary.clone());
+            return Ok(summary);
         }
 
         if model.supports("image_generation") {
             let prompt = req
                 .prompt
                 .as_deref()
-                .map(str::trim)
+                .map(|s| substitute_prev_placeholder(s, exchange))
+                .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .context("Image generation delegation requires 'prompt'")?;
             let width = req.width.unwrap_or(512);
             let height = req.height.unwrap_or(512);
-            let mut opts = ImageGenerationOptions {
-                ref_images_base64: req.ref_images.clone().unwrap_or_default(),
-                init_image_base64: req.init_image.clone(),
-                strength: req.strength,
-            };
-            if opts.ref_images_base64.is_empty()
-                && opts.init_image_base64.is_none()
-                && (req.image_base64.is_some() || req.image_path.is_some())
-                && let Some((_, b64)) = self.resolve_delegation_image_base64(req, conversation_messages)?
-            {
-                opts.ref_images_base64.push(b64.into_owned());
+            let mut ref_images_base64 = Vec::new();
+            if let Some(refs) = req.ref_images.as_ref() {
+                for raw in refs {
+                    if let Some((_, b64)) = self.resolve_single_image_ref(raw, exchange)? {
+                        ref_images_base64.push(b64);
+                    }
+                }
             }
+            let init_image_base64 = match req.init_image.as_deref() {
+                Some(raw) => self.resolve_single_image_ref(raw, exchange)?.map(|(_, b)| b),
+                None => None,
+            };
+            let mask_image_base64 = match req.mask_image.as_deref() {
+                Some(raw) => self.resolve_single_image_ref(raw, exchange)?.map(|(_, b)| b),
+                None => None,
+            };
+            let control_image_base64 = match req.control_image.as_deref() {
+                Some(raw) => self.resolve_single_image_ref(raw, exchange)?.map(|(_, b)| b),
+                None => None,
+            };
+            if ref_images_base64.is_empty()
+                && init_image_base64.is_none()
+                && (req.image_base64.is_some() || req.image_path.is_some())
+                && let Some((_, b64)) =
+                    self.resolve_delegation_image_with_exchange(req, exchange, conversation_messages)?
+            {
+                ref_images_base64.push(b64);
+            }
+            let opts = ImageGenerationOptions {
+                ref_images_base64,
+                init_image_base64,
+                strength: req.strength,
+                steps: req.steps,
+                cfg_scale: req.cfg_scale,
+                guidance: req.guidance,
+                sampling_method: req.sampling_method.clone(),
+                seed: req.seed,
+                negative_prompt: req.negative_prompt.clone(),
+                mask_image_base64,
+                control_image_base64,
+                control_strength: req.control_strength,
+            };
             let enhance = req.enhance_prompt.unwrap_or_else(|| {
                 opts.ref_images_base64.is_empty() && opts.init_image_base64.is_none()
             });
             let out_dir = self.root_dir.join("data/generated");
             let res = self
-                .generate_image(&model.id, prompt, enhance, width, height, &out_dir, &opts)
+                .generate_image(&model.id, &prompt, enhance, width, height, &out_dir, &opts)
                 .await?;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&res.bytes);
+            let path_str = res.output_path.display().to_string();
+            exchange.record_image(
+                &model.id,
+                "generated_image",
+                res.output_path.clone(),
+                "image/png",
+                b64,
+                true,
+            );
+            exchange.last_text = Some(path_str.clone());
             return Ok(json!({
                 "output_path": res.output_path,
                 "bytes": res.bytes.len(),
@@ -3201,8 +3641,8 @@ impl ModelSupervisor {
 
         if model.supports("image_upscale") || model.supports("upscale") {
             let (_, image_b64) = self
-                .resolve_delegation_image_base64(req, conversation_messages)?
-                .context("Upscale delegation requires 'image_base64', 'image_path', or a prior image in messages")?;
+                .resolve_delegation_image_with_exchange(req, exchange, conversation_messages)?
+                .context("Upscale delegation requires 'image_base64', 'image_path', '$prev', or a prior image")?;
             let scale = req.scale.unwrap_or(4);
             let target_8k = scale >= 8;
             let repeats = if scale >= 8 { 2 } else { 1 };
@@ -3211,6 +3651,17 @@ impl ModelSupervisor {
             let res = self
                 .upscale_image(&model.id, &image_b64, target_8k, repeats, tile_size, &out_dir)
                 .await?;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&res.bytes);
+            let path_str = res.output_path.display().to_string();
+            exchange.record_image(
+                &model.id,
+                "upscaled_image",
+                res.output_path.clone(),
+                "image/png",
+                b64,
+                true,
+            );
+            exchange.last_text = Some(path_str);
             return Ok(json!({
                 "output_path": res.output_path,
                 "input_size": [res.input_width, res.input_height],
@@ -3222,24 +3673,168 @@ impl ModelSupervisor {
 
         if backend == "onnx" {
             let (mime, image_b64) = self
-                .resolve_delegation_image_base64(req, conversation_messages)?
-                .context("ONNX vision delegation requires 'image_base64', 'image_path', or a prior image in messages")?;
+                .resolve_delegation_image_with_exchange(req, exchange, conversation_messages)?
+                .context("ONNX vision delegation requires 'image_base64', 'image_path', '$prev', or a prior image")?;
             let task = if model.supports("segmentation") {
                 "segmentation"
             } else {
                 "visual_features"
             };
-            let point = req.point.map(|p| (p[0], p[1]));
+            let onnx_opts = OnnxTaskOptions {
+                point: req.point.map(|p| (p[0], p[1])),
+                cellprob_threshold: req.cellprob_threshold,
+                flow_threshold: None,
+                min_size: req.min_size,
+                include_flows: req.include_flows.unwrap_or(false),
+                include_patches: req.include_patches.unwrap_or(false),
+                image_size: req.image_size,
+            };
             let res = self
-                .run_onnx_task(&model.id, task, &mime, &image_b64, point)
+                .run_onnx_task(&model.id, task, &mime, &image_b64, &onnx_opts)
                 .await?;
-            return Ok(serde_json::to_string(&res)?);
+            let summary = if task == "segmentation" {
+                self.summarize_segmentation_for_brain(&model.id, &res, exchange)?
+            } else {
+                summarize_features_for_brain(&res)
+            };
+            exchange.last_text = Some(summary.clone());
+            return Ok(summary);
         }
 
         bail!(
             "Model '{}' (backend={backend}) does not have an internal delegation handler",
             model.id
         );
+    }
+
+    fn resolve_single_image_ref(
+        &self,
+        raw_ref: &str,
+        exchange: &DelegationExchangeState,
+    ) -> Result<Option<(String, String)>> {
+        let trimmed = raw_ref.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if trimmed == "$prev" || trimmed == "{prev}" {
+            if let (Some(mime), Some(b64)) = (
+                exchange.last_image_mime.as_deref(),
+                exchange.last_image_base64.as_deref(),
+            ) {
+                return Ok(Some((mime.to_string(), b64.to_string())));
+            }
+            return Ok(None);
+        }
+        if let Some((mime, b64)) = split_data_url(trimmed) {
+            return Ok(Some((mime.to_string(), b64.to_string())));
+        }
+        let candidate = self.resolve_rel_path(trimmed);
+        if candidate.is_file() {
+            let bytes = std::fs::read(&candidate).with_context(|| {
+                format!("Failed to read delegation image '{}'", candidate.display())
+            })?;
+            let mime = match candidate.extension().and_then(|e| e.to_str()).unwrap_or("") {
+                "jpg" | "jpeg" => "image/jpeg",
+                "webp" => "image/webp",
+                _ => "image/png",
+            };
+            return Ok(Some((
+                mime.to_string(),
+                base64::engine::general_purpose::STANDARD.encode(bytes),
+            )));
+        }
+        Ok(Some(("image/png".to_string(), trimmed.to_string())))
+    }
+
+    fn resolve_delegation_image_with_exchange(
+        &self,
+        req: &InternalDelegationRequest,
+        exchange: &DelegationExchangeState,
+        conversation_messages: &[Value],
+    ) -> Result<Option<(String, String)>> {
+        if let Some(raw) = req.image_base64.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return self.resolve_single_image_ref(raw, exchange);
+        }
+        if let Some(path_str) = req.image_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if path_str == "$prev" || path_str == "{prev}" {
+                if let (Some(mime), Some(b64)) = (
+                    exchange.last_image_mime.as_deref(),
+                    exchange.last_image_base64.as_deref(),
+                ) {
+                    return Ok(Some((mime.to_string(), b64.to_string())));
+                }
+            } else {
+                let path = self.resolve_rel_path(path_str);
+                let bytes = std::fs::read(&path).with_context(|| {
+                    format!("Failed to read delegation image '{}'", path.display())
+                })?;
+                let mime = match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+                    "jpg" | "jpeg" => "image/jpeg",
+                    "webp" => "image/webp",
+                    _ => "image/png",
+                };
+                return Ok(Some((
+                    mime.to_string(),
+                    base64::engine::general_purpose::STANDARD.encode(bytes),
+                )));
+            }
+        }
+        if let (Some(mime), Some(b64)) = (
+            exchange.last_image_mime.as_deref(),
+            exchange.last_image_base64.as_deref(),
+        ) {
+            return Ok(Some((mime.to_string(), b64.to_string())));
+        }
+        Ok(self
+            .resolve_delegation_image_base64(req, conversation_messages)?
+            .map(|(m, b)| (m.into_owned(), b.into_owned())))
+    }
+
+    fn summarize_segmentation_for_brain(
+        &self,
+        model_id: &str,
+        res: &Value,
+        exchange: &mut DelegationExchangeState,
+    ) -> Result<String> {
+        let out_dir = self.root_dir.join("data/generated");
+        std::fs::create_dir_all(&out_dir)?;
+        static SEG_SEQ: AtomicUsize = AtomicUsize::new(0);
+        let seq = SEG_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
+
+        let mut summary = res.clone();
+        if let Some(obj) = summary.as_object_mut() {
+            if let Some(mask_b64) = obj.remove("mask_png_base64").and_then(|v| v.as_str().map(str::to_string))
+                && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&mask_b64)
+            {
+                let mask_path = out_dir.join(format!("aieco-seg-mask-{stamp}-{seq}.png"));
+                std::fs::write(&mask_path, &bytes)?;
+                obj.insert("mask_path".to_string(), json!(mask_path));
+                exchange.record_image(model_id, "segmentation_mask", mask_path, "image/png", mask_b64, true);
+            }
+            if let Some(inst_b64) = obj
+                .remove("instance_mask_png_base64")
+                .and_then(|v| v.as_str().map(str::to_string))
+                && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&inst_b64)
+            {
+                let inst_path = out_dir.join(format!("aieco-seg-instances-{stamp}-{seq}.png"));
+                std::fs::write(&inst_path, &bytes)?;
+                obj.insert("instance_mask_path".to_string(), json!(inst_path));
+                exchange.record_image(
+                    model_id,
+                    "segmentation_instances",
+                    inst_path,
+                    "image/png",
+                    inst_b64,
+                    true,
+                );
+            }
+            if let Some(emb) = obj.remove("embedding").and_then(|v| v.as_array().map(|a| a.len())) {
+                obj.insert("embedding_dims".to_string(), json!(emb));
+            }
+            obj.remove("cellprob");
+        }
+        Ok(serde_json::to_string(&summary)?)
     }
 
     fn resolve_delegation_image_base64<'a>(
@@ -4222,8 +4817,22 @@ capabilities = ["embeddings"]
     }
 
     #[test]
-    fn sd_image_gen_args_include_ref_and_init_images() {
+    fn sd_image_gen_args_include_ref_init_and_sampling_options() {
         let refs = vec!["/tmp/ref0.png".to_string(), "/tmp/ref1.png".to_string()];
+        let opts = ImageGenerationOptions {
+            ref_images_base64: vec![],
+            init_image_base64: None,
+            strength: Some(0.65),
+            steps: Some(24),
+            cfg_scale: Some(2.5),
+            guidance: Some(4.0),
+            sampling_method: Some("dpm++2m".to_string()),
+            seed: Some(12345),
+            negative_prompt: Some("blurry".to_string()),
+            mask_image_base64: None,
+            control_image_base64: None,
+            control_strength: Some(0.8),
+        };
         let args = build_sd_image_gen_args(
             "model.gguf",
             "enc.gguf",
@@ -4235,21 +4844,84 @@ capabilities = ["embeddings"]
             false,
             &refs,
             Some("/tmp/init.png"),
-            Some(0.65),
+            Some("/tmp/mask.png"),
+            Some("/tmp/ctrl.png"),
+            &opts,
             "/tmp/out.png",
-        );
+        )
+        .unwrap();
         let ref_flags: Vec<&str> = args
             .windows(2)
             .filter(|w| w[0] == "-r")
             .map(|w| w[1].as_str())
             .collect();
         assert_eq!(ref_flags, vec!["/tmp/ref0.png", "/tmp/ref1.png"]);
-        let init_pos = args.iter().position(|a| a == "-i").expect("missing -i");
-        assert_eq!(args[init_pos + 1], "/tmp/init.png");
-        let str_pos = args
-            .iter()
-            .position(|a| a == "--strength")
-            .expect("missing --strength");
-        assert_eq!(args[str_pos + 1], "0.650");
+        let flag_val = |flag: &str| {
+            let idx = args.iter().position(|a| a == flag).unwrap();
+            args[idx + 1].as_str()
+        };
+        assert_eq!(flag_val("-i"), "/tmp/init.png");
+        assert_eq!(flag_val("--strength"), "0.650");
+        assert_eq!(flag_val("--steps"), "24");
+        assert_eq!(flag_val("--cfg-scale"), "2.50");
+        assert_eq!(flag_val("--guidance"), "4.00");
+        assert_eq!(flag_val("--sampling-method"), "dpm++2m");
+        assert_eq!(flag_val("--seed"), "12345");
+        assert_eq!(flag_val("-n"), "blurry");
+        assert_eq!(flag_val("--mask"), "/tmp/mask.png");
+        assert_eq!(flag_val("--control-image"), "/tmp/ctrl.png");
+        assert_eq!(flag_val("--control-strength"), "0.800");
+    }
+
+    #[test]
+    fn embedding_task_prefix_and_matryoshka_truncation_work() {
+        let prepped = prepare_embedding_inputs(
+            &["rust async".to_string(), "search_query: already prefixed".to_string()],
+            Some("search_query"),
+        )
+        .unwrap();
+        assert_eq!(prepped[0], "search_query: rust async");
+        assert_eq!(prepped[1], "search_query: already prefixed");
+
+        let truncated = truncate_and_normalize_embedding(vec![3.0, 4.0, 99.0], Some(2));
+        assert_eq!(truncated.len(), 2);
+        assert!((truncated[0] - 0.6).abs() < 1e-5);
+        assert!((truncated[1] - 0.8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn delegation_exchange_state_chains_text_and_images_across_models() {
+        let mut ex = DelegationExchangeState::default();
+        ex.last_text = Some("neon bridge in rain".to_string());
+        assert_eq!(
+            substitute_prev_placeholder("Generate: $prev", &ex),
+            "Generate: neon bridge in rain"
+        );
+        assert_eq!(
+            substitute_prev_placeholder("$prev", &ex),
+            "neon bridge in rain"
+        );
+
+        ex.record_image(
+            "flux_3_klein",
+            "generated_image",
+            PathBuf::from("data/generated/out.png"),
+            "image/png",
+            "QUJD".to_string(),
+            true,
+        );
+        assert_eq!(ex.hop_images_for_caller.len(), 1);
+        assert_eq!(ex.artifacts.len(), 1);
+        assert_eq!(ex.artifacts[0].model, "flux_3_klein");
+
+        let emb_summary = summarize_embeddings_for_brain(&json!({
+            "model": "nomic_embed",
+            "dimensions": 2,
+            "task_type": "search_query",
+            "embeddings": [[1.0, 0.0], [0.0, 1.0]]
+        }));
+        let parsed: Value = serde_json::from_str(&emb_summary).unwrap();
+        assert_eq!(parsed["count"], 2);
+        assert_eq!(parsed["pairwise_cosine"][0]["cosine"], 0.0);
     }
 }

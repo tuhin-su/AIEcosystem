@@ -43,7 +43,9 @@ class ChatResult:
     model: str
     text: str
     thinking: str | None = None
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
     delegation_chain: list[str] = field(default_factory=list)
+    artifacts: list[dict[str, Any]] = field(default_factory=list)
     finish_reason: str | None = None
     usage: dict[str, Any] = field(default_factory=dict)
     raw: dict[str, Any] = field(default_factory=dict)
@@ -55,16 +57,27 @@ class ChatResult:
         msg = first.get("message") or {}
         content = msg.get("content") or ""
         thinking = msg.get("reasoning_content")
+        tool_calls = list(msg.get("tool_calls") or [])
         chain = list(data.get("aieco_delegation_chain") or [])
+        artifacts = list(data.get("aieco_artifacts") or [])
         return cls(
             model=data.get("model") or default_model,
             text=content,
             thinking=thinking,
+            tool_calls=tool_calls,
             delegation_chain=chain,
+            artifacts=artifacts,
             finish_reason=first.get("finish_reason"),
             usage=dict(data.get("usage") or {}),
             raw=data,
         )
+
+
+def _cosine_vectors(a: list[float], b: list[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    return dot / (na * nb) if na > 0.0 and nb > 0.0 else 0.0
 
 
 @dataclass
@@ -75,11 +88,7 @@ class EmbeddingResult:
     raw: dict[str, Any] = field(default_factory=dict)
 
     def cosine(self, i: int = 0, j: int = 1) -> float:
-        a, b = self.vectors[i], self.vectors[j]
-        dot = sum(x * y for x, y in zip(a, b))
-        na = math.sqrt(sum(x * x for x in a))
-        nb = math.sqrt(sum(y * y for y in b))
-        return dot / (na * nb) if na > 0.0 and nb > 0.0 else 0.0
+        return _cosine_vectors(self.vectors[i], self.vectors[j])
 
 
 def _resolve_result_bytes(bytes_data: bytes, output_path: Path | None, label: str) -> bytes:
@@ -136,6 +145,75 @@ class UpscaleResult:
 
     def save(self, dest: str | Path) -> Path:
         return _save_result_bytes(self.bytes_data, self.output_path, dest, "UpscaleResult")
+
+
+class SegmentResult(dict):
+    """Segmentation output dict with direct byte/save/instance helpers."""
+
+    @property
+    def mask_bytes(self) -> bytes:
+        b64 = self.get("mask_png_base64") or ""
+        return base64.b64decode(b64) if b64 else b""
+
+    @property
+    def instance_mask_bytes(self) -> bytes:
+        b64 = self.get("instance_mask_png_base64") or ""
+        return base64.b64decode(b64) if b64 else b""
+
+    @property
+    def instances(self) -> list[dict[str, Any]]:
+        return list(self.get("instances") or [])
+
+    @property
+    def instance_count(self) -> int:
+        return int(self.get("instance_count", len(self.instances)))
+
+    @property
+    def embedding(self) -> list[float]:
+        return list(self.get("embedding") or [])
+
+    def save_mask(self, dest: str | Path) -> Path:
+        raw = self.mask_bytes
+        if not raw:
+            raise AIEcosystemError("SegmentResult contains no mask_png_base64")
+        target = Path(dest)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw)
+        return target
+
+    def save_instance_mask(self, dest: str | Path) -> Path:
+        raw = self.instance_mask_bytes
+        if not raw:
+            raise AIEcosystemError("SegmentResult contains no instance_mask_png_base64")
+        target = Path(dest)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw)
+        return target
+
+
+class FeaturesResult(dict):
+    """Visual features output dict with CLS, patch grid, and cosine similarity helpers."""
+
+    @property
+    def features(self) -> list[float]:
+        return list(self.get("features") or [])
+
+    @property
+    def patches(self) -> list[list[float]]:
+        return list(self.get("patches") or [])
+
+    @property
+    def patch_grid(self) -> tuple[int, int]:
+        g = self.get("patch_grid") or [0, 0]
+        return (int(g[0]), int(g[1]))
+
+    @property
+    def patch_saliency(self) -> list[float]:
+        return list(self.get("patch_saliency") or [])
+
+    def cosine(self, other: FeaturesResult | list[float]) -> float:
+        other_vec = other.features if isinstance(other, FeaturesResult) else list(other)
+        return _cosine_vectors(self.features, other_vec)
 
 
 ImageInput = str | Path | bytes | bytearray | memoryview | ImageResult | UpscaleResult

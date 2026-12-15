@@ -27,8 +27,10 @@ from .types import (
     ChatResult,
     DebugEvent,
     EmbeddingResult,
+    FeaturesResult,
     ImageInput,
     ImageResult,
+    SegmentResult,
     UpscaleResult,
     encode_image_input,
     normalize_image_list,
@@ -170,6 +172,11 @@ class APIClient:
         stop: str | list[str] | None = None,
         seed: int | None = None,
         response_format: dict[str, Any] | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
+        parallel_tool_calls: bool | None = None,
+        reasoning_effort: str | None = None,
+        include_thinking: bool | None = None,
         disable_thinking: bool | None = None,
         concise: bool | None = None,
         internal_brain: bool | None = None,
@@ -194,6 +201,11 @@ class APIClient:
             stop=stop,
             seed=seed,
             response_format=response_format,
+            tools=tools,
+            tool_choice=tool_choice,
+            parallel_tool_calls=parallel_tool_calls,
+            reasoning_effort=reasoning_effort,
+            include_thinking=include_thinking,
             disable_thinking=disable_thinking,
             concise=concise,
             internal_brain=internal_brain,
@@ -236,17 +248,34 @@ class APIClient:
 
     def ocr(
         self,
-        image: ImageInput,
-        prompt: str = "Extract all text accurately as markdown.",
+        image: ImageInput | list[ImageInput] | tuple[ImageInput, ...],
+        prompt: str | None = "Extract all text accurately as markdown.",
         *,
-        model: str = "unlimited_ocr_2",
+        model: str | None = None,
         **params: Any,
     ) -> ChatResult:
-        return self.chat(prompt, model=model, images=[image], **params)
+        pages = normalize_image_list(image)
+        text = "" if prompt is None else prompt
+        target_model = (model or "").strip()
+        if not target_model:
+            matches = self.models.by_capability("ocr")
+            target_model = matches[0].id if matches else "unlimited_ocr_2"
+        return self.chat(text, model=target_model, images=pages, **params)
 
-    def embed(self, inputs: str | list[str], *, model: str | None = None) -> EmbeddingResult:
+    def embed(
+        self,
+        inputs: str | list[str],
+        *,
+        dimensions: int | None = None,
+        task_type: str | None = None,
+        model: str | None = None,
+    ) -> EmbeddingResult:
         items = [inputs] if isinstance(inputs, str) else list(inputs)
         payload: dict[str, Any] = {"input": items}
+        if dimensions is not None:
+            payload["dimensions"] = int(dimensions)
+        if task_type is not None:
+            payload["task_type"] = task_type
         if model:
             payload["model"] = model
         resp = self.post_json("/v1/embeddings", payload)
@@ -264,6 +293,15 @@ class APIClient:
         ref_images: ImageInput | list[ImageInput] | tuple[ImageInput, ...] | None = None,
         init_image: ImageInput | None = None,
         strength: float | None = None,
+        steps: int | None = None,
+        cfg_scale: float | None = None,
+        guidance: float | None = None,
+        sampling_method: str | None = None,
+        seed: int | None = None,
+        negative_prompt: str | None = None,
+        mask_image: ImageInput | None = None,
+        control_image: ImageInput | None = None,
+        control_strength: float | None = None,
         model: str | None = None,
     ) -> ImageResult:
         payload: dict[str, Any] = {
@@ -283,14 +321,40 @@ class APIClient:
             payload["init_image"] = {"mime_type": mime, "data": b64}
         if strength is not None:
             payload["strength"] = float(strength)
+        if steps is not None:
+            payload["steps"] = int(steps)
+        if cfg_scale is not None:
+            payload["cfg_scale"] = float(cfg_scale)
+        if guidance is not None:
+            payload["guidance"] = float(guidance)
+        if sampling_method is not None:
+            payload["sampling_method"] = sampling_method
+        if seed is not None:
+            payload["seed"] = int(seed)
+        if negative_prompt is not None:
+            payload["negative_prompt"] = negative_prompt
+        if mask_image is not None:
+            mime, b64 = encode_image_input(mask_image)
+            payload["mask_image"] = {"mime_type": mime, "data": b64}
+        if control_image is not None:
+            mime, b64 = encode_image_input(control_image)
+            payload["control_image"] = {"mime_type": mime, "data": b64}
+        if control_strength is not None:
+            payload["control_strength"] = float(control_strength)
         if model:
             payload["model"] = model
         resp = self.post_json("/v1/images/generations", payload)
         b64 = ((resp.get("data") or [{}])[0]).get("b64_json", "")
         raw_bytes = base64.b64decode(b64) if b64 else b""
         out_path = Path(resp["output_path"]) if resp.get("output_path") else None
+        resolved_model = (
+            resp.get("model")
+            or (resp.get("model_chain") or [None])[-1]
+            or model
+            or ""
+        )
         return ImageResult(
-            model=resp.get("model", model or "flux_3_klein"),
+            model=resolved_model,
             output_path=out_path,
             bytes_data=raw_bytes,
             width=int(resp.get("width", width)),
@@ -322,7 +386,7 @@ class APIClient:
         out_path = Path(resp["output_path"]) if resp.get("output_path") else None
         bytes_data = base64.b64decode(b64_out) if b64_out else b""
         return UpscaleResult(
-            model=resp.get("model", model or "ultrasharp_upscale"),
+            model=resp.get("model", model or ""),
             output_path=out_path,
             input_size=(int(resp.get("input_width", 0)), int(resp.get("input_height", 0))),
             output_size=(int(resp.get("output_width", 0)), int(resp.get("output_height", 0))),
@@ -335,22 +399,45 @@ class APIClient:
         image: ImageInput,
         *,
         point: tuple[float, float] | list[float] | None = None,
+        cellprob_threshold: float | None = None,
+        flow_threshold: float | None = None,
+        min_size: int | None = None,
+        include_flows: bool = False,
         model: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> SegmentResult:
         mime, b64 = encode_image_input(image)
         payload: dict[str, Any] = {"image": {"mime_type": mime, "data": b64}}
         if point is not None:
             payload["point"] = [float(point[0]), float(point[1])]
+        if cellprob_threshold is not None:
+            payload["cellprob_threshold"] = float(cellprob_threshold)
+        if flow_threshold is not None:
+            payload["flow_threshold"] = float(flow_threshold)
+        if min_size is not None:
+            payload["min_size"] = int(min_size)
+        if include_flows:
+            payload["include_flows"] = True
         if model:
             payload["model"] = model
-        return self.post_json("/v1/images/segment", payload)
+        return SegmentResult(self.post_json("/v1/images/segment", payload))
 
-    def features(self, image: ImageInput, *, model: str | None = None) -> dict[str, Any]:
+    def features(
+        self,
+        image: ImageInput,
+        *,
+        include_patches: bool = False,
+        image_size: int | None = None,
+        model: str | None = None,
+    ) -> FeaturesResult:
         mime, b64 = encode_image_input(image)
         payload: dict[str, Any] = {"image": {"mime_type": mime, "data": b64}}
+        if include_patches:
+            payload["include_patches"] = True
+        if image_size is not None:
+            payload["image_size"] = int(image_size)
         if model:
             payload["model"] = model
-        return self.post_json("/v1/images/features", payload)
+        return FeaturesResult(self.post_json("/v1/images/features", payload))
 
     def ollama_chat(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self.post_json("/api/chat", {**payload, "stream": False})

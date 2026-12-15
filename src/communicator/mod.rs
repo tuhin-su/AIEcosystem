@@ -3,8 +3,8 @@ mod server;
 pub use server::{ApiServer, ApiState};
 
 use crate::runtime::{
-    ImageGenerationOptions, ManifestModel, ModelSupervisor, OpenAiChatResponse,
-    apply_concise_and_thinking_controls,
+    EmbeddingOptions, ImageGenerationOptions, ManifestModel, ModelSupervisor, OnnxTaskOptions,
+    OpenAiChatResponse, apply_concise_and_thinking_controls,
 };
 use anyhow::{Context, Result, bail};
 use axum::{
@@ -293,7 +293,7 @@ fn prepare_openai_chat_payload(
     )?;
     if !matches!(
         model.backend.as_deref().unwrap_or("llama"),
-        "llama" | "llama_ocr2"
+        "llama" | "llama_ocr2" | "external"
     ) || (!model.supports("chat") && !model.supports("ocr"))
     {
         return Err(api_error(
@@ -671,7 +671,22 @@ async fn openai_embeddings_endpoint(
         Ok(model) => model,
         Err(resp) => return resp,
     };
-    match state.supervisor.openai_embeddings(&model.id, &inputs).await {
+    let emb_opts = match parse_embedding_options(&request) {
+        Ok(opts) => opts,
+        Err(err) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_embedding_options",
+                err.to_string(),
+            );
+        }
+    };
+    match state
+        .supervisor
+        .openai_embeddings(&model.id, &inputs, &emb_opts)
+        .await
+    {
         Ok(body) => (StatusCode::OK, Json(body)).into_response(),
         Err(err) => api_error(
             StatusCode::BAD_GATEWAY,
@@ -956,9 +971,10 @@ async fn run_onnx_api_endpoint(
             format!("Model '{}' is not configured for ONNX '{task}'", model.id),
         );
     }
+    let onnx_opts = parse_onnx_options(request, point);
     match state
         .supervisor
-        .run_onnx_task(&model.id, task, &image.mime_type, &image.base64, point)
+        .run_onnx_task(&model.id, task, &image.mime_type, &image.base64, &onnx_opts)
         .await
     {
         Ok(mut result) => {
@@ -1456,7 +1472,22 @@ async fn ollama_embed_endpoint(
         Ok(model) => model,
         Err(resp) => return resp,
     };
-    match state.supervisor.embed_texts(&model.id, &inputs).await {
+    let emb_opts = match parse_embedding_options(&request) {
+        Ok(opts) => opts,
+        Err(err) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_embedding_options",
+                err.to_string(),
+            );
+        }
+    };
+    match state
+        .supervisor
+        .embed_texts(&model.id, &inputs, &emb_opts)
+        .await
+    {
         Ok(mut result) => {
             if let Some(first) = result
                 .get("embeddings")
@@ -1581,6 +1612,18 @@ fn parse_image_generation_options(request: &Value) -> Result<ImageGenerationOpti
         Some(v) => Some(decode_image_value(v)?.base64),
         None => None,
     };
+    let mask_image_base64 = match request
+        .get("mask_image")
+        .or_else(|| request.get("mask"))
+        .filter(|v| !v.is_null())
+    {
+        Some(v) => Some(decode_image_value(v)?.base64),
+        None => None,
+    };
+    let control_image_base64 = match request.get("control_image").filter(|v| !v.is_null()) {
+        Some(v) => Some(decode_image_value(v)?.base64),
+        None => None,
+    };
     let strength = match request.get("strength").filter(|v| !v.is_null()) {
         Some(v) => {
             let val = v.as_f64().context("'strength' must be a number")? as f32;
@@ -1591,11 +1634,109 @@ fn parse_image_generation_options(request: &Value) -> Result<ImageGenerationOpti
         }
         None => None,
     };
+    let control_strength = match request.get("control_strength").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let val = v.as_f64().context("'control_strength' must be a number")? as f32;
+            if !val.is_finite() || !(0.0..=2.0).contains(&val) {
+                bail!("'control_strength' must be between 0.0 and 2.0");
+            }
+            Some(val)
+        }
+        None => None,
+    };
+    let steps = request
+        .get("steps")
+        .and_then(Value::as_u64)
+        .map(|v| (v as u32).clamp(1, 100));
+    let cfg_scale = request
+        .get("cfg_scale")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .map(|v| v as f32);
+    let guidance = request
+        .get("guidance")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .map(|v| v as f32);
+    let sampling_method = request
+        .get("sampling_method")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let seed = request.get("seed").and_then(Value::as_i64);
+    let negative_prompt = request
+        .get("negative_prompt")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     Ok(ImageGenerationOptions {
         ref_images_base64,
         init_image_base64,
         strength,
+        steps,
+        cfg_scale,
+        guidance,
+        sampling_method,
+        seed,
+        negative_prompt,
+        mask_image_base64,
+        control_image_base64,
+        control_strength,
     })
+}
+
+fn parse_embedding_options(request: &Value) -> Result<EmbeddingOptions> {
+    let dimensions = match request.get("dimensions").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let d = v.as_u64().context("'dimensions' must be a positive integer")? as usize;
+            if d == 0 {
+                bail!("'dimensions' must be >= 1");
+            }
+            Some(d)
+        }
+        None => None,
+    };
+    let task_type = request
+        .get("task_type")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Ok(EmbeddingOptions {
+        dimensions,
+        task_type,
+    })
+}
+
+fn parse_onnx_options(request: &Value, point: Option<(f32, f32)>) -> OnnxTaskOptions {
+    OnnxTaskOptions {
+        point,
+        cellprob_threshold: request
+            .get("cellprob_threshold")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .map(|v| v as f32),
+        flow_threshold: request
+            .get("flow_threshold")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .map(|v| v as f32),
+        min_size: request
+            .get("min_size")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize),
+        include_flows: request
+            .get("include_flows")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        include_patches: request
+            .get("include_patches")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        image_size: request
+            .get("image_size")
+            .and_then(Value::as_u64)
+            .map(|v| v as u32),
+    }
 }
 
 fn request_mentions_8k(args: &Value) -> bool {

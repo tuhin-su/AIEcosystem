@@ -108,7 +108,7 @@ Brain(
 | `chat` | `chat(prompt_or_messages, *, model=None, system=None, images=None, temperature=None, max_tokens=None, top_p=None, top_k=None, min_p=None, repeat_penalty=None, repeat_last_n=None, presence_penalty=None, frequency_penalty=None, stop=None, seed=None, response_format=None, disable_thinking=None, concise=None, internal_brain=None, allowed_models=None, max_hops=None, **extra_params)` | `ChatResult` | Accepts either a raw prompt `str` or an OpenAI-style `list[dict]` message array. |
 | `ocr` | `ocr(image, prompt="Extract all text accurately as markdown.", *, model="unlimited_ocr_2", **params)` | `ChatResult` | Runs vision/OCR extraction on a file path, bytes, or image reference. |
 | `embed` | `embed(inputs: str | list[str], *, model=None)` | `EmbeddingResult` | Computes dense vector embeddings for one or multiple strings. |
-| `generate_image` | `generate_image(prompt: str, *, width=512, height=512, enhance_prompt=True, model=None)` | `ImageResult` | Generates an image via the configured diffusion backend. |
+| `generate_image` | `generate_image(prompt: str, *, width=512, height=512, enhance_prompt=None, ref_images=None, init_image=None, strength=None, model=None)` | `ImageResult` | Generates an image (or edits using `ref_images` / `init_image`) via `flux_3_klein`. |
 | `upscale` | `upscale(image, *, target_8k=False, repeats=1, tile_size=256, model=None)` | `UpscaleResult` | Upscales an image via the super-resolution backend. |
 | `segment` | `segment(image, *, point=None, model=None)` | `dict` | Runs ONNX segmentation (optional `(x, y)` prompt point). |
 | `features` | `features(image, *, model=None)` | `dict` | Extracts ONNX visual feature tensors/metadata. |
@@ -149,12 +149,12 @@ APIClient(
 Calling `brain.model(model_id, **default_params)` (or `client.model(...)`) returns a typed handle pre-configured with your default generation parameters. Every parameter can be overridden per call or forked cleanly via `.with_params(...)`.
 
 Specialized subclasses provided by `aiecosystem`:
-- `ChatModel` — adds `.ask(...)` and `.chat(...)`
-- `OcrModel` — adds `.read(image, ...)`
-- `EmbeddingModel` — adds `.embed(inputs, ...)`
-- `ImageGenModel` — adds `.generate(prompt, ...)`
+- `ChatModel` — adds `.ask(...)`, `.ask_json(...)`, and `.chat(...)`
+- `OcrModel` — adds `.read(image_or_pages, ...)` (single image or multi-page list)
+- `EmbeddingModel` — adds `.embed(...)`, `.embed_query(...)`, and `.embed_documents(...)`
+- `ImageGenModel` — adds `.generate(...)`, `.edit(...)`, and `.inpaint(...)`
 - `UpscaleModel` — adds `.upscale(image, ...)`
-- `OnnxModel` — adds `.segment(...)` and `.features(...)`
+- `OnnxModel` — adds `.segment(...)` (`SegmentResult`) and `.features(...)` (`FeaturesResult`)
 
 #### Common `ModelHandle` Methods
 
@@ -170,7 +170,7 @@ Specialized subclasses provided by `aiecosystem`:
 
 #### Examples for Every Model Handle Type
 
-Every handle class accepts `backend` as an instantiated **`Brain`** or **`APIClient`** object (not a string), or can be created directly via `brain.model(model_id, **default_params)` / `client.model(...)`:
+Every handle class accepts `backend` as an instantiated **`Brain`** or **`APIClient`** object (or `"aiecosystem"` / `"api"`, or `None` to auto-connect to local `Brain(auto_start=True)`). `model_id` is also optional (empty / `None` automatically selects the configured default model for that capability), or can be created via `brain.model(model_id, **default_params)` / `client.model(...)`:
 
 1. **`ChatModel` (chat, vision, thinking)**
 
@@ -191,64 +191,78 @@ with Brain(auto_start=True) as brain:
     print(followup.text)
 
     # Vision + thinking model with per-call parameter overrides
-    vision = brain.model("qwen3_vl_8b_thinking").with_params(disable_thinking=False, max_tokens=1024)
+    vision = brain.model("qwen3_vl_8b_thinking").with_params(reasoning_effort="medium", max_tokens=1024)
     described = vision.ask("What is shown in this diagram?", images=["diagram.png"])
     print(described.text)
     if described.thinking:
         print("Thinking:", described.thinking)
+
+    # Structured JSON output + OpenAI tool definitions
+    structured = chat.ask_json("Return a JSON object with keys 'language' and 'year' for Rust.")
+    print(structured.text)
 ```
 
-2. **`OcrModel` (document & image OCR)**
+2. **`OcrModel` (single-image & multi-page document OCR)**
 
 ```python
 from aiecosystem import Brain, OcrModel
 
 with Brain(auto_start=True) as brain:
     ocr = OcrModel(backend=brain, model_id="unlimited_ocr_2")
-    # Or: ocr = brain.model("unlimited_ocr_2")
+    # Single page:
     doc = ocr.read("invoice.png", prompt="Extract all text and tables as markdown.")
     print(doc.text)
+
+    # Multi-page parsing (Unlimited-OCR-2 <PAGE> sequence, prompt=None triggers "Multi page parsing."):
+    multipage = ocr.read(["page1.png", "page2.png"], prompt=None)
+    print(multipage.text)
 ```
 
-3. **`EmbeddingModel` (dense embeddings & similarity)**
+3. **`EmbeddingModel` (task prefixes, Matryoshka dimensions & similarity)**
 
 ```python
 from aiecosystem import Brain, EmbeddingModel
 
 with Brain(auto_start=True) as brain:
     embedder = EmbeddingModel(backend=brain, model_id="nomic_embed")
-    # Or: embedder = brain.model("nomic_embed")
-    res = embedder.embed([
-        "Unix domain socket local IPC",
+    # Task-specific prefixes + Matryoshka dimension truncation (64..768):
+    q = embedder.embed_query("Unix domain socket local IPC", dimensions=256)
+    docs = embedder.embed_documents([
         "AF_UNIX stream socket communication",
         "Strawberry cheesecake recipe",
-    ])
-    print("Dims:", res.dimensions)
-    print("Sim(0, 1):", round(res.cosine(0, 1), 4))
-    print("Sim(0, 2):", round(res.cosine(0, 2), 4))
+    ], dimensions=256)
+    print("Query dims:", q.dimensions, "Doc vectors:", len(docs.vectors))
 ```
 
-4. **`ImageGenModel` (FLUX image generation & passing `image` directly to other models)**
+4. **`ImageGenModel` (FLUX generation, reference editing, inpainting & full controls)**
 
 ```python
 from aiecosystem import Brain, ImageGenModel
 
 with Brain(auto_start=True) as brain:
-    gen = ImageGenModel(backend=brain, model_id="flux_3_klein")
-    # Or: gen = brain.model("flux_3_klein")
+    # model_id is optional: ImageGenModel(brain) or ImageGenModel(backend="aiecosystem") picks the default image model
+    gen = ImageGenModel(backend=brain)
     image = gen.generate(
         "A futuristic cityscape at sunset, with flying cars and neon lights.",
         width=512,
         height=512,
+        steps=20,
+        cfg_scale=1.0,
+        sampling_method="euler",
+        seed=42,
         enhance_prompt=True,
     )
 
-    # Pass `image` (ImageResult) directly to any other model — no .save() needed:
-    upscaled = brain.model("ultrasharp_upscale").upscale(image)
+    # Reference-guided image-to-image editing (no .save() needed):
+    edited = gen.edit(image, "Keep the same skyline, change it to rainy midnight with purple neon")
+    # Or masked inpainting:
+    # inpainted = gen.inpaint(image, "mask.png", "Add a glowing holographic billboard", strength=0.85)
+
+    # Pass `edited` directly to upscaling / vision / segmentation without .save():
+    upscaled = brain.model("ultrasharp_upscale").upscale(edited)
     described = brain.model("qwen3_vl_4b_primary").ask("Describe this scene.", images=[upscaled])
     print(described.text)
 
-    # Access raw bytes anytime or save only if you want a copy on disk:
     raw_png = bytes(image)  # or image.to_bytes()
     print("PNG bytes:", len(raw_png), "chain:", image.model_chain)
 ```
@@ -266,19 +280,20 @@ with Brain(auto_start=True) as brain:
     print("Upscaled:", res.input_size, "->", res.output_size, "saved:", saved)
 ```
 
-6. **`OnnxModel` (segmentation & visual features)**
+6. **`OnnxModel` (Cellpose-SAM instance segmentation & DINOv2 spatial patch features)**
 
 ```python
 from aiecosystem import Brain, OnnxModel
 
 with Brain(auto_start=True) as brain:
     seg_model = OnnxModel(backend=brain, model_id="cpsam_segmentation")
-    seg = seg_model.segment("photo.png", point=(128.0, 256.0))
-    print("Segmentation keys:", list(seg.keys()))
+    seg = seg_model.segment("photo.png", cellprob_threshold=0.5, min_size=15, include_flows=True)
+    print("Instances:", seg.instance_count, "embedding dim:", len(seg.embedding))
+    seg.save_instance_mask("instances.png")
 
     feat_model = OnnxModel(backend=brain, model_id="dinov2_features")
-    feats = feat_model.features("photo.png")
-    print("Feature keys:", list(feats.keys()))
+    feats = feat_model.features("photo.png", include_patches=True, image_size=518)
+    print("CLS dim:", len(feats.features), "patch grid:", feats.patch_grid, "patches:", len(feats.patches))
 ```
 
 7. **`ModelHandle` (generic capability dispatch & config)**
@@ -386,10 +401,12 @@ All high-level SDK methods return structured dataclasses and raise `AIEcosystemE
 | Type | Key Attributes / Helpers |
 | :--- | :--- |
 | `ModelInfo` | Normalized registry & capability metadata returned by `brain.models.list()` / `.get()` and `handle.info()`. |
-| `ChatResult` | Generated assistant `text`, finish/usage metadata, and delegation trace information. |
+| `ChatResult` | Generated assistant `text`, `thinking`, `tool_calls`, finish/usage metadata, and delegation trace information. |
 | `EmbeddingResult` | Embedding vectors plus `.cosine(i: int = 0, j: int = 1)` similarity helper. |
 | `ImageResult` | In-memory generated image (`bytes_data`, `.to_bytes()`, `bytes(res)`, optional `output_path`, `.save(dest)`). Pass directly to `upscale()`, `ocr()`, `segment()`, `features()`, or `images=[res]` without saving. |
 | `UpscaleResult` | In-memory upscaled image (`bytes_data`, `.to_bytes()`, `bytes(res)`, `input_size`, `output_size`, `.save(dest)`). Pass directly to any image-accepting model without saving. |
+| `SegmentResult` | Dict-compatible Cellpose-SAM output with `.mask_bytes`, `.instance_mask_bytes`, `.instances`, `.instance_count`, `.embedding`, `.save_mask(dest)`, and `.save_instance_mask(dest)`. |
+| `FeaturesResult` | Dict-compatible DINOv2 output with `.features` (`[CLS]`), `.patches`, `.patch_grid`, `.patch_saliency`, and `.cosine(other)`. |
 | `DebugEvent` | Structured telemetry record emitted by `debug_stream()`. |
 | `AIEcosystemError` | Exception raised for daemon startup failures, IPC errors, missing models, or invalid `.xz` archives. |
 
