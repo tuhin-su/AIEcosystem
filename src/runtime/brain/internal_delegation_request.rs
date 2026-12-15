@@ -52,15 +52,25 @@ pub(crate) fn format_model_brain_line(m: &ManifestModel) -> String {
         caps.join(", ")
     };
     let backend = m.backend.as_deref().unwrap_or("llama");
-    let dev = m.device.as_deref().unwrap_or("auto");
+    let dev = if m.is_external() {
+        format!(
+            "external({})",
+            m.provider.as_deref().unwrap_or("provider")
+        )
+    } else {
+        m.device.as_deref().unwrap_or("auto").to_string()
+    };
     let vram = m
         .estimated_vram_mib
         .map(|v| format!("{v}MiB_VRAM"))
         .unwrap_or_else(|| "0MiB_VRAM".to_string());
-    let ram = m
-        .estimated_ram_mib
-        .map(|r| format!("{r}MiB_RAM"))
-        .unwrap_or_else(|| format!("{:.0}MiB_disk", m.size_mib));
+    let ram = if m.is_external() {
+        "0MiB_RAM".to_string()
+    } else {
+        m.estimated_ram_mib
+            .map(|r| format!("{r}MiB_RAM"))
+            .unwrap_or_else(|| format!("{:.0}MiB_disk", m.size_mib))
+    };
     let ctx = m
         .recommended_ctx
         .or(m.context_limit)
