@@ -1015,6 +1015,54 @@ class TestPythonSdk(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
 
+    def test_hermes_fullbrain_plugin_uses_unix_ipc_without_api(self) -> None:
+        integrations_root = Path(__file__).resolve().parents[2] / "integrations" / "hermes-fullbrain"
+        sys.path.insert(0, str(integrations_root))
+        try:
+            import client as fb_client  # type: ignore[import-not-found]
+        finally:
+            sys.path.pop(0)
+
+        self.assertEqual(fb_client.normalize_fullbrain_model("fullbrain/qwen3_vl_4b_primary"), "qwen3_vl_4b_primary")
+        self.assertEqual(fb_client.normalize_fullbrain_model("FullBrain"), "primary")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _make_fake_home(home)
+            sock_path = home / "data/brain.sock"
+            srv = _UnixMockServer(sock_path)
+            try:
+                client = fb_client.FullBrainClient(home=home)
+                self.assertEqual(client.base_url, "unix://aieco-brain")
+                self.assertTrue(client.HERMES_SKIP_TRANSPORT_WRAP)
+
+                models = fb_client.list_local_brain_models(home)
+                self.assertIn("primary_chat", models)
+
+                comp = client.chat.completions.create(
+                    model="fullbrain/primary_chat",
+                    messages=[
+                        {"role": "system", "content": "Be brief"},
+                        {"role": "user", "content": "ping fullbrain", "timestamp": 123},
+                    ],
+                    max_completion_tokens=64,
+                )
+                self.assertEqual(comp.choices[0].message.content, "[primary_chat] ping fullbrain")
+                self.assertEqual(srv.requests[-1]["action"], "chat")
+                self.assertEqual(srv.requests[-1]["payload"]["max_tokens"], 64)
+                self.assertNotIn("timestamp", srv.requests[-1]["payload"]["messages"][-1])
+
+                with client.chat.completions.create(
+                    model="primary_chat",
+                    messages=[{"role": "user", "content": "stream test"}],
+                    stream=True,
+                ) as stream_resp:
+                    chunks = list(stream_resp)
+                self.assertEqual(chunks[0].choices[0].delta.content, "[primary_chat] stream test")
+                self.assertEqual(chunks[-1].choices[0].finish_reason, "stop")
+            finally:
+                srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()

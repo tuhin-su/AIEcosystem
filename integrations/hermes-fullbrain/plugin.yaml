@@ -1,0 +1,6 @@
+name: fullbrain
+kind: model-provider
+version: 1.0.0
+requires_hermes: ">=0.23.6"
+description: FullBrain local multi-model AI engine over direct Unix socket IPC (zero HTTP API)
+author: AIEcosystem

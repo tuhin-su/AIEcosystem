@@ -12,7 +12,7 @@
     "visual_features": true
   },
   "api": {
-    "enabled": true,
+    "enabled": false,
     "openai_enabled": true,
     "ollama_enabled": true,
     "http_bind": "127.0.0.1:7878",

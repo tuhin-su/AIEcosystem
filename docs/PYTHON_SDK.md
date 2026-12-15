@@ -574,6 +574,19 @@ with Brain(auto_start=True) as brain:
     brain.logs.clear()
 ```
 
+### Recipe H: Use `FullBrain` as Your Non-API Hermes Agent Provider
+
+Install the plugin from `integrations/hermes-fullbrain/` into `$HERMES_HOME/plugins/model-providers/fullbrain/` (already deployed at `~/.hermes/plugins/model-providers/fullbrain/`) and configure `~/.hermes/config.yaml` with `provider: "fullbrain"`, `default: "qwen3_vl_4b_primary"`, and `base_url: "unix://aieco-brain"`:
+
+```yaml
+model:
+  default: "qwen3_vl_4b_primary"
+  provider: "fullbrain"
+  base_url: "unix://aieco-brain"
+```
+
+Hermes routes every main and auxiliary turn over `data/brain.sock` (`aieco-brain`) without starting HTTP `aieco-api` or requiring external API keys.
+
 ---
 
 ## 7. Troubleshooting
