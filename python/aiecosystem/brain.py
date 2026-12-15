@@ -111,6 +111,7 @@ class Brain:
         auto_start: bool = False,
         timeout: float = 600.0,
     ) -> None:
+        self._auto_start = auto_start
         self.transport = UnixBrainTransport(
             home=home,
             config_path=config_path,
@@ -126,7 +127,8 @@ class Brain:
         self.models = ModelRegistry(self.transport.home, self.config)
 
     def __enter__(self) -> Brain:
-        self.start()
+        if self._auto_start:
+            self.start()
         return self
 
     def __exit__(self, *_exc: object) -> None:
