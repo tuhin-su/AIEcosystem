@@ -299,6 +299,62 @@ class TestPythonSdk(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
 
+    def test_external_provider_registration_and_secret_isolation(self) -> None:
+        from aiecosystem import Brain
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _make_fake_home(home)
+            with Brain(home=home) as brain:
+                presets = brain.models.external_presets()
+                self.assertIn("nvidia", presets)
+                self.assertIn("openrouter", presets)
+                self.assertIn("anthropic", presets)
+                self.assertIn("google", presets)
+
+                info = brain.models.register_external(
+                    "anthropic",
+                    "claude-3-7-sonnet-latest",
+                    model_id="claude_sonnet",
+                    api_key="ant-test-key-xyz",
+                    capabilities=["chat", "vision"],
+                    recommended_ctx=200000,
+                )
+                self.assertEqual(info.backend, "external")
+                self.assertEqual(info.provider, "anthropic")
+                self.assertEqual(info.remote_model, "claude-3-7-sonnet-latest")
+
+                cfg_text = (home / "config/config.json").read_text(encoding="utf-8")
+                self.assertNotIn("ant-test-key-xyz", cfg_text)
+
+                secrets_path = home / "config/secrets.json"
+                self.assertTrue(secrets_path.is_file())
+                self.assertEqual(secrets_path.stat().st_mode & 0o777, 0o600)
+                secrets_data = json.loads(secrets_path.read_text(encoding="utf-8"))
+                self.assertEqual(secrets_data["secrets"]["provider:anthropic"], "ant-test-key-xyz")
+
+                ext_list = brain.models.list_external()
+                self.assertEqual([m.id for m in ext_list], ["claude_sonnet"])
+
+                brain.config.disable("brain.external")
+                self.assertFalse(brain.config.get_flag("brain.external"))
+                brain.config.enable("brain.external")
+                self.assertTrue(brain.config.get_flag("brain.external"))
+
+                brain.models.remove_external("claude_sonnet")
+                self.assertEqual(brain.models.list_external(), [])
+
+                # Custom arbitrary external provider (e.g. xAI / Fireworks / vLLM / LiteLLM)
+                custom_info = brain.models.register_external(
+                    "xai",
+                    "grok-3",
+                    model_id="xai_grok",
+                    base_url="https://api.x.ai/v1",
+                    api_key="xai-key-123",
+                )
+                self.assertEqual(custom_info.provider, "xai")
+                self.assertEqual(custom_info.base_url, "https://api.x.ai/v1")
+
 
 if __name__ == "__main__":
     unittest.main()
