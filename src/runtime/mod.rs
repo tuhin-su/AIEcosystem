@@ -1,229 +1,49 @@
-use crate::config::{EngineConfig, ModelProfile};
+use crate::config::{BrainModulesConfig, EngineConfig, ModelProfile};
 use crate::hardware::{
-    GamingStatus, HardwareProfile, LiveGpuTelemetry, check_gaming_and_power_with_vram,
-    current_free_vram_mib, query_gpu_compute_vram_by_pid, query_live_gpu_telemetry,
+    GamingStatus, HardwareProfile, check_gaming_and_power_with_vram, current_free_vram_mib,
+    query_gpu_compute_vram_by_pid, query_live_gpu_telemetry,
 };
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use reqwest::Client;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use sysinfo::{ProcessesToUpdate, System};
 use tokio::sync::broadcast;
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct ManifestFile {
-    pub runtimes: Option<ManifestRuntimes>,
-    pub lifecycle: Option<ManifestLifecycle>,
-    pub models: Vec<ManifestModel>,
-}
+mod brain;
+mod enums;
+mod lifecycle;
+mod manifest;
+mod media;
+mod telemetry;
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct ManifestRuntimes {
-    pub llama_dir: Option<String>,
-    pub llama_server: Option<String>,
-    pub llama_ocr2_dir: Option<String>,
-    pub llama_ocr2_server: Option<String>,
-    pub stable_diffusion_cli: Option<String>,
-    pub onnxruntime_lib: Option<String>,
-}
-
-pub const DEFAULT_IDLE_UNLOAD_SECS: u64 = 180;
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ManifestLifecycle {
-    pub primary_model: Option<String>,
-    pub always_load_when_idle: Option<bool>,
-    pub idle_unload_secs: Option<u64>,
-    pub gaming_poll_interval_secs: Option<u64>,
-    pub gaming_vram_trigger_mib: Option<u64>,
-    pub gaming_reload_cooldown_secs: Option<u64>,
-    pub min_free_vram_for_reload_mib: Option<u64>,
-    pub gaming_process_hints: Option<Vec<String>>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ManifestModel {
-    pub id: String,
-    #[serde(default = "enabled_by_default")]
-    pub enabled: bool,
-    pub backend: Option<String>,
-    pub path: String,
-    pub mmproj_path: Option<String>,
-    pub vae_path: Option<String>,
-    pub encoder_model_id: Option<String>,
-    pub prompt_model_id: Option<String>,
-    pub purpose: Option<String>,
-    #[serde(default)]
-    pub size_mib: f64,
-    pub mmproj_size_mib: Option<f64>,
-    #[serde(default = "default_tier")]
-    pub tier: String,
-    #[allow(dead_code)]
-    pub capabilities: Option<Vec<String>>,
-    pub recommended_ctx: Option<u32>,
-    pub gpu_layers: Option<i32>,
-    pub kv_in_ram: Option<bool>,
-    pub kv_cache_type: Option<String>,
-}
-
-fn enabled_by_default() -> bool {
-    true
-}
-
-fn default_tier() -> String {
-    "on_demand".to_string()
-}
-
-impl ManifestModel {
-    pub fn supports(&self, capability: &str) -> bool {
-        self.capabilities
-            .as_ref()
-            .is_some_and(|capabilities| capabilities.iter().any(|item| item == capability))
-    }
-
-    pub fn is_thinking_model(&self) -> bool {
-        self.supports("thinking")
-            || self.supports("deep_reasoning")
-            || self.supports("heavy_reasoning")
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct EngineRuntimeStatus {
-    pub active_gpu_model: Option<String>,
-    pub always_load_when_idle: bool,
-    pub idle_unload_secs: u64,
-    pub idle_for_secs: Option<u64>,
-    pub gaming_mode: bool,
-    pub gaming_reason: Option<String>,
-    pub on_ac_power: bool,
-    pub warnings: Vec<String>,
-}
-
-/// Ephemeral live-only event emitted over `/v1/debug/stream` (never stored on disk or retained as past history).
-#[derive(Debug, Clone, Serialize)]
-pub struct LiveDebugEvent {
-    pub ts: String,
-    pub kind: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct LiveProcessEntry {
-    pub pid: u32,
-    pub name: String,
-    pub role: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub port: Option<u16>,
-    pub rss_mib: u64,
-    pub vram_mib: u64,
-    pub cpu_pct: f32,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct LivePsSnapshot {
-    pub ts: String,
-    pub primary_model: String,
-    pub configured_primary: String,
-    pub active_model: Option<String>,
-    pub active_op: Option<String>,
-    pub active_requests: usize,
-    pub always_load_when_idle: bool,
-    pub idle_unload_secs: u64,
-    pub idle_for_secs: Option<u64>,
-    pub gaming_mode: bool,
-    pub gaming_reason: Option<String>,
-    pub host_cpu_pct: f32,
-    pub host_ram_used_mib: u64,
-    pub host_ram_total_mib: u64,
-    pub gpus: Vec<LiveGpuTelemetry>,
-    pub processes: Vec<LiveProcessEntry>,
-}
-
-pub struct ImageGenerationResult {
-    pub output_path: PathBuf,
-    pub bytes: Vec<u8>,
-    pub model_chain: Vec<String>,
-}
-
-pub struct ImageUpscaleResult {
-    pub output_path: PathBuf,
-    pub bytes: Vec<u8>,
-    pub input_width: u32,
-    pub input_height: u32,
-    pub output_width: u32,
-    pub output_height: u32,
-}
-
-struct ManagedChild {
-    model_id: String,
-    #[allow(dead_code)]
-    port: u16,
-    child: Child,
-}
-
-pub struct EphemeralServerHandle(Option<ManagedChild>);
-
-impl Drop for EphemeralServerHandle {
-    fn drop(&mut self) {
-        if let Some(mut mc) = self.0.take() {
-            let _ = mc.child.kill();
-            let _ = mc.child.wait();
-        }
-    }
-}
-
-pub struct OwnedInferenceGuard(Arc<ModelSupervisor>);
-
-impl OwnedInferenceGuard {
-    fn new(supervisor: Arc<ModelSupervisor>) -> Self {
-        supervisor.active_inference_count.fetch_add(1, Ordering::SeqCst);
-        Self(supervisor)
-    }
-}
-
-impl Drop for OwnedInferenceGuard {
-    fn drop(&mut self) {
-        self.0.active_inference_count.fetch_sub(1, Ordering::SeqCst);
-        *self.0.gaming_last_used_at.lock().unwrap() = Some(Instant::now());
-    }
-}
-
-pub struct OwnedChatLease {
-    _gate: tokio::sync::OwnedMutexGuard<()>,
-    _inference: OwnedInferenceGuard,
-    _ephemeral: Option<EphemeralServerHandle>,
-}
-
-pub enum OpenAiChatResponse {
-    Json(Value),
-    Stream {
-        response: reqwest::Response,
-        lease: OwnedChatLease,
-    },
-    UpstreamError {
-        status: u16,
-        body: Value,
-    },
-}
+pub use brain::{InternalDelegationRequest, parse_internal_delegation, parse_internal_delegations};
+use brain::{
+    extract_latest_image_from_messages, format_model_brain_line,
+    inject_internal_brain_system_prompt, model_delegation_param_spec, split_data_url,
+};
+pub use enums::{OpenAiChatResponse, PlacementTarget};
+pub use lifecycle::{EphemeralServerHandle, OwnedChatLease, OwnedInferenceGuard};
+use lifecycle::ManagedChild;
+pub use manifest::{DEFAULT_IDLE_UNLOAD_SECS, ManifestFile, ManifestModel};
+use manifest::default_tier;
+pub use media::{ImageGenerationResult, ImageUpscaleResult};
+pub use telemetry::{EngineRuntimeStatus, LiveDebugEvent, LiveProcessEntry, LivePsSnapshot};
 
 pub struct ModelSupervisor {
     pub root_dir: PathBuf,
     pub manifest: ManifestFile,
     pub hardware: HardwareProfile,
     pub single_model_mode: bool,
+    pub brain_config: BrainModulesConfig,
     pub always_load_when_idle: bool,
     pub idle_unload_secs: u64,
     pub disable_thinking: bool,
@@ -231,9 +51,14 @@ pub struct ModelSupervisor {
     pub primary_model_id: String,
     active_primary_override: Mutex<Option<String>>,
     pub primary_port: u16,
+    pub cpu_port: u16,
+    pub secondary_gpu_port: u16,
     pub operation_gate: Arc<tokio::sync::Mutex<()>>,
+    pub cpu_gate: Arc<tokio::sync::Mutex<()>>,
     http: Client,
     gpu_proc: Mutex<Option<ManagedChild>>,
+    secondary_gpu_proc: Mutex<Option<ManagedChild>>,
+    cpu_proc: Mutex<Option<ManagedChild>>,
     attached_external_gpu: Mutex<bool>,
     gaming_active: Mutex<bool>,
     gaming_reason: Mutex<Option<String>>,
@@ -356,7 +181,12 @@ pub fn load_effective_manifest(
                     .clone()
                     .unwrap_or_else(default_tier),
                 capabilities: override_cfg.capabilities.clone(),
+                architecture: None,
+                device: None,
+                context_limit: None,
                 recommended_ctx: override_cfg.recommended_ctx,
+                estimated_vram_mib: None,
+                estimated_ram_mib: None,
                 gpu_layers: override_cfg.gpu_layers,
                 kv_in_ram: override_cfg.kv_in_ram,
                 kv_cache_type: override_cfg.kv_cache_type.clone(),
@@ -502,6 +332,7 @@ impl ModelSupervisor {
             manifest,
             hardware,
             single_model_mode,
+            brain_config: config.brain.clone(),
             always_load_when_idle,
             idle_unload_secs,
             disable_thinking,
@@ -509,13 +340,18 @@ impl ModelSupervisor {
             primary_model_id,
             active_primary_override: Mutex::new(None),
             primary_port: 18081,
+            cpu_port: 18082,
+            secondary_gpu_port: 18083,
             operation_gate: Arc::new(tokio::sync::Mutex::new(())),
+            cpu_gate: Arc::new(tokio::sync::Mutex::new(())),
             http: Client::builder()
                 .tcp_nodelay(true)
                 .pool_max_idle_per_host(0)
                 .timeout(Duration::from_secs(600))
                 .build()?,
             gpu_proc: Mutex::new(None),
+            secondary_gpu_proc: Mutex::new(None),
+            cpu_proc: Mutex::new(None),
             attached_external_gpu: Mutex::new(false),
             gaming_active: Mutex::new(false),
             gaming_reason: Mutex::new(None),
@@ -599,8 +435,38 @@ impl ModelSupervisor {
         })
     }
 
+    /// Checks whether the modular Brain capability required by `model` is enabled in `config.json`.
+    pub fn is_module_enabled_for(&self, model: &ManifestModel) -> bool {
+        if !self.brain_config.enabled {
+            return false;
+        }
+        let backend = model.backend.as_deref().unwrap_or("llama");
+        if model.supports("embeddings") {
+            return self.brain_config.embeddings;
+        }
+        if model.supports("image_generation") {
+            return self.brain_config.image_generation;
+        }
+        if model.supports("image_upscale") || model.supports("upscale") {
+            return self.brain_config.upscale;
+        }
+        if model.supports("segmentation") {
+            return self.brain_config.segmentation;
+        }
+        if model.supports("visual_features") {
+            return self.brain_config.visual_features;
+        }
+        if backend == "llama_ocr2" || (model.supports("ocr") && !model.supports("chat")) {
+            return self.brain_config.ocr;
+        }
+        if model.supports("chat") {
+            return self.brain_config.chat;
+        }
+        true
+    }
+
     pub fn is_model_enabled(&self, model: &ManifestModel) -> bool {
-        model.enabled
+        model.enabled && self.is_module_enabled_for(model)
     }
 
     pub fn find_model(&self, id: &str) -> Option<&ManifestModel> {
@@ -647,7 +513,9 @@ impl ModelSupervisor {
     }
 
     pub fn model_is_available(&self, model: &ManifestModel) -> bool {
-        model.enabled && self.model_assets_exist(model) && self.runtime_backend_ready(model)
+        self.is_model_enabled(model)
+            && self.model_assets_exist(model)
+            && self.runtime_backend_ready(model)
     }
 
     pub fn available_models(&self) -> impl Iterator<Item = &ManifestModel> {
@@ -799,6 +667,123 @@ impl ModelSupervisor {
             "onnx" => self.onnxruntime_library().is_file(),
             _ => false,
         }
+    }
+
+    /// Intelligent hardware placement decision for a model:
+    /// - `FastRamSlot` (`cpu_port = 18082`): CPU/mini models or automatic RAM offload (0 MiB VRAM).
+    /// - `PrimaryGpu` (`primary_port = 18081`): Primary model or when GPU primary slot is free.
+    /// - `SecondaryGpu` (`secondary_gpu_port = 18083`): 2nd GPU VRAM partition when free VRAM suffices.
+    pub fn plan_model_placement_with_vram(
+        &self,
+        model: &ManifestModel,
+        live_free_vram_mib: Option<u64>,
+        gaming_now: bool,
+    ) -> PlacementTarget {
+        if model.device.as_deref() == Some("cpu")
+            || model.gpu_layers == Some(0)
+            || model.supports("embeddings")
+        {
+            return PlacementTarget::FastRamSlot;
+        }
+
+        let gpu_loaded_id = self
+            .gpu_proc
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|p| p.model_id.clone());
+        let primary_id = self.primary_model_id();
+
+        if gpu_loaded_id.is_none() || gpu_loaded_id.as_deref() == Some(model.id.as_str()) || model.id == primary_id {
+            return PlacementTarget::PrimaryGpu;
+        }
+
+        // Another model is already loaded in PrimaryGpu. Check if we can partition remaining GPU VRAM
+        // (reserving 512 MiB CUDA/display headroom); otherwise offload cleanly to FastRamSlot.
+        if gaming_now || self.single_model_mode || self.hardware.gpus.is_empty() {
+            return PlacementTarget::FastRamSlot;
+        }
+
+        let partition_budget = live_free_vram_mib.unwrap_or(0).saturating_sub(512);
+        if partition_budget >= 1024 {
+            PlacementTarget::SecondaryGpu { partition_budget_mib: partition_budget }
+        } else {
+            PlacementTarget::FastRamSlot
+        }
+    }
+
+    fn is_slot_running(slot: &Mutex<Option<ManagedChild>>, model_id: &str) -> bool {
+        let mut guard = slot.lock().unwrap();
+        if let Some(ref mut running) = *guard
+            && running.model_id == model_id
+            && matches!(running.child.try_wait(), Ok(None))
+            && is_local_port_alive(running.port)
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Loads `model_id` into the dedicated Fast RAM slot (`cpu_port = 18082`, `-dev none -ngl 0`)
+    /// without touching or evicting `gpu_proc`.
+    pub fn ensure_cpu_model(&self, model_id: &str) -> Result<()> {
+        if Self::is_slot_running(&self.cpu_proc, model_id) {
+            return Ok(());
+        }
+        let model = self
+            .find_available_model(model_id)
+            .with_context(|| self.explain_unavailable_model(model_id))?
+            .clone();
+        self.unload_cpu_model();
+        std::thread::sleep(Duration::from_millis(80));
+        let (child, ctx, ngl, nkvo, cpu_only) =
+            self.spawn_llama_on_port(&model, self.cpu_port, false, Some(0), true)?;
+        *self.cpu_proc.lock().unwrap() = Some(child);
+        tracing::info!(
+            "Loaded RAM-resident model '{}' on port {} (ctx={ctx}, ngl={ngl}, kv_ram={nkvo}, cpu_only={cpu_only})",
+            model.id,
+            self.cpu_port
+        );
+        self.emit_live_event(
+            "LOAD_RAM",
+            Some(&model.id),
+            format!("port={} ctx={ctx} cpu_only=true (GPU preserved)", self.cpu_port),
+        );
+        Ok(())
+    }
+
+    /// Loads `model_id` into the 2nd GPU VRAM partition (`secondary_gpu_port = 18083`)
+    /// with `-ngl` scaled to `partition_budget_mib`, preserving `gpu_proc` on `primary_port`.
+    pub fn ensure_secondary_gpu_model(&self, model_id: &str, partition_budget_mib: u64) -> Result<()> {
+        if Self::is_slot_running(&self.secondary_gpu_proc, model_id) {
+            return Ok(());
+        }
+        let model = self
+            .find_available_model(model_id)
+            .with_context(|| self.explain_unavailable_model(model_id))?
+            .clone();
+        self.unload_secondary_gpu_model();
+        std::thread::sleep(Duration::from_millis(80));
+        let (child, ctx, ngl, nkvo, cpu_only) = self.spawn_llama_on_port(
+            &model,
+            self.secondary_gpu_port,
+            false,
+            Some(partition_budget_mib),
+            false,
+        )?;
+        *self.secondary_gpu_proc.lock().unwrap() = Some(child);
+        tracing::info!(
+            "Loaded 2nd GPU-partition model '{}' on port {} (budget={}MiB, ctx={ctx}, ngl={ngl}, kv_ram={nkvo}, cpu_only={cpu_only})",
+            model.id,
+            self.secondary_gpu_port,
+            partition_budget_mib
+        );
+        self.emit_live_event(
+            "LOAD_GPU2",
+            Some(&model.id),
+            format!("port={} budget={}MiB ngl={ngl}", self.secondary_gpu_port, partition_budget_mib),
+        );
+        Ok(())
     }
 
     pub fn ensure_gpu_model(&self, model_id: &str) -> Result<()> {
@@ -1031,6 +1016,23 @@ impl ModelSupervisor {
         ))
     }
 
+    fn unload_slot(slot: &Mutex<Option<ManagedChild>>, label: &str) {
+        let mut guard = slot.lock().unwrap();
+        if let Some(mut proc) = guard.take() {
+            let _ = proc.child.kill();
+            let _ = proc.child.wait();
+            tracing::info!("Unloaded {label} model '{}' (port {})", proc.model_id, proc.port);
+        }
+    }
+
+    pub fn unload_cpu_model(&self) {
+        Self::unload_slot(&self.cpu_proc, "RAM");
+    }
+
+    pub fn unload_secondary_gpu_model(&self) {
+        Self::unload_slot(&self.secondary_gpu_proc, "GPU2");
+    }
+
     pub fn unload_gpu_model(&self) {
         let mut guard = self.gpu_proc.lock().unwrap();
         if let Some(mut proc) = guard.take() {
@@ -1049,6 +1051,8 @@ impl ModelSupervisor {
 
     pub fn unload_to_idle(&self) {
         self.unload_gpu_model();
+        self.unload_secondary_gpu_model();
+        self.unload_cpu_model();
         *self.active_primary_override.lock().unwrap() = None;
     }
 
@@ -1059,8 +1063,10 @@ impl ModelSupervisor {
     fn collect_known_pids(&self) -> HashSet<u32> {
         let mut own_pids = HashSet::new();
         own_pids.insert(std::process::id());
-        if let Some(ref p) = *self.gpu_proc.lock().unwrap() {
-            own_pids.insert(p.child.id());
+        for slot in [&self.gpu_proc, &self.secondary_gpu_proc, &self.cpu_proc] {
+            if let Some(ref p) = *slot.lock().unwrap() {
+                own_pids.insert(p.child.id());
+            }
         }
         own_pids
     }
@@ -1095,7 +1101,9 @@ impl ModelSupervisor {
     }
 
     fn should_idle_unload_now(&self) -> Option<u64> {
-        let has_loaded = self.reap_dead_gpu_proc().is_some();
+        let has_loaded = self.reap_dead_gpu_proc().is_some()
+            || self.secondary_gpu_proc.lock().unwrap().is_some()
+            || self.cpu_proc.lock().unwrap().is_some();
         let active = self.active_inference_count.load(Ordering::SeqCst);
         let elapsed = self
             .gaming_last_used_at
@@ -1250,10 +1258,28 @@ impl ModelSupervisor {
         sys.refresh_cpu_usage();
         sys.refresh_processes(ProcessesToUpdate::All, true);
 
-        let managed_gpu = {
-            let guard = self.gpu_proc.lock().unwrap();
-            guard.as_ref().map(|p| (p.child.id(), p.model_id.clone(), p.port))
-        };
+        let managed_gpu = self
+            .gpu_proc
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|p| (p.child.id(), p.model_id.clone(), p.port, "model-server"));
+        let managed_gpu2 = self
+            .secondary_gpu_proc
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|p| (p.child.id(), p.model_id.clone(), p.port, "gpu-partition-2"));
+        let managed_cpu = self
+            .cpu_proc
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|p| (p.child.id(), p.model_id.clone(), p.port, "ram-fast-slot"));
+        let managed_slots: Vec<(u32, String, u16, &str)> = [managed_gpu, managed_gpu2, managed_cpu]
+            .into_iter()
+            .flatten()
+            .collect();
 
         let self_pid = std::process::id();
         let cpu_count = sys.cpus().len();
@@ -1264,9 +1290,9 @@ impl ModelSupervisor {
             }
             let raw_pid = pid.as_u32();
             let pname = proc_info.name().to_string_lossy().to_string();
-            let is_managed = managed_gpu.as_ref().is_some_and(|(mpid, _, _)| *mpid == raw_pid);
+            let matched_slot = managed_slots.iter().find(|(mpid, _, _, _)| *mpid == raw_pid);
             let is_engine_proc = raw_pid == self_pid
-                || is_managed
+                || matched_slot.is_some()
                 || pname.contains("llama-server")
                 || pname.contains("sd-cli");
             if !is_engine_proc {
@@ -1274,8 +1300,8 @@ impl ModelSupervisor {
             }
             let (role, model_id, port) = if raw_pid == self_pid {
                 ("daemon".to_string(), None, None)
-            } else if let Some((_, mid, mport)) = managed_gpu.as_ref().filter(|(mpid, _, _)| *mpid == raw_pid) {
-                ("model-server".to_string(), Some(mid.clone()), Some(*mport))
+            } else if let Some((_, mid, mport, slot_role)) = matched_slot {
+                ((*slot_role).to_string(), Some(mid.clone()), Some(*mport))
             } else if pname.contains("sd-cli") {
                 ("image-gen".to_string(), None, None)
             } else {
@@ -1555,21 +1581,217 @@ impl ModelSupervisor {
         Ok((self.primary_port, None))
     }
 
-    /// Serves an OpenAI `/v1/chat/completions` request (streaming or JSON) while holding
-    /// the serialized operation gate, active inference guard, and any ephemeral child handle.
+    /// Serves an OpenAI `/v1/chat/completions` request (streaming or JSON), with hard-bound
+    /// in-process internal brain delegation so any model can invoke any other available model
+    /// directly via `ModelSupervisor` without external HTTP/API orchestration.
     pub async fn openai_chat_completions(
         self: &Arc<Self>,
         model_id: &str,
         mut payload: Value,
+    ) -> Result<OpenAiChatResponse> {
+        if !self.brain_config.enabled {
+            bail!("Brain core is disabled in config.json (brain.enabled = false)");
+        }
+        let explicit_internal_brain = payload
+            .as_object_mut()
+            .and_then(|obj| obj.remove("internal_brain"))
+            .and_then(|v| v.as_bool());
+        let has_external_tools = payload
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        let has_other_models = self.available_models().any(|m| m.id != model_id);
+        let internal_brain_enabled = self.brain_config.internal_brain
+            && match explicit_internal_brain {
+                Some(flag) => flag && has_other_models,
+                None => !has_external_tools && has_other_models,
+            };
+
+        if !internal_brain_enabled {
+            return self.run_single_chat_completion(model_id, &mut payload).await;
+        }
+
+        let original_stream = payload
+            .get("stream")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let suppress_thinking = payload
+            .get("_aieco_suppress_thinking")
+            .and_then(Value::as_bool)
+            .unwrap_or(self.disable_thinking);
+
+        let Some(Value::Array(base_messages)) =
+            payload.as_object_mut().and_then(|obj| obj.remove("messages"))
+        else {
+            return self.run_single_chat_completion(model_id, &mut payload).await;
+        };
+
+        let brain_prompt = self.build_internal_brain_prompt(model_id);
+        let mut working_messages = inject_internal_brain_system_prompt(base_messages, &brain_prompt);
+        let mut delegation_chain: Vec<String> = Vec::new();
+        const MAX_INTERNAL_BRAIN_HOPS: usize = 4;
+
+        for hop in 0..=MAX_INTERNAL_BRAIN_HOPS {
+            // Keep decision hops non-streaming so we can intercept <aieco_delegate>;
+            // if we already delegated and reached the final hop, allow native streaming.
+            let use_native_stream = original_stream
+                && !delegation_chain.is_empty()
+                && hop == MAX_INTERNAL_BRAIN_HOPS;
+            payload["stream"] = json!(use_native_stream);
+            payload["messages"] = Value::Array(std::mem::take(&mut working_messages));
+
+            let resp = self.run_single_chat_completion(model_id, &mut payload).await?;
+            // Move working_messages back out of shared payload without cloning.
+            if let Some(Value::Array(msgs)) =
+                payload.as_object_mut().and_then(|obj| obj.remove("messages"))
+            {
+                working_messages = msgs;
+            }
+            match resp {
+                OpenAiChatResponse::Json(mut body) => {
+                    let content = body
+                        .pointer("/choices/0/message/content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if hop < MAX_INTERNAL_BRAIN_HOPS
+                        && let Some(reqs) = parse_internal_delegations(&content)
+                    {
+                        let mut combined_results = Vec::new();
+                        for req in reqs {
+                            let target_ref = req.model.trim();
+                            let resolved_id = self
+                                .resolve_brain_target_id(target_ref)
+                                .unwrap_or_else(|| target_ref.to_string());
+                            if resolved_id == model_id {
+                                combined_results.push(format!(
+                                    "[AIECO_DELEGATION_ERROR model=\"{resolved_id}\"]Cannot delegate to yourself. Answer the user directly or choose a different peer model.[/AIECO_DELEGATION_ERROR]"
+                                ));
+                                continue;
+                            }
+
+                            self.emit_live_event(
+                                "DELEGATE",
+                                Some(&resolved_id),
+                                format!("{model_id} -> {resolved_id} (in-process)"),
+                            );
+                            match self
+                                .execute_internal_delegation(
+                                    &resolved_id,
+                                    &req,
+                                    &working_messages,
+                                    suppress_thinking,
+                                )
+                                .await
+                            {
+                                Ok(output) => {
+                                    delegation_chain.push(resolved_id.clone());
+                                    combined_results.push(format!(
+                                        "[AIECO_DELEGATION_RESULT model=\"{resolved_id}\"]\n{output}\n[/AIECO_DELEGATION_RESULT]"
+                                    ));
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "Internal brain delegation '{model_id}' -> '{resolved_id}' failed: {err}"
+                                    );
+                                    combined_results.push(format!(
+                                        "[AIECO_DELEGATION_ERROR model=\"{resolved_id}\"]{err}[/AIECO_DELEGATION_ERROR]"
+                                    ));
+                                }
+                            }
+                        }
+
+                        working_messages.push(json!({"role": "assistant", "content": content}));
+                        working_messages.push(json!({
+                            "role": "user",
+                            "content": format!(
+                                "{}\nSynthesize these peer results seamlessly as one unified brain and answer the user directly without exposing internal tags.",
+                                combined_results.join("\n\n")
+                            )
+                        }));
+                        continue;
+                    }
+
+                    if !delegation_chain.is_empty() {
+                        body["aieco_delegation_chain"] = json!(delegation_chain);
+                    }
+                    return Ok(OpenAiChatResponse::Json(body));
+                }
+                other => return Ok(other),
+            }
+        }
+
+        unreachable!("internal brain loop always returns on final hop")
+    }
+
+    /// Executes a single OpenAI `/v1/chat/completions` hop against `llama-server` while holding
+    /// the serialized operation gate, active inference guard, and any ephemeral child handle.
+    async fn ensure_model_ready_for_placement(
+        &self,
+        model_id: &str,
+        placement: &PlacementTarget,
+    ) -> Result<(u16, Option<EphemeralServerHandle>)> {
+        match placement {
+            PlacementTarget::FastRamSlot => {
+                self.ensure_cpu_model(model_id)?;
+                self.wait_server_ready(self.cpu_port, 90).await?;
+                Ok((self.cpu_port, None))
+            }
+            PlacementTarget::SecondaryGpu { partition_budget_mib } => {
+                if let Err(err) = self.ensure_secondary_gpu_model(model_id, *partition_budget_mib)
+                    .and_then(|_| Ok(()))
+                {
+                    tracing::warn!(
+                        "2nd GPU partition load for '{model_id}' failed ({err}); falling back to Fast RAM slot"
+                    );
+                    self.ensure_cpu_model(model_id)?;
+                    self.wait_server_ready(self.cpu_port, 90).await?;
+                    return Ok((self.cpu_port, None));
+                }
+                if let Err(wait_err) = self.wait_server_ready(self.secondary_gpu_port, 60).await {
+                    tracing::warn!(
+                        "2nd GPU partition '{model_id}' startup failed ({wait_err}); falling back to Fast RAM slot"
+                    );
+                    self.unload_secondary_gpu_model();
+                    self.ensure_cpu_model(model_id)?;
+                    self.wait_server_ready(self.cpu_port, 90).await?;
+                    return Ok((self.cpu_port, None));
+                }
+                Ok((self.secondary_gpu_port, None))
+            }
+            PlacementTarget::PrimaryGpu => self.ensure_model_ready_on_port(model_id).await,
+        }
+    }
+
+    async fn run_single_chat_completion(
+        self: &Arc<Self>,
+        model_id: &str,
+        payload: &mut Value,
     ) -> Result<OpenAiChatResponse> {
         let suppress_thinking = payload
             .as_object_mut()
             .and_then(|obj| obj.remove("_aieco_suppress_thinking"))
             .and_then(|v| v.as_bool())
             .unwrap_or(self.disable_thinking);
-        let gate = Arc::clone(&self.operation_gate).lock_owned().await;
+        let (placement, _model_id_check) = {
+            let model = self
+                .find_available_model(model_id)
+                .with_context(|| self.explain_unavailable_model(model_id))?;
+            let gaming_now = *self.gaming_active.lock().unwrap();
+            let live_free = current_free_vram_mib();
+            (
+                self.plan_model_placement_with_vram(model, live_free, gaming_now),
+                (),
+            )
+        };
+        let gate = match placement {
+            PlacementTarget::FastRamSlot => Arc::clone(&self.cpu_gate).lock_owned().await,
+            _ => Arc::clone(&self.operation_gate).lock_owned().await,
+        };
         let inference = OwnedInferenceGuard::new(Arc::clone(self));
-        let (port, ephemeral) = self.ensure_model_ready_on_port(model_id).await?;
+        let (port, ephemeral) = self
+            .ensure_model_ready_for_placement(model_id, &placement)
+            .await?;
         let is_stream = payload
             .get("stream")
             .and_then(Value::as_bool)
@@ -1678,7 +1900,7 @@ impl ModelSupervisor {
     }
 
     async fn embed_raw(&self, model_id: &str, inputs: &[String]) -> Result<Value> {
-        let _operation = self.operation_gate.lock().await;
+        let _cpu_lock = self.cpu_gate.lock().await;
         self.active_inference_count.fetch_add(1, Ordering::SeqCst);
         let _guard = InferenceGuard(self);
         let model = self
@@ -1691,21 +1913,18 @@ impl ModelSupervisor {
         }
 
         let started = Instant::now();
-        self.set_live_op(Some(format!("embed -> {model_id}")));
-        self.emit_live_event("EMBED", Some(model_id), format!("{} input(s)", inputs.len()));
-        self.ensure_gpu_model(model_id)?;
-        if let Err(first_err) = self.wait_server_ready(self.primary_port, 60).await {
-            tracing::warn!("Embedding model startup failed ({first_err}); retrying on CPU/RAM");
-            self.ensure_gpu_model_with_offload(model_id, true)?;
-            self.wait_server_ready(self.primary_port, 90).await?;
-        }
-        let res = match self.post_embeddings(self.primary_port, inputs).await {
+        self.set_live_op(Some(format!("embed(ram) -> {model_id}")));
+        self.emit_live_event("EMBED", Some(model_id), format!("{} input(s) on cpu_port={}", inputs.len(), self.cpu_port));
+        self.ensure_cpu_model(model_id)?;
+        self.wait_server_ready(self.cpu_port, 90).await?;
+        let res = match self.post_embeddings(self.cpu_port, inputs).await {
             Ok(body) => Ok(body),
             Err(first_err) => {
-                tracing::warn!("Embedding request failed ({first_err}); retrying on CPU/RAM");
-                self.ensure_gpu_model_with_offload(model_id, true)?;
-                self.wait_server_ready(self.primary_port, 90).await?;
-                self.post_embeddings(self.primary_port, inputs).await
+                tracing::warn!("RAM embedding request failed ({first_err}); restarting CPU slot");
+                self.unload_cpu_model();
+                self.ensure_cpu_model(model_id)?;
+                self.wait_server_ready(self.cpu_port, 90).await?;
+                self.post_embeddings(self.cpu_port, inputs).await
             }
         };
         self.emit_live_event(
@@ -2155,6 +2374,327 @@ impl ModelSupervisor {
         self.emit_live_event("DONE", None, format!("onnx {}ms", started.elapsed().as_millis()));
         self.set_live_op(None);
         Ok(result)
+    }
+
+    /// Resolves a peer model by exact ID or by capability alias (e.g. "ocr", "thinking").
+    pub fn resolve_brain_target_id(&self, target: &str) -> Option<String> {
+        let trimmed = target.trim();
+        if let Some(m) = self.find_available_model(trimmed) {
+            return Some(m.id.clone());
+        }
+        self.default_model_for_capability(trimmed).ok()
+    }
+
+    /// Returns a machine-readable JSON topology of the tightly coupled local brain:
+    /// host hardware envelope + every available model's features, power footprint, and parameters.
+    pub fn brain_topology_json(&self) -> Value {
+        let gpus: Vec<Value> = self
+            .hardware
+            .gpus
+            .iter()
+            .map(|g| {
+                json!({
+                    "name": g.name,
+                    "vram_total_mib": g.vram_total_mib,
+                    "vram_free_mib": g.vram_free_mib,
+                    "vendor": g.vendor,
+                })
+            })
+            .collect();
+        let models: Vec<Value> = self
+            .available_models()
+            .map(|m| {
+                let caps = m.capabilities.as_deref().unwrap_or(&[]);
+                let backend = m.backend.as_deref().unwrap_or("llama");
+                json!({
+                    "id": m.id,
+                    "is_primary": m.id == self.primary_model_id(),
+                    "backend": backend,
+                    "architecture": m.architecture,
+                    "purpose": m.purpose,
+                    "capabilities": caps,
+                    "power": {
+                        "device": m.device,
+                        "size_mib": m.size_mib,
+                        "estimated_vram_mib": m.estimated_vram_mib,
+                        "estimated_ram_mib": m.estimated_ram_mib,
+                        "gpu_layers": m.gpu_layers,
+                        "context_limit": m.context_limit,
+                        "recommended_ctx": m.recommended_ctx,
+                    },
+                    "parameters": model_delegation_param_spec(backend, caps),
+                })
+            })
+            .collect();
+        json!({
+            "brain_enabled": self.brain_config.enabled,
+            "coupled_brain": self.brain_config.enabled && self.brain_config.internal_brain,
+            "modules": self.brain_config,
+            "primary_model": self.primary_model_id(),
+            "hardware": {
+                "cpu_brand": self.hardware.cpu_brand,
+                "cpu_cores": self.hardware.physical_cores,
+                "cpu_threads": self.hardware.logical_threads,
+                "optimal_threads": self.hardware.optimal_threads,
+                "ram_total_mib": self.hardware.ram_total_mib,
+                "gpus": gpus,
+            },
+            "models": models,
+        })
+    }
+
+    /// Builds a tightly-coupled system prompt describing the host hardware envelope, this model's
+    /// own profile, and every peer model's capabilities, power/VRAM/RAM footprint, and parameters
+    /// so all models operate together as a single unified brain.
+    pub fn build_internal_brain_prompt(&self, current_model_id: &str) -> String {
+        let gpu_summary = self
+            .hardware
+            .gpus
+            .first()
+            .map(|g| format!("{} ({} MiB VRAM)", g.name, g.vram_total_mib))
+            .unwrap_or_else(|| "CPU-only".to_string());
+
+        let self_profile = self
+            .find_available_model(current_model_id)
+            .map(format_model_brain_line)
+            .unwrap_or_else(|| format!("- {current_model_id} (active)"));
+
+        let mut lines = vec![
+            "[AIECO_INTERNAL_BRAIN]".to_string(),
+            format!(
+                "You and your peer models operate together as ONE unified local brain on this machine (GPU: {gpu_summary}, RAM: {} MiB, Threads: {}).",
+                self.hardware.ram_total_mib, self.hardware.optimal_threads
+            ),
+            format!("Your current identity: {self_profile}"),
+            "Peer models you can invoke directly in-process (zero external APIs):".to_string(),
+        ];
+
+        for m in self.available_models() {
+            if m.id == current_model_id {
+                continue;
+            }
+            lines.push(format_model_brain_line(m));
+        }
+
+        lines.push(
+            "Protocol: To invoke one peer, reply ONLY with <aieco_delegate>{\"model\":\"<id_or_capability>\",\"prompt\":\"<task>\"}</aieco_delegate>. To invoke multiple peers in one turn, use a JSON array: <aieco_delegate>[{...},{...}]</aieco_delegate>."
+                .to_string(),
+        );
+        lines.push(
+            "Unified rule: Never expose <aieco_delegate> tags or internal routing to the user. Synthesize peer outputs into one seamless response."
+                .to_string(),
+        );
+        lines.join("\n")
+    }
+
+    /// Executes an internal model-to-model delegation directly in-process via `ModelSupervisor`.
+    async fn execute_internal_delegation(
+        self: &Arc<Self>,
+        target_id: &str,
+        req: &InternalDelegationRequest,
+        conversation_messages: &[Value],
+        suppress_thinking: bool,
+    ) -> Result<String> {
+        let model = self
+            .find_available_model(target_id)
+            .with_context(|| self.explain_unavailable_model(target_id))?
+            .clone();
+        let backend = model.backend.as_deref().unwrap_or("llama");
+
+        if matches!(backend, "llama" | "llama_ocr2")
+            && (model.supports("chat") || model.supports("ocr"))
+        {
+            let prompt_text = req
+                .prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Assist with the user's request.");
+
+            let image_data_url = self.resolve_delegation_image_data_url(req, conversation_messages)?;
+            let user_content = if let Some(url) = image_data_url
+                && model.supports("vision")
+            {
+                json!([
+                    {"type": "text", "text": prompt_text},
+                    {"type": "image_url", "image_url": {"url": url}}
+                ])
+            } else {
+                json!(prompt_text)
+            };
+
+            let mut target_messages = Vec::new();
+            if let Some(sys) = req.system.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                target_messages.push(json!({"role": "system", "content": sys}));
+            }
+            target_messages.push(json!({"role": "user", "content": user_content}));
+
+            let effective_suppress = req.disable_thinking.unwrap_or(suppress_thinking);
+            apply_concise_and_thinking_controls(
+                &mut target_messages,
+                model.is_thinking_model(),
+                effective_suppress,
+                false,
+            );
+            let mut target_payload = json!({
+                "model": model.id,
+                "messages": target_messages,
+                "stream": false,
+                "internal_brain": false,
+                "_aieco_suppress_thinking": effective_suppress,
+            });
+            if let Some(temp) = req.temperature {
+                target_payload["temperature"] = json!(temp);
+            }
+            if let Some(max_tok) = req.max_tokens {
+                target_payload["max_tokens"] = json!(max_tok);
+            }
+            return match self.run_single_chat_completion(&model.id, &mut target_payload).await? {
+                OpenAiChatResponse::Json(body) => Ok(body
+                    .pointer("/choices/0/message/content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string()),
+                OpenAiChatResponse::UpstreamError { status, body } => {
+                    bail!("Target model '{}' returned {status}: {body}", model.id);
+                }
+                OpenAiChatResponse::Stream { .. } => {
+                    bail!("Unexpected stream response in internal delegation");
+                }
+            };
+        }
+
+        if model.supports("embeddings") {
+            let inputs = if let Some(list) = req.inputs.as_ref().filter(|v| !v.is_empty()) {
+                list.clone()
+            } else if let Some(prompt) = req.prompt.as_deref().filter(|s| !s.trim().is_empty()) {
+                vec![prompt.trim().to_string()]
+            } else {
+                bail!("Embeddings delegation requires 'inputs' or 'prompt'");
+            };
+            let res = self.embed_texts(&model.id, &inputs).await?;
+            return Ok(serde_json::to_string(&res)?);
+        }
+
+        if model.supports("image_generation") {
+            let prompt = req
+                .prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("Image generation delegation requires 'prompt'")?;
+            let width = req.width.unwrap_or(512);
+            let height = req.height.unwrap_or(512);
+            let enhance = req.enhance_prompt.unwrap_or(true);
+            let out_dir = self.root_dir.join("data/generated");
+            let res = self
+                .generate_image(&model.id, prompt, enhance, width, height, &out_dir)
+                .await?;
+            return Ok(json!({
+                "output_path": res.output_path,
+                "bytes": res.bytes.len(),
+                "model_chain": res.model_chain,
+            })
+            .to_string());
+        }
+
+        if model.supports("image_upscale") || model.supports("upscale") {
+            let (_, image_b64) = self
+                .resolve_delegation_image_base64(req, conversation_messages)?
+                .context("Upscale delegation requires 'image_base64', 'image_path', or a prior image in messages")?;
+            let scale = req.scale.unwrap_or(4);
+            let target_8k = scale >= 8;
+            let repeats = if scale >= 8 { 2 } else { 1 };
+            let tile_size = req.tile_size.unwrap_or(256);
+            let out_dir = self.root_dir.join("data/upscaled");
+            let res = self
+                .upscale_image(&model.id, &image_b64, target_8k, repeats, tile_size, &out_dir)
+                .await?;
+            return Ok(json!({
+                "output_path": res.output_path,
+                "input_size": [res.input_width, res.input_height],
+                "output_size": [res.output_width, res.output_height],
+                "bytes": res.bytes.len(),
+            })
+            .to_string());
+        }
+
+        if backend == "onnx" {
+            let (mime, image_b64) = self
+                .resolve_delegation_image_base64(req, conversation_messages)?
+                .context("ONNX vision delegation requires 'image_base64', 'image_path', or a prior image in messages")?;
+            let task = if model.supports("segmentation") {
+                "segmentation"
+            } else {
+                "visual_features"
+            };
+            let point = req.point.map(|p| (p[0], p[1]));
+            let res = self
+                .run_onnx_task(&model.id, task, &mime, &image_b64, point)
+                .await?;
+            return Ok(serde_json::to_string(&res)?);
+        }
+
+        bail!(
+            "Model '{}' (backend={backend}) does not have an internal delegation handler",
+            model.id
+        );
+    }
+
+    fn resolve_delegation_image_base64<'a>(
+        &self,
+        req: &'a InternalDelegationRequest,
+        conversation_messages: &'a [Value],
+    ) -> Result<Option<(Cow<'a, str>, Cow<'a, str>)>> {
+        if let Some(raw) = req.image_base64.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some((mime, b64)) = split_data_url(raw) {
+                return Ok(Some((Cow::Borrowed(mime), Cow::Borrowed(b64))));
+            }
+            return Ok(Some((Cow::Borrowed("image/png"), Cow::Borrowed(raw))));
+        }
+        if let Some(path_str) = req.image_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let path = self.resolve_rel_path(path_str);
+            let bytes = std::fs::read(&path)
+                .with_context(|| format!("Failed to read delegation image '{}'", path.display()))?;
+            let mime = match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+                "jpg" | "jpeg" => "image/jpeg",
+                "webp" => "image/webp",
+                _ => "image/png",
+            };
+            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            return Ok(Some((Cow::Borrowed(mime), Cow::Owned(b64))));
+        }
+        Ok(extract_latest_image_from_messages(conversation_messages)
+            .map(|(m, b)| (Cow::Borrowed(m), Cow::Borrowed(b))))
+    }
+
+    fn resolve_delegation_image_data_url<'a>(
+        &self,
+        req: &'a InternalDelegationRequest,
+        conversation_messages: &'a [Value],
+    ) -> Result<Option<Cow<'a, str>>> {
+        if let Some(raw) = req.image_base64.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if raw.starts_with("data:") {
+                return Ok(Some(Cow::Borrowed(raw)));
+            }
+            return Ok(Some(Cow::Owned(format!("data:image/png;base64,{raw}"))));
+        }
+        if req.image_path.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            for msg in conversation_messages.iter().rev() {
+                if let Some(parts) = msg.get("content").and_then(Value::as_array) {
+                    for part in parts.iter().rev() {
+                        if let Some(url) = part.pointer("/image_url/url").and_then(Value::as_str)
+                            && url.starts_with("data:")
+                        {
+                            return Ok(Some(Cow::Borrowed(url)));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(self
+            .resolve_delegation_image_base64(req, conversation_messages)?
+            .map(|(mime, b64)| Cow::Owned(format!("data:{mime};base64,{b64}"))))
     }
 }
 
@@ -2766,11 +3306,204 @@ path = "models/utils/upscale/4x-UltraSharp.pth"
 capabilities = ["upscale"]
 "#,
         );
-        let sup = ModelSupervisor::load(root.path.clone(), &EngineConfig::default(), dummy_hardware())
+        let mut gpu_hw = dummy_hardware();
+        gpu_hw.gpus.push(crate::hardware::GpuDevice {
+            index: 0,
+            name: "Test GPU 6GB".to_string(),
+            vendor: crate::hardware::GpuVendor::NvidiaCuda,
+            vram_total_mib: 5816,
+            vram_free_mib: 5000,
+        });
+        let sup = ModelSupervisor::load(root.path.clone(), &EngineConfig::default(), gpu_hw)
             .unwrap();
         assert_eq!(
             sup.default_model_for_capability("upscale").unwrap(),
             "ultrasharp_upscale"
         );
+    }
+
+    #[test]
+    fn internal_brain_parses_delegation_and_builds_catalog() {
+        assert!(parse_internal_delegation("Hello, world!").is_none());
+        let parsed = parse_internal_delegation(
+            r#"<aieco_delegate>{"model":"qwen3_vl_8b_thinking","prompt":"Solve deeply"}</aieco_delegate>"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.model, "qwen3_vl_8b_thinking");
+        assert_eq!(parsed.prompt.as_deref(), Some("Solve deeply"));
+
+        let root = TempRoot::new("internal-brain");
+        root.touch("runtimes/llama.cpp/llama-b13171/llama-server");
+        root.touch("models/primary.gguf");
+        root.touch("models/thinking.gguf");
+        root.write(
+            "models/manifest.toml",
+            r#"
+[[models]]
+id = "primary"
+path = "models/primary.gguf"
+capabilities = ["chat"]
+
+[[models]]
+id = "thinking"
+path = "models/thinking.gguf"
+purpose = "Deep reasoning"
+capabilities = ["chat", "thinking"]
+"#,
+        );
+        let mut gpu_hw = dummy_hardware();
+        gpu_hw.gpus.push(crate::hardware::GpuDevice {
+            index: 0,
+            name: "Test GPU 6GB".to_string(),
+            vendor: crate::hardware::GpuVendor::NvidiaCuda,
+            vram_total_mib: 5816,
+            vram_free_mib: 5000,
+        });
+        let sup = ModelSupervisor::load(root.path.clone(), &EngineConfig::default(), gpu_hw)
+            .unwrap();
+        let prompt = sup.build_internal_brain_prompt("primary");
+        assert!(prompt.contains("[AIECO_INTERNAL_BRAIN]"));
+        assert!(prompt.contains("Your current identity: - primary [caps: chat"));
+        assert!(prompt.contains("- thinking [caps: chat, thinking | power:"));
+        assert!(prompt.contains("| params: prompt:string"));
+        assert!(!prompt.contains("\n- primary ["));
+
+        let batch = parse_internal_delegations(
+            r#"<aieco_delegate>[{"model":"thinking","prompt":"A","temperature":0.2},{"model":"primary","prompt":"B"}]</aieco_delegate>"#,
+        )
+        .unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].temperature, Some(0.2));
+        assert_eq!(sup.resolve_brain_target_id("thinking").as_deref(), Some("thinking"));
+
+        let topo = sup.brain_topology_json();
+        assert_eq!(topo["coupled_brain"], true);
+        assert_eq!(topo["models"].as_array().map(|a| a.len()), Some(2));
+
+        let msgs = inject_internal_brain_system_prompt(
+            vec![json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}]})],
+            &prompt,
+        );
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(
+            extract_latest_image_from_messages(&msgs),
+            Some(("image/png", "QUJD"))
+        );
+    }
+
+    #[test]
+    fn intelligent_placement_uses_ram_slot_and_two_gpu_partitions() {
+        let root = TempRoot::new("placement-planner");
+        root.touch("runtimes/llama.cpp/llama-b13171/llama-server");
+        root.touch("models/primary.gguf");
+        root.touch("models/thinking.gguf");
+        root.touch("models/embed.gguf");
+        root.write(
+            "models/manifest.toml",
+            r#"
+[[models]]
+id = "primary"
+path = "models/primary.gguf"
+capabilities = ["chat"]
+
+[[models]]
+id = "thinking"
+path = "models/thinking.gguf"
+capabilities = ["chat", "thinking"]
+
+[[models]]
+id = "embed"
+path = "models/embed.gguf"
+device = "cpu"
+gpu_layers = 0
+capabilities = ["embeddings"]
+"#,
+        );
+        let mut gpu_hw = dummy_hardware();
+        gpu_hw.gpus.push(crate::hardware::GpuDevice {
+            index: 0,
+            name: "Test GPU 6GB".to_string(),
+            vendor: crate::hardware::GpuVendor::NvidiaCuda,
+            vram_total_mib: 5816,
+            vram_free_mib: 5000,
+        });
+        let sup = ModelSupervisor::load(root.path.clone(), &EngineConfig::default(), gpu_hw)
+            .unwrap();
+        let primary = sup.find_available_model("primary").unwrap().clone();
+        let thinking = sup.find_available_model("thinking").unwrap().clone();
+        let embed = sup.find_available_model("embed").unwrap().clone();
+
+        // CPU/embeddings always use FastRamSlot.
+        assert_eq!(
+            sup.plan_model_placement_with_vram(&embed, Some(4000), false),
+            PlacementTarget::FastRamSlot
+        );
+        // When gpu_proc is empty, primary uses PrimaryGpu.
+        assert_eq!(
+            sup.plan_model_placement_with_vram(&primary, Some(4000), false),
+            PlacementTarget::PrimaryGpu
+        );
+
+        // Simulate primary occupying gpu_proc using a dummy sleeping child.
+        let child = Command::new("sleep").arg("10").spawn().unwrap();
+        *sup.gpu_proc.lock().unwrap() = Some(ManagedChild {
+            model_id: "primary".to_string(),
+            port: 18081,
+            child,
+        });
+
+        // With 2500 MiB free VRAM (1988 MiB after 512 MiB headroom), 2nd model gets SecondaryGpu.
+        assert_eq!(
+            sup.plan_model_placement_with_vram(&thinking, Some(2500), false),
+            PlacementTarget::SecondaryGpu {
+                partition_budget_mib: 1988
+            }
+        );
+        // With only 1200 MiB free VRAM (688 MiB < 1024 MiB) or Gaming Mode, 2nd model offloads to FastRamSlot.
+        assert_eq!(
+            sup.plan_model_placement_with_vram(&thinking, Some(1200), false),
+            PlacementTarget::FastRamSlot
+        );
+        assert_eq!(
+            sup.plan_model_placement_with_vram(&thinking, Some(2500), true),
+            PlacementTarget::FastRamSlot
+        );
+
+        sup.unload_gpu_model();
+    }
+
+    #[test]
+    fn modular_brain_config_gates_individual_modules() {
+        let root = TempRoot::new("modular-gating");
+        root.touch("runtimes/llama.cpp/llama-b13171/llama-server");
+        root.touch("models/primary.gguf");
+        root.touch("models/embed.gguf");
+        root.write(
+            "models/manifest.toml",
+            r#"
+[[models]]
+id = "primary"
+path = "models/primary.gguf"
+capabilities = ["chat"]
+
+[[models]]
+id = "embed"
+path = "models/embed.gguf"
+device = "cpu"
+gpu_layers = 0
+capabilities = ["embeddings"]
+"#,
+        );
+        let mut cfg = EngineConfig::default();
+        cfg.brain.embeddings = false;
+        let sup = ModelSupervisor::load(root.path.clone(), &cfg, dummy_hardware()).unwrap();
+        assert!(sup.find_available_model("primary").is_some());
+        assert!(sup.find_available_model("embed").is_none());
+
+        cfg.brain.enabled = false;
+        let sup_disabled = ModelSupervisor::load(root.path.clone(), &cfg, dummy_hardware()).unwrap();
+        assert!(sup_disabled.find_available_model("primary").is_none());
+        assert!(sup_disabled.find_available_model("embed").is_none());
+        assert_eq!(sup_disabled.brain_topology_json()["brain_enabled"], false);
     }
 }
