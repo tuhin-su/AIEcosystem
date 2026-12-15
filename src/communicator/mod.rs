@@ -37,6 +37,7 @@ pub(crate) fn build_router(state: ApiState) -> Router {
             .route("/v1/models", get(openai_models_endpoint))
             .route("/v1/ps", get(live_ps_endpoint))
             .route("/v1/brain/topology", get(brain_topology_endpoint))
+            .route("/v1/config/reload", post(config_reload_endpoint))
             .route("/v1/debug/stream", get(live_debug_stream_endpoint))
             .route("/v1/chat/completions", post(openai_chat_completions_endpoint))
             .route("/v1/embeddings", post(openai_embeddings_endpoint))
@@ -297,7 +298,7 @@ fn prepare_openai_chat_payload(
         ));
     }
     if messages_contain_image(messages) {
-        if !supervisor.brain_config.vision {
+        if !supervisor.brain_config().vision {
             return Err(api_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
@@ -378,6 +379,22 @@ async fn brain_topology_endpoint(State(state): State<ApiState>, headers: HeaderM
         return unauthorized_response();
     }
     (StatusCode::OK, Json(state.supervisor.brain_topology_json())).into_response()
+}
+
+async fn config_reload_endpoint(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state.token) {
+        return unauthorized_response();
+    }
+    let cfg_path = state.supervisor.root_dir.join("config/config.json");
+    match state.supervisor.reload_brain_config(&cfg_path) {
+        Ok(brain) => (StatusCode::OK, Json(json!({ "reloaded": true, "brain": brain }))).into_response(),
+        Err(err) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "config_reload_failed",
+            err.to_string(),
+        ),
+    }
 }
 
 async fn live_ps_endpoint(State(state): State<ApiState>, headers: HeaderMap) -> Response {
