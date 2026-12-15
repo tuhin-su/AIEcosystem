@@ -1,5 +1,5 @@
 use super::{ApiConfig, BrainModulesConfig};
-use crate::config::ModelConfigOverride;
+use crate::config::{ExternalProviderConfig, ModelConfigOverride};
 use anyhow::{Context, Result, bail};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,7 @@ pub struct EngineConfig {
     pub data_dir: PathBuf,
     pub manifest_path: PathBuf,
     pub hardware_profile_path: PathBuf,
+    pub secrets_file: PathBuf,
     pub single_model_mode: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub primary_model: Option<String>,
@@ -31,6 +32,8 @@ pub struct EngineConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled_models: Option<Vec<String>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub external_providers: BTreeMap<String, ExternalProviderConfig>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, ModelConfigOverride>,
 }
 
@@ -42,6 +45,7 @@ impl Default for EngineConfig {
             data_dir: PathBuf::from("data"),
             manifest_path: PathBuf::from("models/manifest.toml"),
             hardware_profile_path: PathBuf::from("config/hardware_profile.toml"),
+            secrets_file: PathBuf::from("config/secrets.json"),
             single_model_mode: false,
             primary_model: None,
             always_load_when_idle: None,
@@ -50,6 +54,7 @@ impl Default for EngineConfig {
             concise_responses: None,
             disabled_models: Vec::new(),
             enabled_models: None,
+            external_providers: BTreeMap::new(),
             models: BTreeMap::new(),
         }
     }
@@ -94,6 +99,7 @@ impl EngineConfig {
         self.data_dir = resolve_under(home, &self.data_dir);
         self.manifest_path = resolve_under(home, &self.manifest_path);
         self.hardware_profile_path = resolve_under(home, &self.hardware_profile_path);
+        self.secrets_file = resolve_under(home, &self.secrets_file);
         self.api.token_file = resolve_under(home, &self.api.token_file);
     }
 
@@ -103,6 +109,9 @@ impl EngineConfig {
             fs::create_dir_all(parent)?;
         }
         if let Some(parent) = self.hardware_profile_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if let Some(parent) = self.secrets_file.parent() {
             fs::create_dir_all(parent)?;
         }
         Ok(())
