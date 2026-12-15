@@ -6,6 +6,12 @@ pub struct ManifestModel {
     #[serde(default = "enabled_by_default")]
     pub enabled: bool,
     pub backend: Option<String>,
+    pub provider: Option<String>,
+    pub remote_model: Option<String>,
+    pub base_url: Option<String>,
+    pub api_key_env: Option<String>,
+    pub secret_ref: Option<String>,
+    #[serde(default)]
     pub path: String,
     pub mmproj_path: Option<String>,
     pub vae_path: Option<String>,
@@ -43,6 +49,10 @@ impl ManifestModel {
         self.capabilities
             .as_ref()
             .is_some_and(|capabilities| capabilities.iter().any(|item| item == capability))
+    }
+
+    pub fn is_external(&self) -> bool {
+        self.backend.as_deref() == Some("external")
     }
 
     pub fn is_thinking_model(&self) -> bool {
