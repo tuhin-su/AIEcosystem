@@ -1,3 +1,7 @@
+mod server;
+
+pub use server::{ApiServer, ApiState};
+
 use crate::runtime::{
     ManifestModel, ModelSupervisor, OpenAiChatResponse, apply_concise_and_thinking_controls,
 };
@@ -13,58 +17,52 @@ use axum::{
 use base64::Engine;
 use futures_core::Stream;
 use serde_json::{Value, json};
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
-use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_INLINE_IMAGE_BYTES: usize = 12 * 1024 * 1024;
 
-#[derive(Clone)]
-pub struct ApiState {
-    pub supervisor: Arc<ModelSupervisor>,
-    pub token: Arc<str>,
-    pub output_dir: PathBuf,
-}
-
 pub async fn start_communicator(state: ApiState, bind_addr: &str) -> Result<()> {
-    let listener = TcpListener::bind(bind_addr).await?;
-    tracing::info!(
-        "AIEcosystem API listening on http://{bind_addr}/v1 (OpenAI-compatible) and http://{bind_addr}/api (Ollama-compatible)"
-    );
-    axum::serve(listener, build_router(state)).await?;
-    Ok(())
+    ApiServer::new(state).start(bind_addr).await
 }
 
-fn build_router(state: ApiState) -> Router {
-    Router::new()
-        // OpenAI-compatible REST API
-        .route("/v1/models", get(openai_models_endpoint))
-        .route("/v1/ps", get(live_ps_endpoint))
-        .route("/v1/debug/stream", get(live_debug_stream_endpoint))
-        .route("/v1/chat/completions", post(openai_chat_completions_endpoint))
-        .route("/v1/embeddings", post(openai_embeddings_endpoint))
-        .route("/v1/images/generations", post(images_generate_endpoint))
-        .route("/v1/images/upscale", post(images_upscale_endpoint))
-        .route("/v1/images/segment", post(images_segment_endpoint))
-        .route("/v1/images/features", post(images_features_endpoint))
-        // Ollama-compatible REST API
-        .route("/api/version", get(ollama_version_endpoint))
-        .route("/api/tags", get(ollama_tags_endpoint))
-        .route("/api/ps", get(ollama_ps_endpoint))
-        .route("/api/show", post(ollama_show_endpoint))
-        .route("/api/chat", post(ollama_chat_endpoint))
-        .route("/api/generate", post(ollama_generate_endpoint))
-        .route("/api/embed", post(ollama_embed_endpoint))
-        .route("/api/embeddings", post(ollama_embed_endpoint))
-        .route("/api/images/generate", post(images_generate_endpoint))
-        .route("/api/upscale", post(images_upscale_endpoint))
-        .route("/api/images/upscale", post(images_upscale_endpoint))
-        .route("/api/images/segment", post(images_segment_endpoint))
-        .route("/api/images/features", post(images_features_endpoint))
+pub(crate) fn build_router(state: ApiState) -> Router {
+    let mut router = Router::new();
+    if state.api_config.openai_enabled {
+        router = router
+            // OpenAI-compatible REST API
+            .route("/v1/models", get(openai_models_endpoint))
+            .route("/v1/ps", get(live_ps_endpoint))
+            .route("/v1/brain/topology", get(brain_topology_endpoint))
+            .route("/v1/debug/stream", get(live_debug_stream_endpoint))
+            .route("/v1/chat/completions", post(openai_chat_completions_endpoint))
+            .route("/v1/embeddings", post(openai_embeddings_endpoint))
+            .route("/v1/images/generations", post(images_generate_endpoint))
+            .route("/v1/images/upscale", post(images_upscale_endpoint))
+            .route("/v1/images/segment", post(images_segment_endpoint))
+            .route("/v1/images/features", post(images_features_endpoint));
+    }
+    if state.api_config.ollama_enabled {
+        router = router
+            // Ollama-compatible REST API
+            .route("/api/version", get(ollama_version_endpoint))
+            .route("/api/tags", get(ollama_tags_endpoint))
+            .route("/api/ps", get(ollama_ps_endpoint))
+            .route("/api/show", post(ollama_show_endpoint))
+            .route("/api/chat", post(ollama_chat_endpoint))
+            .route("/api/generate", post(ollama_generate_endpoint))
+            .route("/api/embed", post(ollama_embed_endpoint))
+            .route("/api/embeddings", post(ollama_embed_endpoint))
+            .route("/api/images/generate", post(images_generate_endpoint))
+            .route("/api/upscale", post(images_upscale_endpoint))
+            .route("/api/images/upscale", post(images_upscale_endpoint))
+            .route("/api/images/segment", post(images_segment_endpoint))
+            .route("/api/images/features", post(images_features_endpoint));
+    }
+    router
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(state)
 }
@@ -298,13 +296,23 @@ fn prepare_openai_chat_payload(
             "'messages' must be a non-empty array",
         ));
     }
-    if messages_contain_image(messages) && !model.supports("vision") {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "unsupported_image",
-            format!("Model '{}' does not support image input", model.id),
-        ));
+    if messages_contain_image(messages) {
+        if !supervisor.brain_config.vision {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "module_disabled",
+                "Vision module is disabled in config.json",
+            ));
+        }
+        if !model.supports("vision") {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "unsupported_image",
+                format!("Model '{}' does not support image input", model.id),
+            ));
+        }
     }
     for message in messages.iter_mut() {
         if message.get("role").and_then(Value::as_str) == Some("developer") {
@@ -363,6 +371,13 @@ async fn openai_models_endpoint(State(state): State<ApiState>, headers: HeaderMa
         })
         .collect::<Vec<_>>();
     Json(json!({"object": "list", "data": data})).into_response()
+}
+
+async fn brain_topology_endpoint(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state.token) {
+        return unauthorized_response();
+    }
+    (StatusCode::OK, Json(state.supervisor.brain_topology_json())).into_response()
 }
 
 async fn live_ps_endpoint(State(state): State<ApiState>, headers: HeaderMap) -> Response {
@@ -460,6 +475,10 @@ async fn openai_chat_completions_endpoint(
         Ok(parsed) => parsed,
         Err(response) => return response,
     };
+    let was_stream = payload
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     if explicit_named_model {
         state.supervisor.activate_request_primary(&model_id);
     }
@@ -468,6 +487,45 @@ async fn openai_chat_completions_endpoint(
         .openai_chat_completions(&model_id, payload)
         .await
     {
+        Ok(OpenAiChatResponse::Json(body)) if was_stream => {
+            let content = body
+                .pointer("/choices/0/message/content")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let id = body
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("chatcmpl-aieco");
+            let created = body.get("created").and_then(Value::as_u64).unwrap_or(0);
+            let mut chunk = json!({
+                "id": id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model_id,
+                "choices": [{
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": content},
+                    "finish_reason": "stop"
+                }]
+            });
+            if let Some(chain) = body.get("aieco_delegation_chain") {
+                chunk["aieco_delegation_chain"] = chain.clone();
+            }
+            let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                .header(header::CACHE_CONTROL, "no-cache")
+                .body(Body::from(sse))
+                .unwrap_or_else(|err| {
+                    api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "stream_init_failed",
+                        err.to_string(),
+                    )
+                })
+        }
         Ok(OpenAiChatResponse::Json(body)) => (StatusCode::OK, Json(body)).into_response(),
         Ok(OpenAiChatResponse::UpstreamError { status, body }) => {
             let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
@@ -1083,6 +1141,10 @@ async fn run_ollama_completion(
         Ok(parsed) => parsed,
         Err(resp) => return resp,
     };
+    let was_stream = payload
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     if explicit_named_model {
         state.supervisor.activate_request_primary(&model_id);
     }
@@ -1146,7 +1208,25 @@ async fn run_ollama_completion(
             {
                 out["thinking"] = json!(t);
             }
-            (StatusCode::OK, Json(out)).into_response()
+            if let Some(chain) = body.get("aieco_delegation_chain") {
+                out["aieco_delegation_chain"] = chain.clone();
+            }
+            if was_stream {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/x-ndjson")
+                    .body(Body::from(format!("{out}\n")))
+                    .unwrap_or_else(|err| {
+                        api_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "server_error",
+                            "stream_init_failed",
+                            err.to_string(),
+                        )
+                    })
+            } else {
+                (StatusCode::OK, Json(out)).into_response()
+            }
         }
         Ok(OpenAiChatResponse::UpstreamError { status, body }) => {
             let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
@@ -1560,10 +1640,11 @@ capabilities = ["upscale"]
             supervisor,
             token: Arc::from(token),
             output_dir: root.path.join("data"),
+            api_config: config.api.clone(),
         };
 
         // Ensure /mcp route is completely gone (404 Not Found).
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server_state = state.clone();
         let server_task = tokio::spawn(async move {
