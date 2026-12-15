@@ -1,0 +1,258 @@
+use crate::config::EngineConfig;
+use crate::live_ui::{TerminalGuard, terminal_size};
+use anyhow::{Result, bail};
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::time::Duration;
+
+pub const CONFIG_BOOL_KEYS: &[(&str, &str)] = &[
+    ("brain.enabled", "Master switch for Brain core"),
+    ("brain.internal_brain", "Hard-coupled model-to-model delegation"),
+    ("brain.chat", "LLM chat / thinking / reasoning module"),
+    ("brain.vision", "Multimodal image input (mmproj) module"),
+    ("brain.ocr", "OCR document reading (llama_ocr2) module"),
+    ("brain.embeddings", "Text embeddings (nomic_embed) RAM module"),
+    ("brain.image_generation", "Image generation (FLUX) module"),
+    ("brain.upscale", "Image upscaling (ESRGAN) module"),
+    ("brain.segmentation", "ONNX segmentation (CPSAM) module"),
+    ("brain.visual_features", "ONNX visual features (DINOv2) module"),
+    ("api.enabled", "Master switch for HTTP API server"),
+    ("api.openai_enabled", "OpenAI-compatible /v1/* endpoints"),
+    ("api.ollama_enabled", "Ollama-compatible /api/* endpoints"),
+    ("single_model_mode", "Restrict runtime to primary model only"),
+    ("always_load_when_idle", "Keep primary model loaded when idle"),
+    ("disable_thinking", "Suppress <think> blocks by default"),
+    ("concise_responses", "Enforce concise direct responses"),
+];
+
+pub fn get_config_flag(cfg: &EngineConfig, key: &str) -> Option<bool> {
+    match key {
+        "brain.enabled" => Some(cfg.brain.enabled),
+        "brain.internal_brain" => Some(cfg.brain.internal_brain),
+        "brain.chat" => Some(cfg.brain.chat),
+        "brain.vision" => Some(cfg.brain.vision),
+        "brain.ocr" => Some(cfg.brain.ocr),
+        "brain.embeddings" => Some(cfg.brain.embeddings),
+        "brain.image_generation" => Some(cfg.brain.image_generation),
+        "brain.upscale" => Some(cfg.brain.upscale),
+        "brain.segmentation" => Some(cfg.brain.segmentation),
+        "brain.visual_features" => Some(cfg.brain.visual_features),
+        "api.enabled" => Some(cfg.api.enabled),
+        "api.openai_enabled" => Some(cfg.api.openai_enabled),
+        "api.ollama_enabled" => Some(cfg.api.ollama_enabled),
+        "single_model_mode" => Some(cfg.single_model_mode),
+        "always_load_when_idle" => Some(cfg.always_load_when_idle.unwrap_or(false)),
+        "disable_thinking" => Some(cfg.disable_thinking.unwrap_or(false)),
+        "concise_responses" => Some(cfg.concise_responses.unwrap_or(false)),
+        _ => None,
+    }
+}
+
+pub fn set_config_flag(cfg: &mut EngineConfig, key: &str, value: bool) -> Result<Vec<String>> {
+    let mut changed = Vec::new();
+    match key {
+        "all" => {
+            for (k, _) in CONFIG_BOOL_KEYS {
+                set_single_flag(cfg, k, value)?;
+                changed.push(format!("{k}={value}"));
+            }
+        }
+        "brain.all" => {
+            for (k, _) in CONFIG_BOOL_KEYS {
+                if k.starts_with("brain.") {
+                    set_single_flag(cfg, k, value)?;
+                    changed.push(format!("{k}={value}"));
+                }
+            }
+        }
+        "api.all" => {
+            for (k, _) in CONFIG_BOOL_KEYS {
+                if k.starts_with("api.") {
+                    set_single_flag(cfg, k, value)?;
+                    changed.push(format!("{k}={value}"));
+                }
+            }
+        }
+        other if other.starts_with("model:") => {
+            let model_id = other.trim_start_matches("model:").trim();
+            if model_id.is_empty() {
+                bail!("Model ID cannot be empty in '{other}'");
+            }
+            if value {
+                cfg.disabled_models.retain(|m| m != model_id);
+                if let Some(ov) = cfg.models.get_mut(model_id) {
+                    ov.enabled = Some(true);
+                }
+            } else {
+                if !cfg.disabled_models.iter().any(|m| m == model_id) {
+                    cfg.disabled_models.push(model_id.to_string());
+                }
+                if let Some(ov) = cfg.models.get_mut(model_id) {
+                    ov.enabled = Some(false);
+                }
+            }
+            changed.push(format!("model:{model_id}={value}"));
+        }
+        single => {
+            set_single_flag(cfg, single, value)?;
+            changed.push(format!("{single}={value}"));
+        }
+    }
+    Ok(changed)
+}
+
+fn set_single_flag(cfg: &mut EngineConfig, key: &str, value: bool) -> Result<()> {
+    match key {
+        "brain.enabled" => cfg.brain.enabled = value,
+        "brain.internal_brain" => cfg.brain.internal_brain = value,
+        "brain.chat" => cfg.brain.chat = value,
+        "brain.vision" => cfg.brain.vision = value,
+        "brain.ocr" => cfg.brain.ocr = value,
+        "brain.embeddings" => cfg.brain.embeddings = value,
+        "brain.image_generation" => cfg.brain.image_generation = value,
+        "brain.upscale" => cfg.brain.upscale = value,
+        "brain.segmentation" => cfg.brain.segmentation = value,
+        "brain.visual_features" => cfg.brain.visual_features = value,
+        "api.enabled" => cfg.api.enabled = value,
+        "api.openai_enabled" => cfg.api.openai_enabled = value,
+        "api.ollama_enabled" => cfg.api.ollama_enabled = value,
+        "single_model_mode" => cfg.single_model_mode = value,
+        "always_load_when_idle" => cfg.always_load_when_idle = Some(value),
+        "disable_thinking" => cfg.disable_thinking = Some(value),
+        "concise_responses" => cfg.concise_responses = Some(value),
+        _ => bail!(
+            "Unknown config key '{key}'. Valid keys: {}, all, brain.all, api.all, model:<id>",
+            CONFIG_BOOL_KEYS
+                .iter()
+                .map(|(k, _)| *k)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+    Ok(())
+}
+
+pub fn run_config_tui(config_path: &Path) -> Result<()> {
+    let mut cfg = EngineConfig::load_or_init(config_path)?;
+    let _guard = TerminalGuard::enter()?;
+    let mut cursor: usize = 0;
+    let mut dirty = false;
+    let mut status_msg = String::from("Space/Enter: toggle | a: all on | n: all off | s: save | q: quit");
+    let mut stdin = io::stdin();
+    let mut buf = [0_u8; 16];
+
+    loop {
+        render_config_tui(&cfg, cursor, dirty, &status_msg, config_path);
+        match stdin.read(&mut buf) {
+            Ok(0) => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Ok(n) => {
+                let bytes = &buf[..n];
+                if bytes == [b'q'] || bytes == [b'Q'] || bytes == [0x03] {
+                    break;
+                }
+                if bytes == [0x1b] {
+                    break;
+                }
+                if bytes == b"\x1b[A" || bytes == [b'k'] {
+                    cursor = cursor.saturating_sub(1);
+                } else if bytes == b"\x1b[B" || bytes == [b'j'] {
+                    if cursor + 1 < CONFIG_BOOL_KEYS.len() {
+                        cursor += 1;
+                    }
+                } else if bytes == [b' '] || bytes == [b'\r'] || bytes == [b'\n'] {
+                    let key = CONFIG_BOOL_KEYS[cursor].0;
+                    let cur = get_config_flag(&cfg, key).unwrap_or(false);
+                    let _ = set_config_flag(&mut cfg, key, !cur);
+                    dirty = true;
+                    status_msg = format!("Toggled {key} -> {}", !cur);
+                } else if bytes == [b'a'] || bytes == [b'A'] {
+                    let _ = set_config_flag(&mut cfg, "all", true);
+                    dirty = true;
+                    status_msg = "Enabled all boolean config switches (unsaved)".to_string();
+                } else if bytes == [b'n'] || bytes == [b'N'] {
+                    let _ = set_config_flag(&mut cfg, "all", false);
+                    dirty = true;
+                    status_msg = "Disabled all boolean config switches (unsaved)".to_string();
+                } else if bytes == [b's'] || bytes == [b'S'] {
+                    cfg.save(config_path)?;
+                    dirty = false;
+                    status_msg = format!("Saved to {}", config_path.display());
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+fn render_config_tui(
+    cfg: &EngineConfig,
+    cursor: usize,
+    dirty: bool,
+    status_msg: &str,
+    config_path: &Path,
+) {
+    let (cols, _rows) = terminal_size();
+    let w = cols.clamp(72, 110);
+    let mut out = String::new();
+    out.push_str("\x1b[H\x1b[2J");
+    let dirty_badge = if dirty { " \x1b[33m[UNSAVED]\x1b[0m" } else { " \x1b[32m[SAVED]\x1b[0m" };
+    out.push_str(&format!(
+        "\x1b[1;36mAIEcosystem Config TUI\x1b[0m{dirty_badge}  \x1b[2m({})\x1b[0m\n",
+        config_path.display()
+    ));
+    out.push_str(&format!("\x1b[2m{}\x1b[0m\n", "─".repeat(w)));
+
+    for (idx, (key, desc)) in CONFIG_BOOL_KEYS.iter().enumerate() {
+        let val = get_config_flag(cfg, key).unwrap_or(false);
+        let pointer = if idx == cursor { "\x1b[1;36m>\x1b[0m" } else { " " };
+        let badge = if val {
+            "\x1b[1;32m[true ]\x1b[0m"
+        } else {
+            "\x1b[1;31m[false]\x1b[0m"
+        };
+        let key_style = if idx == cursor { "\x1b[1m" } else { "" };
+        let reset = if idx == cursor { "\x1b[0m" } else { "" };
+        out.push_str(&format!(
+            "{pointer} {badge} {key_style}{:<24}{reset} \x1b[2m{desc}\x1b[0m\n",
+            key
+        ));
+    }
+
+    out.push_str(&format!("\x1b[2m{}\x1b[0m\n", "─".repeat(w)));
+    out.push_str(&format!("\x1b[36m{status_msg}\x1b[0m\n"));
+    let mut stdout = io::stdout();
+    let _ = stdout.write_all(out.as_bytes());
+    let _ = stdout.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_config_flag_toggles_individual_and_bulk_keys() {
+        let mut cfg = EngineConfig::default();
+        assert_eq!(get_config_flag(&cfg, "brain.ocr"), Some(true));
+        set_config_flag(&mut cfg, "brain.ocr", false).unwrap();
+        assert_eq!(get_config_flag(&cfg, "brain.ocr"), Some(false));
+
+        set_config_flag(&mut cfg, "api.all", false).unwrap();
+        assert!(!cfg.api.enabled && !cfg.api.openai_enabled && !cfg.api.ollama_enabled);
+
+        set_config_flag(&mut cfg, "all", true).unwrap();
+        assert!(cfg.api.enabled && cfg.brain.enabled && cfg.single_model_mode);
+
+        set_config_flag(&mut cfg, "model:flux_3_klein", false).unwrap();
+        assert!(cfg.disabled_models.contains(&"flux_3_klein".to_string()));
+        set_config_flag(&mut cfg, "model:flux_3_klein", true).unwrap();
+        assert!(!cfg.disabled_models.contains(&"flux_3_klein".to_string()));
+
+        assert!(set_config_flag(&mut cfg, "nonexistent.flag", true).is_err());
+    }
+}
