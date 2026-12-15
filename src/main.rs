@@ -1,16 +1,21 @@
 mod communicator;
+mod completions;
 mod config;
+mod config_tui;
 mod hardware;
 mod live_ui;
+mod model_package;
 mod onnx;
 mod runtime;
 mod security;
 mod setup;
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 use communicator::{ApiState, start_communicator};
-use config::{EngineConfig, ModelConfigOverride, ModelProfile, resolve_engine_home};
+use config::{EngineConfig, resolve_engine_home};
+#[cfg(test)]
+use config::ModelProfile;
 use hardware::HardwareProfile;
 use runtime::ModelSupervisor;
 use serde_json::json;
@@ -36,6 +41,10 @@ struct Cli {
     /// Re-probe the machine's CPU, RAM, and GPU profile.
     #[arg(long)]
     hardware_update: bool,
+
+    /// Scan a model file or directory and interactively register it into config.json.
+    #[arg(long)]
+    register: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -101,51 +110,24 @@ enum Commands {
         #[arg(long)]
         unit_path: PathBuf,
     },
-    /// Export a portable model profile JSON for sharing or re-import.
+    /// Export a portable .xz model bundle (weights + metadata) for sharing or re-import.
     ExportModel {
         /// Registered model ID to export.
         model_id: String,
-        /// Output JSON path (use '-' for stdout; defaults to <model_id>.profile.json).
+        /// Output .xz archive path (defaults to <model_id>.aieco.tar.xz).
         #[arg(long)]
         output: Option<PathBuf>,
         /// Mark this profile as preferred primary on import.
         #[arg(long)]
         set_primary: bool,
     },
-    /// Import a model profile JSON or standalone model file (e.g., .gguf/.onnx) into config.json.
+    /// Import a .xz model bundle (weights + metadata) into config.json.
     ImportModel {
-        /// Path to a *.profile.json or model weight file (.gguf, .onnx, .safetensors).
+        /// Path to a .xz model bundle exported by export-model.
         source: PathBuf,
-        /// Override model ID (defaults to profile id or sanitized filename).
+        /// Override model ID (defaults to profile id).
         #[arg(long)]
         id: Option<String>,
-        /// Backend (llama, llama_ocr2, stable_diffusion, onnx).
-        #[arg(long)]
-        backend: Option<String>,
-        /// Comma-separated capabilities (e.g. chat,vision,thinking).
-        #[arg(long)]
-        capabilities: Option<String>,
-        /// Recommended context length override.
-        #[arg(long)]
-        ctx: Option<u32>,
-        /// Explicit GPU layers (-1 = all, 0 = CPU).
-        #[arg(long)]
-        gpu_layers: Option<i32>,
-        /// Keep KV cache in system RAM instead of GPU VRAM.
-        #[arg(long)]
-        kv_in_ram: Option<bool>,
-        /// KV cache quantization type on GPU (e.g. q8_0, q4_0, f16).
-        #[arg(long)]
-        kv_cache_type: Option<String>,
-        /// Optional mmproj file path for multimodal vision models.
-        #[arg(long)]
-        mmproj: Option<PathBuf>,
-        /// Optional human-readable purpose summary.
-        #[arg(long)]
-        purpose: Option<String>,
-        /// Copy model weights into <home>/models/imported/<id>/.
-        #[arg(long)]
-        copy: bool,
         /// Promote imported model as the configured primary model.
         #[arg(long)]
         primary: bool,
@@ -154,6 +136,24 @@ enum Commands {
     SetPrimary {
         /// Registered chat model ID.
         model_id: String,
+    },
+    /// Interactive TUI to enable or disable Brain, API, and runtime boolean config flags.
+    Config,
+    /// Enable a config flag (or open TUI if no key is given; supports 'all', 'brain.all', 'api.all', 'model:<id>').
+    Enable {
+        /// Config key to set to true (e.g. brain.ocr, api.enabled, all).
+        key: Option<String>,
+    },
+    /// Disable a config flag (or open TUI if no key is given; supports 'all', 'brain.all', 'api.all', 'model:<id>').
+    Disable {
+        /// Config key to set to false (e.g. api.enabled, brain.image_generation, all).
+        key: Option<String>,
+    },
+    /// Generate or install shell autocompletions (bash, zsh, install) for double-Tab support.
+    Completions {
+        /// Target shell or action: bash, zsh, or install.
+        #[arg(default_value = "bash")]
+        shell: String,
     },
 }
 
@@ -214,12 +214,49 @@ async fn main() -> Result<()> {
     }
     let home = resolve_engine_home(cli.home.as_deref());
     let config_path = resolve_config_path(&home, cli.config.as_deref())?;
+    if let Some(ref reg_path) = cli.register {
+        return model_package::register_model_interactive(&home, &config_path, reg_path);
+    }
     let mut config = EngineConfig::load_existing_or_default(&config_path)?;
     config.resolve_paths(&home);
     match &command {
         Commands::Ls { json } => return live_ui::run_ls(&home, &config, *json).await,
         Commands::Ps { watch, json } => return live_ui::run_ps(&config, *watch, *json).await,
         Commands::Debug { no_tui } => return live_ui::run_debug(&config, *no_tui).await,
+        Commands::Config => return config_tui::run_config_tui(&config_path),
+        Commands::Enable { key: None } | Commands::Disable { key: None } => {
+            return config_tui::run_config_tui(&config_path);
+        }
+        Commands::Enable { key: Some(k) } => {
+            let mut raw_cfg = EngineConfig::load_or_init(&config_path)?;
+            let changed = config_tui::set_config_flag(&mut raw_cfg, k, true)?;
+            raw_cfg.save(&config_path)?;
+            println!("Enabled in {}: {}", config_path.display(), changed.join(", "));
+            return Ok(());
+        }
+        Commands::Disable { key: Some(k) } => {
+            let mut raw_cfg = EngineConfig::load_or_init(&config_path)?;
+            let changed = config_tui::set_config_flag(&mut raw_cfg, k, false)?;
+            raw_cfg.save(&config_path)?;
+            println!("Disabled in {}: {}", config_path.display(), changed.join(", "));
+            return Ok(());
+        }
+        Commands::Completions { shell } => {
+            match shell.to_ascii_lowercase().as_str() {
+                "bash" => print!("{}", completions::generate_bash_completion()),
+                "zsh" => print!("{}", completions::generate_zsh_completion()),
+                "install" => {
+                    let path = completions::install_bash_completion()?;
+                    println!(
+                        "Installed bash completion to {} (open a new shell or run 'source {}' for double-Tab completion).",
+                        path.display(),
+                        path.display()
+                    );
+                }
+                other => anyhow::bail!("Unsupported shell '{other}'. Use: bash, zsh, or install"),
+            }
+            return Ok(());
+        }
         _ => {}
     }
     let mut config = EngineConfig::load_or_init(&config_path)?;
@@ -231,7 +268,13 @@ async fn main() -> Result<()> {
     let api_token = config.load_or_create_api_token()?;
 
     match command {
-        Commands::Ls { .. } | Commands::Ps { .. } | Commands::Debug { .. } => unreachable!(),
+        Commands::Ls { .. }
+        | Commands::Ps { .. }
+        | Commands::Debug { .. }
+        | Commands::Config
+        | Commands::Enable { .. }
+        | Commands::Disable { .. }
+        | Commands::Completions { .. } => unreachable!(),
         Commands::Status => {
             let models = supervisor
                 .manifest
@@ -277,8 +320,11 @@ async fn main() -> Result<()> {
                     "primary_model": supervisor.primary_model_id(),
                     "single_model_mode": config.single_model_mode,
                     "runtime": supervisor.status(),
+                    "brain": config.brain,
                     "api": {
                         "enabled": config.api.enabled,
+                        "openai_enabled": config.api.openai_enabled,
+                        "ollama_enabled": config.api.ollama_enabled,
                         "url": format!("http://{}", config.api.http_bind),
                         "openai_base_url": format!("http://{}/v1", config.api.http_bind),
                         "ollama_base_url": format!("http://{}", config.api.http_bind),
@@ -289,12 +335,38 @@ async fn main() -> Result<()> {
             );
         }
         Commands::Serve { no_model_boot } => {
-            if !config.api.enabled {
+            if !config.brain.enabled && !config.api.enabled {
                 tracing::warn!(
-                    "HTTP API is disabled in config; the model engine will stay available locally only."
+                    "Both brain.enabled and api.enabled are false in config.json; nothing to serve, stopping cleanly."
+                );
+                return Ok(());
+            }
+            let target_bin = if !config.api.enabled {
+                "aieco-brain"
+            } else {
+                "aieco-api"
+            };
+            let mut forward_args = vec![
+                "--home".to_string(),
+                home.display().to_string(),
+                "--config".to_string(),
+                config_path.display().to_string(),
+            ];
+            if no_model_boot {
+                forward_args.push("--no-model-boot".to_string());
+            }
+            try_exec_sibling_binary(target_bin, &forward_args);
+
+            if !config.api.enabled {
+                tracing::info!(
+                    "HTTP API is disabled in config.json (api.enabled = false); Brain core will run locally without binding an API port."
                 );
             }
-            if !no_model_boot && supervisor.always_load_when_idle {
+            if !config.brain.enabled {
+                tracing::warn!(
+                    "Brain core is disabled in config.json (brain.enabled = false); running API control-plane only without loading models."
+                );
+            } else if !no_model_boot && supervisor.always_load_when_idle {
                 let gaming = supervisor.poll_lifecycle_tick();
                 if !gaming.active
                     && let Err(error) = supervisor.ensure_gpu_model(&supervisor.primary_model_id())
@@ -311,13 +383,15 @@ async fn main() -> Result<()> {
 
             let bind = config.api.http_bind.clone();
             let output_dir = config.data_dir.clone();
+            let api_enabled = config.api.enabled;
             let state = ApiState {
                 supervisor: supervisor.clone(),
                 token: Arc::from(api_token),
                 output_dir,
+                api_config: config.api.clone(),
             };
             let mut server = tokio::spawn(async move {
-                if config.api.enabled {
+                if api_enabled {
                     start_communicator(state, &bind).await
                 } else {
                     std::future::pending::<Result<()>>().await
@@ -359,63 +433,35 @@ async fn main() -> Result<()> {
             output,
             set_primary,
         } => {
-            let profile = supervisor.export_model_profile(&model_id, set_primary)?;
-            let target_opt = output.as_deref();
-            let rendered = match target_opt.and_then(|p| p.extension()).and_then(|e| e.to_str()) {
-                Some(ext) if ext.eq_ignore_ascii_case("md") => format_profile_markdown(&profile)?,
-                Some(ext) if ext.eq_ignore_ascii_case("toml") => {
-                    format!("{}\n", toml::to_string_pretty(&profile)?)
-                }
-                _ => format!("{}\n", serde_json::to_string_pretty(&profile)?),
-            };
-            match target_opt {
-                Some(p) if p == Path::new("-") => print!("{rendered}"),
-                other => {
-                    let target = other
-                        .map(Path::to_path_buf)
-                        .unwrap_or_else(|| PathBuf::from(format!("{model_id}.profile.json")));
-                    if let Some(parent) = target.parent()
-                        && !parent.as_os_str().is_empty()
-                    {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    std::fs::write(&target, rendered)?;
-                    println!("Exported model profile '{}' to {}", model_id, target.display());
-                }
-            }
+            let exported = model_package::export_model_xz(
+                &supervisor,
+                &model_id,
+                output.as_deref(),
+                set_primary,
+            )?;
+            println!(
+                "Exported model bundle '{}' (weights + metadata) to {}",
+                model_id,
+                exported.display()
+            );
         }
         Commands::ImportModel {
             source,
             id,
-            backend,
-            capabilities,
-            ctx,
-            gpu_layers,
-            kv_in_ram,
-            kv_cache_type,
-            mmproj,
-            purpose,
-            copy,
             primary,
         } => {
-            import_model_command(
-                &home,
-                &config_path,
-                ImportModelOpts {
-                    source,
-                    id,
-                    backend,
-                    capabilities,
-                    ctx,
-                    gpu_layers,
-                    kv_in_ram,
-                    kv_cache_type,
-                    mmproj,
-                    purpose,
-                    copy,
-                    primary,
-                },
-            )?;
+            let profile =
+                model_package::import_model_xz(&home, &config_path, &source, id, primary)?;
+            println!(
+                "Imported .xz model bundle '{}' into {} (visible to all Brain models){}.",
+                profile.id,
+                config_path.display(),
+                if primary || profile.set_as_primary.unwrap_or(false) {
+                    " (set as primary)"
+                } else {
+                    ""
+                }
+            );
         }
         Commands::SetPrimary { model_id } => {
             let mut raw_cfg = EngineConfig::load_or_init(&config_path)?;
@@ -436,65 +482,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-struct ImportModelOpts {
-    source: PathBuf,
-    id: Option<String>,
-    backend: Option<String>,
-    capabilities: Option<String>,
-    ctx: Option<u32>,
-    gpu_layers: Option<i32>,
-    kv_in_ram: Option<bool>,
-    kv_cache_type: Option<String>,
-    mmproj: Option<PathBuf>,
-    purpose: Option<String>,
-    copy: bool,
-    primary: bool,
-}
-
-fn sanitize_model_id(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-            out.push(ch.to_ascii_lowercase());
-        } else if !out.ends_with('_') {
-            out.push('_');
-        }
-    }
-    out.trim_matches('_').to_string()
-}
-
-fn resolve_profile_asset(base: &Path, engine_home: &Path, raw: &str) -> PathBuf {
-    let p = PathBuf::from(raw);
-    if p.is_absolute() {
-        p
-    } else if base.join(&p).exists() {
-        base.join(&p)
-    } else {
-        engine_home.join(p)
-    }
-}
-
-fn copy_imported_asset(src: &Path, dest_dir: &Path, engine_home: &Path) -> Result<String> {
-    std::fs::create_dir_all(dest_dir)?;
-    let file_name = src
-        .file_name()
-        .context("Imported asset path has no filename")?;
-    let dest = dest_dir.join(file_name);
-    if std::fs::canonicalize(src).ok() != std::fs::canonicalize(&dest).ok() {
-        std::fs::copy(src, &dest)
-            .with_context(|| format!("Failed to copy {} to {}", src.display(), dest.display()))?;
-    }
-    Ok(dest
-        .strip_prefix(engine_home)
-        .map(|rel| rel.display().to_string())
-        .unwrap_or_else(|_| dest.display().to_string()))
-}
-
-fn file_size_mib(path: &Path) -> Option<f64> {
-    let bytes = std::fs::metadata(path).ok()?.len();
-    Some((bytes as f64) / (1024.0 * 1024.0))
-}
-
+#[cfg(test)]
 fn format_profile_markdown(profile: &ModelProfile) -> Result<String> {
     let caps = profile
         .capabilities
@@ -514,6 +502,7 @@ fn format_profile_markdown(profile: &ModelProfile) -> Result<String> {
     ))
 }
 
+#[cfg(test)]
 fn extract_fenced_block<'a>(raw: &'a str, lang: &str) -> Option<&'a str> {
     let marker = format!("```{lang}");
     let start_idx = raw.find(&marker)?;
@@ -522,167 +511,6 @@ fn extract_fenced_block<'a>(raw: &'a str, lang: &str) -> Option<&'a str> {
     let rest = &after_marker[body_start..];
     let end_idx = rest.find("```")?;
     Some(rest[..end_idx].trim())
-}
-
-fn parse_profile_from_file(path: &Path, ext: &str) -> Result<ModelProfile> {
-    let raw = std::fs::read_to_string(path)?;
-    if ext.eq_ignore_ascii_case("json") {
-        return serde_json::from_str::<ModelProfile>(&raw)
-            .with_context(|| format!("Invalid model profile JSON in {}", path.display()));
-    }
-    if ext.eq_ignore_ascii_case("toml") {
-        return toml::from_str::<ModelProfile>(&raw)
-            .with_context(|| format!("Invalid model profile TOML in {}", path.display()));
-    }
-    if ext.eq_ignore_ascii_case("md") {
-        if let Some(json_block) = extract_fenced_block(&raw, "json") {
-            return serde_json::from_str::<ModelProfile>(json_block)
-                .with_context(|| format!("Invalid ```json profile block in {}", path.display()));
-        }
-        if let Some(toml_block) = extract_fenced_block(&raw, "toml") {
-            return toml::from_str::<ModelProfile>(toml_block)
-                .with_context(|| format!("Invalid ```toml profile block in {}", path.display()));
-        }
-        bail!(
-            "Markdown profile {} must contain a ```json or ```toml ModelProfile block",
-            path.display()
-        );
-    }
-    bail!("Unsupported profile extension '.{ext}'");
-}
-
-fn import_model_command(home: &Path, config_path: &Path, opts: ImportModelOpts) -> Result<()> {
-    if !opts.source.is_file() {
-        bail!("Source file not found: {}", opts.source.display());
-    }
-    let ext = opts
-        .source
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let is_profile = matches!(ext.as_str(), "json" | "toml" | "md");
-
-    let mut profile = if is_profile {
-        parse_profile_from_file(&opts.source, &ext)?
-    } else {
-        let inferred_backend = match ext.as_str() {
-            "onnx" => "onnx",
-            _ => "llama",
-        };
-        let stem = opts
-            .source
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("imported_model");
-        ModelProfile {
-            schema_version: 1,
-            id: sanitize_model_id(stem),
-            backend: Some(inferred_backend.to_string()),
-            path: std::fs::canonicalize(&opts.source)?
-                .display()
-                .to_string(),
-            capabilities: Some(if opts.mmproj.is_some() {
-                vec!["chat".to_string(), "vision".to_string()]
-            } else {
-                vec!["chat".to_string()]
-            }),
-            recommended_ctx: Some(32768),
-            ..Default::default()
-        }
-    };
-
-    if let Some(id) = opts.id {
-        profile.id = sanitize_model_id(&id);
-    }
-    if profile.id.is_empty() {
-        bail!("Imported model ID cannot be empty (pass --id)");
-    }
-    if let Some(backend) = opts.backend {
-        profile.backend = Some(backend);
-    }
-    if let Some(caps) = opts.capabilities {
-        let parsed: Vec<String> = caps
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
-        if !parsed.is_empty() {
-            profile.capabilities = Some(parsed);
-        }
-    }
-    if let Some(ctx) = opts.ctx {
-        profile.recommended_ctx = Some(ctx);
-    }
-    if let Some(ngl) = opts.gpu_layers {
-        profile.gpu_layers = Some(ngl);
-    }
-    if let Some(kv) = opts.kv_in_ram {
-        profile.kv_in_ram = Some(kv);
-    }
-    if let Some(kv_type) = opts.kv_cache_type {
-        profile.kv_cache_type = Some(kv_type);
-    }
-    if let Some(purpose) = opts.purpose {
-        profile.purpose = Some(purpose);
-    }
-    if let Some(mmproj) = opts.mmproj {
-        profile.mmproj_path = Some(std::fs::canonicalize(&mmproj)?.display().to_string());
-        let caps = profile.capabilities.get_or_insert_with(|| vec!["chat".to_string()]);
-        if !caps.iter().any(|c| c == "vision") {
-            caps.push("vision".to_string());
-        }
-    }
-
-    let source_dir = opts.source.parent().unwrap_or(home);
-    let main_src = resolve_profile_asset(source_dir, home, &profile.path);
-    if !main_src.is_file() {
-        bail!("Model weight file not found: {}", main_src.display());
-    }
-    let import_dir = home.join("models/imported").join(&profile.id);
-    if opts.copy {
-        profile.path = copy_imported_asset(&main_src, &import_dir, home)?;
-    } else if !Path::new(&profile.path).is_absolute() && !home.join(&profile.path).is_file() {
-        profile.path = std::fs::canonicalize(&main_src)?.display().to_string();
-    }
-    profile.size_mib = file_size_mib(&main_src).or(profile.size_mib);
-
-    if let Some(ref mm_raw) = profile.mmproj_path.clone() {
-        let mm_src = resolve_profile_asset(source_dir, home, mm_raw);
-        if !mm_src.is_file() {
-            bail!("mmproj file not found: {}", mm_src.display());
-        }
-        profile.mmproj_size_mib = file_size_mib(&mm_src).or(profile.mmproj_size_mib);
-        if opts.copy {
-            profile.mmproj_path = Some(copy_imported_asset(&mm_src, &import_dir, home)?);
-        } else if !Path::new(mm_raw).is_absolute() && !home.join(mm_raw).is_file() {
-            profile.mmproj_path = Some(std::fs::canonicalize(&mm_src)?.display().to_string());
-        }
-    }
-
-    let make_primary = opts.primary || profile.set_as_primary.unwrap_or(false);
-    let mut raw_cfg = EngineConfig::load_or_init(config_path)?;
-    raw_cfg
-        .models
-        .insert(profile.id.clone(), ModelConfigOverride::from(&profile));
-    if make_primary {
-        raw_cfg.primary_model = Some(profile.id.clone());
-    }
-
-    let mut check_cfg = raw_cfg.clone();
-    check_cfg.resolve_paths(home);
-    let hardware = HardwareProfile::load_or_probe(&check_cfg.hardware_profile_path, false)?;
-    ModelSupervisor::load(home.to_path_buf(), &check_cfg, hardware)?;
-
-    raw_cfg.save(config_path)?;
-    println!(
-        "Imported model '{}' into {}{}.",
-        profile.id,
-        config_path.display(),
-        if make_primary { " (set as primary)" } else { "" }
-    );
-    Ok(())
 }
 
 fn resolve_config_path(home: &Path, explicit: Option<&Path>) -> Result<PathBuf> {
@@ -702,6 +530,25 @@ fn backend_enabled_in_config(home: &Path, explicit_config: Option<&Path>, backen
         .models
         .iter()
         .any(|model| model.enabled && model.backend.as_deref().unwrap_or("llama") == backend))
+}
+
+fn try_exec_sibling_binary(bin_name: &str, args: &[String]) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let sibling = dir.join(bin_name);
+    if !sibling.is_file() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(&sibling).args(args).exec();
+        tracing::warn!("Failed to exec {}: {err}", sibling.display());
+    }
 }
 
 async fn shutdown_signal() {
