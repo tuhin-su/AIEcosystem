@@ -3,7 +3,8 @@ mod server;
 pub use server::{ApiServer, ApiState};
 
 use crate::runtime::{
-    ManifestModel, ModelSupervisor, OpenAiChatResponse, apply_concise_and_thinking_controls,
+    ImageGenerationOptions, ManifestModel, ModelSupervisor, OpenAiChatResponse,
+    apply_concise_and_thinking_controls,
 };
 use anyhow::{Context, Result, bail};
 use axum::{
@@ -731,10 +732,23 @@ async fn images_generate_endpoint(
             Ok(model) => model.clone(),
             Err(resp) => return resp,
         };
+    let gen_opts = match parse_image_generation_options(&request) {
+        Ok(opts) => opts,
+        Err(err) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_image",
+                err.to_string(),
+            );
+        }
+    };
     let enhance_prompt = request
         .get("enhance_prompt")
         .and_then(Value::as_bool)
-        .unwrap_or(true);
+        .unwrap_or_else(|| {
+            gen_opts.ref_images_base64.is_empty() && gen_opts.init_image_base64.is_none()
+        });
     match state
         .supervisor
         .generate_image(
@@ -744,6 +758,7 @@ async fn images_generate_endpoint(
             width,
             height,
             &state.output_dir.join("generated"),
+            &gen_opts,
         )
         .await
     {
@@ -1546,6 +1561,41 @@ fn parse_image(args: &Value) -> Result<ImageInput> {
         })
         .context("This endpoint requires an 'image' field (object or base64/data-URL string)")?;
     decode_image_value(image)
+}
+
+fn parse_image_generation_options(request: &Value) -> Result<ImageGenerationOptions> {
+    let mut ref_images_base64 = Vec::new();
+    if let Some(arr) = request.get("ref_images").and_then(Value::as_array) {
+        for item in arr {
+            ref_images_base64.push(decode_image_value(item)?.base64);
+        }
+    }
+    if let Some(single) = request
+        .get("ref_image")
+        .or_else(|| request.get("image"))
+        .filter(|v| !v.is_null())
+    {
+        ref_images_base64.push(decode_image_value(single)?.base64);
+    }
+    let init_image_base64 = match request.get("init_image").filter(|v| !v.is_null()) {
+        Some(v) => Some(decode_image_value(v)?.base64),
+        None => None,
+    };
+    let strength = match request.get("strength").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let val = v.as_f64().context("'strength' must be a number")? as f32;
+            if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+                bail!("'strength' must be between 0.0 and 1.0");
+            }
+            Some(val)
+        }
+        None => None,
+    };
+    Ok(ImageGenerationOptions {
+        ref_images_base64,
+        init_image_base64,
+        strength,
+    })
 }
 
 fn request_mentions_8k(args: &Value) -> bool {

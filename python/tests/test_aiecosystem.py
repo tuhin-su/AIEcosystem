@@ -169,7 +169,9 @@ class _UnixMockServer:
                     }
                 elif action == "generate_image":
                     out_file = self.sock_path.parent / "generated.png"
-                    out_file.write_bytes(b"GEN_PNG_BYTES")
+                    refs = req.get("ref_images") or []
+                    payload_bytes = b"GEN_PNG_BYTES" if not refs else f"EDITED:{len(refs)}:{refs[0]}".encode("ascii")
+                    out_file.write_bytes(payload_bytes)
                     resp = {
                         "ok": True,
                         "output_path": str(out_file),
@@ -457,6 +459,27 @@ class TestPythonSdk(unittest.TestCase):
                 self.assertEqual(pipe[2].text, "[unlimited_ocr_2] Read signs [image]")
                 self.assertIn("[unlimited_ocr_2] Read signs [image]", pipe[3].text)
 
+                # ImageGenModel.edit / ref_images passes ImageResult directly for ref image2image
+                gen_model = ImageGenModel(brain, "flux_3_klein")
+                edited = gen_model.edit(mem_only, "make it rainy midnight neon")
+                self.assertEqual(bytes(edited), f"EDITED:1:{expected_b64}".encode("ascii"))
+
+                init_edited = gen_model.generate(
+                    "cyberpunk sunset",
+                    init_image=mem_only,
+                    strength=0.6,
+                )
+                self.assertEqual(srv.requests[-1]["init_image"], expected_b64)
+                self.assertAlmostEqual(srv.requests[-1]["strength"], 0.6)
+                self.assertEqual(bytes(init_edited), b"GEN_PNG_BYTES")
+
+                # Pipeline chaining ImageResult -> ImageGenModel (ref_images=[prev])
+                pipe_edit = pool.pipeline([
+                    {"model": "flux_3_klein", "prompt": "daylight city"},
+                    {"model": "flux_3_klein", "prompt": "turn into rainy night"},
+                ])
+                self.assertTrue(bytes(pipe_edit[1]).startswith(b"EDITED:1:"))
+
                 # Pipeline feeding an ImageResult directly into a vision chat model
                 pipe_vision = pool.pipeline([
                     {"model": "flux_3_klein", "prompt": "mountain"},
@@ -478,9 +501,11 @@ class TestPythonSdk(unittest.TestCase):
                 length = int(self.headers.get("Content-Length", "0"))
                 req = json.loads(self.rfile.read(length).decode("utf-8"))
                 if self.path == "/v1/images/generations":
+                    refs = req.get("ref_images") or []
+                    out_bytes = b"HTTP_GEN_PNG" if not refs else f"HTTP_EDITED:{refs[0]['data']}".encode("ascii")
                     body = json.dumps({
                         "model": "flux_3_klein",
-                        "data": [{"b64_json": base64.b64encode(b"HTTP_GEN_PNG").decode("ascii")}],
+                        "data": [{"b64_json": base64.b64encode(out_bytes).decode("ascii")}],
                     }).encode("utf-8")
                 elif self.path == "/v1/images/upscale":
                     raw_b64 = req["image"]["data"]
@@ -513,13 +538,21 @@ class TestPythonSdk(unittest.TestCase):
                 client = APIClient(base_url=f"http://127.0.0.1:{port}", token="tok", home=home)
                 img = ImageGenModel(client, "flux_3_klein").generate("city")
                 self.assertIsNone(img.output_path)
+                edited_http = ImageGenModel(client, "flux_3_klein").edit(img, "turn into rainy night")
+                expected_http_b64 = base64.b64encode(b"HTTP_GEN_PNG").decode("ascii")
+                self.assertEqual(bytes(edited_http), f"HTTP_EDITED:{expected_http_b64}".encode("ascii"))
                 up = UpscaleModel(client).upscale(img)
                 self.assertEqual(bytes(up), b"HTTP_GEN_PNG")
                 vis = ChatModel(client, "primary_chat").ask("Describe", images=[up])
                 self.assertEqual(vis.text, "http_vision_ok")
                 self.assertEqual(
                     seen_paths,
-                    ["/v1/images/generations", "/v1/images/upscale", "/v1/chat/completions"],
+                    [
+                        "/v1/images/generations",
+                        "/v1/images/generations",
+                        "/v1/images/upscale",
+                        "/v1/chat/completions",
+                    ],
                 )
             finally:
                 httpd.shutdown()

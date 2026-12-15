@@ -14,6 +14,9 @@ pub struct InternalDelegationRequest {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub enhance_prompt: Option<bool>,
+    pub ref_images: Option<Vec<String>>,
+    pub init_image: Option<String>,
+    pub strength: Option<f32>,
     pub scale: Option<u32>,
     pub tile_size: Option<u32>,
     pub image_base64: Option<String>,
@@ -27,7 +30,7 @@ pub(crate) fn model_delegation_param_spec(backend: &str, caps: &[String]) -> Str
         return "inputs:string[] | prompt:string".to_string();
     }
     if has("image_generation") {
-        return "prompt:string, width?:u32, height?:u32, enhance_prompt?:bool".to_string();
+        return "prompt:string, width?:u32, height?:u32, enhance_prompt?:bool, image_base64?|image_path?, ref_images?:string[], strength?:f32".to_string();
     }
     if has("image_upscale") || has("upscale") {
         return "image_base64|image_path, scale?:4|8, tile_size?:u32".to_string();

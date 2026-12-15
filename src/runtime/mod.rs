@@ -43,6 +43,97 @@ use manifest::default_tier;
 pub use media::{ImageGenerationResult, ImageUpscaleResult};
 pub use telemetry::{EngineRuntimeStatus, LiveDebugEvent, LiveProcessEntry, LivePsSnapshot};
 
+#[derive(Debug, Clone, Default)]
+pub struct ImageGenerationOptions {
+    pub ref_images_base64: Vec<String>,
+    pub init_image_base64: Option<String>,
+    pub strength: Option<f32>,
+}
+
+struct TempFilesGuard(Vec<PathBuf>);
+
+impl Drop for TempFilesGuard {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn write_temp_png_from_base64(raw_b64: &str, dest: &Path) -> Result<()> {
+    let (_, encoded) = split_data_url(raw_b64.trim()).unwrap_or(("image/png", raw_b64.trim()));
+    let raw_bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .context("Failed to decode base64 input image")?;
+    let decoded = image::load_from_memory(&raw_bytes).context("Failed to decode input image")?;
+    decoded
+        .save_with_format(dest, image::ImageFormat::Png)
+        .with_context(|| format!("Failed to write temporary input PNG {}", dest.display()))?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_sd_image_gen_args(
+    model_path: &str,
+    encoder_path: &str,
+    vae_path: &str,
+    prompt: &str,
+    width: u32,
+    height: u32,
+    threads: &str,
+    external_primary: bool,
+    ref_image_paths: &[String],
+    init_image_path: Option<&str>,
+    strength: Option<f32>,
+    output_path: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        "--diffusion-model".to_string(),
+        model_path.to_string(),
+        "--llm".to_string(),
+        encoder_path.to_string(),
+        "--vae".to_string(),
+        vae_path.to_string(),
+        "--prompt".to_string(),
+        prompt.to_string(),
+        "--steps".to_string(),
+        "16".to_string(),
+        "--cfg-scale".to_string(),
+        "1.0".to_string(),
+        "--sampling-method".to_string(),
+        "euler".to_string(),
+        "--width".to_string(),
+        width.to_string(),
+        "--height".to_string(),
+        height.to_string(),
+        "--threads".to_string(),
+        threads.to_string(),
+    ];
+    for ref_path in ref_image_paths {
+        args.push("-r".to_string());
+        args.push(ref_path.clone());
+    }
+    if let Some(init_path) = init_image_path {
+        args.push("-i".to_string());
+        args.push(init_path.to_string());
+        if let Some(s) = strength {
+            args.push("--strength".to_string());
+            args.push(format!("{:.3}", s.clamp(0.0, 1.0)));
+        }
+    }
+    if external_primary {
+        args.push("--backend".to_string());
+        args.push("cpu".to_string());
+    } else {
+        args.push("--offload-to-cpu".to_string());
+        args.push("--max-vram".to_string());
+        args.push("5".to_string());
+    }
+    args.push("--output".to_string());
+    args.push(output_path.to_string());
+    args
+}
+
 pub struct ModelSupervisor {
     pub root_dir: PathBuf,
     pub manifest: ManifestFile,
@@ -2378,12 +2469,28 @@ impl ModelSupervisor {
         width: u32,
         height: u32,
         output_dir: &Path,
+        options: &ImageGenerationOptions,
     ) -> Result<ImageGenerationResult> {
         let _operation = self.operation_gate.lock().await;
         self.active_inference_count.fetch_add(1, Ordering::SeqCst);
         let _guard = InferenceGuard(self);
-        self.set_live_op(Some(format!("image_gen ({width}x{height}) -> {model_id}")));
-        self.emit_live_event("IMAGE", Some(model_id), format!("sd-cli {width}x{height}"));
+        let ref_count = options.ref_images_base64.len();
+        let has_conditioning = ref_count > 0 || options.init_image_base64.is_some();
+        self.set_live_op(Some(format!(
+            "image_gen ({width}x{height}{}) -> {model_id}",
+            if ref_count > 0 {
+                format!(" refs={ref_count}")
+            } else if options.init_image_base64.is_some() {
+                " img2img".to_string()
+            } else {
+                String::new()
+            }
+        )));
+        self.emit_live_event(
+            "IMAGE",
+            Some(model_id),
+            format!("sd-cli {width}x{height} refs={ref_count}"),
+        );
         let model = self
             .find_available_model(model_id)
             .with_context(|| self.explain_unavailable_model(model_id))?
@@ -2403,17 +2510,46 @@ impl ModelSupervisor {
         if enhance_prompt {
             if let Some(prompt_model_id) = model.prompt_model_id.as_deref() {
                 if let Some(prompt_model) = self.find_available_model(prompt_model_id) {
-                    if prompt_model.supports("chat") {
+                    if prompt_model.supports("chat")
+                        && (!has_conditioning || prompt_model.supports("vision"))
+                    {
                         tracing::info!(
                             "Chaining image request through prompt model '{prompt_model_id}' then '{model_id}'"
                         );
-                        let planning_messages = vec![
-                            json!({
-                                "role":"system",
-                                "content":"Turn the user's image idea into one concise, vivid image-generation prompt for FLUX. Preserve the requested subject, action, setting, and style. Add useful composition, lighting, color, and detail. Return only the prompt, with no explanation, preamble, markdown, or analysis. Do not add text or lettering unless requested."
-                            }),
-                            json!({"role":"user", "content":prompt}),
-                        ];
+                        let planning_messages = if has_conditioning {
+                            let first_img = options
+                                .ref_images_base64
+                                .first()
+                                .or(options.init_image_base64.as_ref())
+                                .map(String::as_str)
+                                .unwrap_or("");
+                            let data_url = if first_img.trim().starts_with("data:") {
+                                first_img.trim().to_string()
+                            } else {
+                                format!("data:image/png;base64,{}", first_img.trim())
+                            };
+                            vec![
+                                json!({
+                                    "role": "system",
+                                    "content": "Turn the user's edit instruction and reference image into one concise, vivid FLUX image-editing prompt. Preserve unchanged subjects/composition unless asked to change them. Return only the prompt, with no explanation, preamble, or markdown."
+                                }),
+                                json!({
+                                    "role": "user",
+                                    "content": [
+                                        {"type": "text", "text": prompt},
+                                        {"type": "image_url", "image_url": {"url": data_url}}
+                                    ]
+                                }),
+                            ]
+                        } else {
+                            vec![
+                                json!({
+                                    "role":"system",
+                                    "content":"Turn the user's image idea into one concise, vivid image-generation prompt for FLUX. Preserve the requested subject, action, setting, and style. Add useful composition, lighting, color, and detail. Return only the prompt, with no explanation, preamble, markdown, or analysis. Do not add text or lettering unless requested."
+                                }),
+                                json!({"role":"user", "content":prompt}),
+                            ]
+                        };
                         match self
                             .chat_completion_raw(Some(prompt_model_id), planning_messages, 0.5, 384)
                             .await
@@ -2441,7 +2577,7 @@ impl ModelSupervisor {
                         }
                     } else {
                         tracing::warn!(
-                            "Configured prompt model '{prompt_model_id}' has no chat capability; using the original request"
+                            "Configured prompt model '{prompt_model_id}' cannot enhance this request; using the original prompt"
                         );
                     }
                 } else {
@@ -2473,10 +2609,27 @@ impl ModelSupervisor {
         std::fs::create_dir_all(output_dir)?;
         static IMAGE_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
         let sequence = IMAGE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let output_path = output_dir.join(format!(
-            "aieco-image-{}-{sequence}.png",
-            chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ")
-        ));
+        let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string();
+        let output_path = output_dir.join(format!("aieco-image-{stamp}-{sequence}.png"));
+
+        let mut _temp_guard = TempFilesGuard(Vec::new());
+        let mut ref_paths = Vec::with_capacity(options.ref_images_base64.len());
+        for (idx, b64) in options.ref_images_base64.iter().enumerate() {
+            let ref_path = output_dir.join(format!(".tmp-ref-{stamp}-{sequence}-{idx}.png"));
+            write_temp_png_from_base64(b64, &ref_path)?;
+            ref_paths.push(ref_path.display().to_string());
+            _temp_guard.0.push(ref_path);
+        }
+        let init_path_string = if let Some(init_b64) = options.init_image_base64.as_deref() {
+            let init_path = output_dir.join(format!(".tmp-init-{stamp}-{sequence}.png"));
+            write_temp_png_from_base64(init_b64, &init_path)?;
+            let s = init_path.display().to_string();
+            _temp_guard.0.push(init_path);
+            Some(s)
+        } else {
+            None
+        };
+
         let prompt = final_prompt;
         let bin_dir = bin.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
         let model_path_string = model_path.display().to_string();
@@ -2486,39 +2639,26 @@ impl ModelSupervisor {
         let threads = self.hardware.optimal_threads.max(1).to_string();
         let external_primary =
             self.gpu_proc.lock().unwrap().is_none() && is_local_port_alive(self.primary_port);
+        let sd_args = build_sd_image_gen_args(
+            &model_path_string,
+            &encoder_path_string,
+            &vae_path_string,
+            &prompt,
+            width,
+            height,
+            &threads,
+            external_primary,
+            &ref_paths,
+            init_path_string.as_deref(),
+            options.strength,
+            &output_path_string,
+        );
 
         self.unload_gpu_slots();
         let command_result = tokio::task::spawn_blocking(move || {
             let mut command = Command::new(&bin);
-            command
-                .arg("--diffusion-model")
-                .arg(&model_path_string)
-                .arg("--llm")
-                .arg(&encoder_path_string)
-                .arg("--vae")
-                .arg(&vae_path_string)
-                .arg("--prompt")
-                .arg(&prompt)
-                .arg("--steps")
-                .arg("16")
-                .arg("--cfg-scale")
-                .arg("1.0")
-                .arg("--sampling-method")
-                .arg("euler")
-                .arg("--width")
-                .arg(width.to_string())
-                .arg("--height")
-                .arg(height.to_string())
-                .arg("--threads")
-                .arg(threads);
-            if external_primary {
-                command.arg("--backend").arg("cpu");
-            } else {
-                command.arg("--offload-to-cpu").arg("--max-vram").arg("5");
-            }
+            command.args(&sd_args);
             let output = command
-                .arg("--output")
-                .arg(&output_path_string)
                 .env("LD_LIBRARY_PATH", bin_dir)
                 .output()
                 .context("Failed to start stable-diffusion.cpp")?;
@@ -3032,10 +3172,24 @@ impl ModelSupervisor {
                 .context("Image generation delegation requires 'prompt'")?;
             let width = req.width.unwrap_or(512);
             let height = req.height.unwrap_or(512);
-            let enhance = req.enhance_prompt.unwrap_or(true);
+            let mut opts = ImageGenerationOptions {
+                ref_images_base64: req.ref_images.clone().unwrap_or_default(),
+                init_image_base64: req.init_image.clone(),
+                strength: req.strength,
+            };
+            if opts.ref_images_base64.is_empty()
+                && opts.init_image_base64.is_none()
+                && (req.image_base64.is_some() || req.image_path.is_some())
+                && let Some((_, b64)) = self.resolve_delegation_image_base64(req, conversation_messages)?
+            {
+                opts.ref_images_base64.push(b64.into_owned());
+            }
+            let enhance = req.enhance_prompt.unwrap_or_else(|| {
+                opts.ref_images_base64.is_empty() && opts.init_image_base64.is_none()
+            });
             let out_dir = self.root_dir.join("data/generated");
             let res = self
-                .generate_image(&model.id, prompt, enhance, width, height, &out_dir)
+                .generate_image(&model.id, prompt, enhance, width, height, &out_dir, &opts)
                 .await?;
             return Ok(json!({
                 "output_path": res.output_path,
@@ -4065,5 +4219,37 @@ capabilities = ["embeddings"]
         off_cfg.save(&off_path).unwrap();
         sup.reload_brain_config(&off_path).unwrap();
         assert!(sup.find_available_model("nvidia_nemotron").is_none());
+    }
+
+    #[test]
+    fn sd_image_gen_args_include_ref_and_init_images() {
+        let refs = vec!["/tmp/ref0.png".to_string(), "/tmp/ref1.png".to_string()];
+        let args = build_sd_image_gen_args(
+            "model.gguf",
+            "enc.gguf",
+            "vae.safetensors",
+            "make it rainy night",
+            512,
+            512,
+            "4",
+            false,
+            &refs,
+            Some("/tmp/init.png"),
+            Some(0.65),
+            "/tmp/out.png",
+        );
+        let ref_flags: Vec<&str> = args
+            .windows(2)
+            .filter(|w| w[0] == "-r")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert_eq!(ref_flags, vec!["/tmp/ref0.png", "/tmp/ref1.png"]);
+        let init_pos = args.iter().position(|a| a == "-i").expect("missing -i");
+        assert_eq!(args[init_pos + 1], "/tmp/init.png");
+        let str_pos = args
+            .iter()
+            .position(|a| a == "--strength")
+            .expect("missing --strength");
+        assert_eq!(args[str_pos + 1], "0.650");
     }
 }

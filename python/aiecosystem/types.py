@@ -193,3 +193,13 @@ def image_to_data_url(image: Any, mime_type: str = "image/png") -> str:
         return image
     mime, b64 = encode_image_input(image, mime_type=mime_type)
     return f"data:{mime};base64,{b64}"
+
+
+def normalize_image_list(
+    images: ImageInput | list[ImageInput] | tuple[ImageInput, ...] | None,
+) -> list[Any]:
+    if images is None:
+        return []
+    if isinstance(images, (list, tuple)):
+        return list(images)
+    return [images]

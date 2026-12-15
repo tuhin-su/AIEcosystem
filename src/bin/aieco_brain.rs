@@ -1,6 +1,6 @@
 use aiecosystem::config::{EngineConfig, resolve_engine_home};
 use aiecosystem::hardware::HardwareProfile;
-use aiecosystem::runtime::{ModelSupervisor, OpenAiChatResponse};
+use aiecosystem::runtime::{ImageGenerationOptions, ModelSupervisor, OpenAiChatResponse};
 use aiecosystem::security;
 use anyhow::Result;
 use clap::Parser;
@@ -237,13 +237,47 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
             };
             let width = req.get("width").and_then(Value::as_u64).unwrap_or(512) as u32;
             let height = req.get("height").and_then(Value::as_u64).unwrap_or(512) as u32;
+            let mut ref_images_base64 = Vec::new();
+            if let Some(arr) = req.get("ref_images").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        ref_images_base64.push(s.to_string());
+                    }
+                }
+            }
+            if let Some(single) = req
+                .get("ref_image")
+                .or_else(|| req.get("image"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ref_images_base64.push(single.to_string());
+            }
+            let init_image_base64 = req
+                .get("init_image")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let strength = req
+                .get("strength")
+                .and_then(Value::as_f64)
+                .map(|v| (v as f32).clamp(0.0, 1.0));
+            let opts = ImageGenerationOptions {
+                ref_images_base64,
+                init_image_base64,
+                strength,
+            };
             let enhance = req
                 .get("enhance_prompt")
                 .and_then(Value::as_bool)
-                .unwrap_or(true);
+                .unwrap_or_else(|| {
+                    opts.ref_images_base64.is_empty() && opts.init_image_base64.is_none()
+                });
             let out_dir = sup.root_dir.join("data/generated");
             match sup
-                .generate_image(&model_id, prompt, enhance, width, height, &out_dir)
+                .generate_image(&model_id, prompt, enhance, width, height, &out_dir, &opts)
                 .await
             {
                 Ok(res) => json!({

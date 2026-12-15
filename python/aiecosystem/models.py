@@ -129,6 +129,15 @@ class ImageGenModel(ModelHandle):
         merged = {**self.defaults, **params}
         return self._backend.generate_image(prompt, model=self.model_id, **merged)
 
+    def edit(
+        self,
+        image: ImageInput | list[ImageInput] | tuple[ImageInput, ...],
+        prompt: str,
+        **params: Any,
+    ) -> ImageResult:
+        """Reference-guided image-to-image editing with one or more reference images."""
+        return self.generate(prompt, ref_images=image, **params)
+
 
 class UpscaleModel(ModelHandle):
     def __init__(self, backend: Any, model_id: str = "ultrasharp_upscale", **default_params: Any) -> None:
@@ -241,6 +250,9 @@ class ModelSet:
             elif is_image_prev and "chat" in caps and "input" not in step:
                 raw_input = step.get("prompt", "Describe this image.")
                 params.setdefault("images", [prev])
+            elif is_image_prev and "image_generation" in caps and "input" not in step:
+                raw_input = step.get("prompt", "")
+                params.setdefault("ref_images", [prev])
             else:
                 raw_input = step.get("prompt", step.get("input", prev))
                 if isinstance(raw_input, str) and "{prev}" in raw_input:

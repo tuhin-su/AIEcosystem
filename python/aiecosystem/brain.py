@@ -26,6 +26,7 @@ from .types import (
     UpscaleResult,
     encode_image_input,
     image_to_data_url,
+    normalize_image_list,
 )
 from .unix_transport import UnixBrainTransport
 
@@ -266,15 +267,26 @@ class Brain:
         *,
         width: int = 512,
         height: int = 512,
-        enhance_prompt: bool = True,
+        enhance_prompt: bool | None = None,
+        ref_images: ImageInput | list[ImageInput] | tuple[ImageInput, ...] | None = None,
+        init_image: ImageInput | None = None,
+        strength: float | None = None,
         model: str | None = None,
     ) -> ImageResult:
         req: dict[str, Any] = {
             "prompt": prompt,
             "width": width,
             "height": height,
-            "enhance_prompt": enhance_prompt,
         }
+        if enhance_prompt is not None:
+            req["enhance_prompt"] = enhance_prompt
+        refs = normalize_image_list(ref_images)
+        if refs:
+            req["ref_images"] = [encode_image_input(img)[1] for img in refs]
+        if init_image is not None:
+            req["init_image"] = encode_image_input(init_image)[1]
+        if strength is not None:
+            req["strength"] = float(strength)
         if model:
             req["model"] = model
         resp = self.transport.request("generate_image", req)

@@ -31,6 +31,7 @@ from .types import (
     ImageResult,
     UpscaleResult,
     encode_image_input,
+    normalize_image_list,
 )
 from .unix_transport import resolve_engine_home
 
@@ -259,14 +260,29 @@ class APIClient:
         *,
         width: int = 512,
         height: int = 512,
-        enhance_prompt: bool = True,
+        enhance_prompt: bool | None = None,
+        ref_images: ImageInput | list[ImageInput] | tuple[ImageInput, ...] | None = None,
+        init_image: ImageInput | None = None,
+        strength: float | None = None,
         model: str | None = None,
     ) -> ImageResult:
         payload: dict[str, Any] = {
             "prompt": prompt,
             "size": f"{width}x{height}",
-            "enhance_prompt": enhance_prompt,
         }
+        if enhance_prompt is not None:
+            payload["enhance_prompt"] = enhance_prompt
+        refs = normalize_image_list(ref_images)
+        if refs:
+            payload["ref_images"] = [
+                {"mime_type": mime, "data": b64}
+                for mime, b64 in (encode_image_input(img) for img in refs)
+            ]
+        if init_image is not None:
+            mime, b64 = encode_image_input(init_image)
+            payload["init_image"] = {"mime_type": mime, "data": b64}
+        if strength is not None:
+            payload["strength"] = float(strength)
         if model:
             payload["model"] = model
         resp = self.post_json("/v1/images/generations", payload)
