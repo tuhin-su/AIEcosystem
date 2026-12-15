@@ -61,6 +61,112 @@ def _parse_manifest_toml(path: Path) -> dict[str, Any]:
     return {"models": models}
 
 
+EXTERNAL_PROVIDER_PRESETS: dict[str, dict[str, str]] = {
+    "nvidia": {
+        "display_name": "NVIDIA NIM",
+        "base_url": "https://integrate.api.nvidia.com/v1",
+        "env_var": "NVIDIA_API_KEY",
+    },
+    "openrouter": {
+        "display_name": "OpenRouter",
+        "base_url": "https://openrouter.ai/api/v1",
+        "env_var": "OPENROUTER_API_KEY",
+    },
+    "anthropic": {
+        "display_name": "Anthropic",
+        "base_url": "https://api.anthropic.com/v1",
+        "env_var": "ANTHROPIC_API_KEY",
+    },
+    "google": {
+        "display_name": "Google Gemini",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta",
+        "env_var": "GEMINI_API_KEY",
+    },
+    "openai": {
+        "display_name": "OpenAI",
+        "base_url": "https://api.openai.com/v1",
+        "env_var": "OPENAI_API_KEY",
+    },
+    "groq": {
+        "display_name": "Groq",
+        "base_url": "https://api.groq.com/openai/v1",
+        "env_var": "GROQ_API_KEY",
+    },
+    "together": {
+        "display_name": "Together AI",
+        "base_url": "https://api.together.xyz/v1",
+        "env_var": "TOGETHER_API_KEY",
+    },
+    "deepseek": {
+        "display_name": "DeepSeek",
+        "base_url": "https://api.deepseek.com/v1",
+        "env_var": "DEEPSEEK_API_KEY",
+    },
+    "mistral": {
+        "display_name": "Mistral AI",
+        "base_url": "https://api.mistral.ai/v1",
+        "env_var": "MISTRAL_API_KEY",
+    },
+    "custom_openai": {
+        "display_name": "Custom OpenAI-Compatible",
+        "base_url": "http://127.0.0.1:8000/v1",
+        "env_var": "CUSTOM_OPENAI_API_KEY",
+    },
+}
+
+_PROVIDER_ALIASES: dict[str, str] = {
+    "nim": "nvidia",
+    "nvidia-nim": "nvidia",
+    "nv": "nvidia",
+    "open-router": "openrouter",
+    "claude": "anthropic",
+    "gemini": "google",
+    "google-gemini": "google",
+    "custom": "custom_openai",
+    "openai_compat": "custom_openai",
+    "openai-compatible": "custom_openai",
+}
+
+
+def _resolve_provider_meta(
+    provider: str,
+    base_url: str | None = None,
+    protocol: str | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> tuple[str, str, dict[str, str]]:
+    norm = provider.strip().lower().replace(" ", "_")
+    canonical = _PROVIDER_ALIASES.get(norm, norm.replace("-", "_"))
+    if canonical in EXTERNAL_PROVIDER_PRESETS:
+        return canonical, canonical, dict(EXTERNAL_PROVIDER_PRESETS[canonical])
+
+    clean_id = sanitize_model_id(provider)
+    existing = ((cfg or {}).get("external_providers") or {}).get(clean_id)
+    if existing or (base_url and base_url.strip()):
+        kind_map = {
+            "openai": "custom_openai",
+            "openai_compat": "custom_openai",
+            "custom_openai": "custom_openai",
+            "anthropic": "anthropic",
+            "google": "google",
+            "gemini": "google",
+        }
+        kind = kind_map.get((protocol or "").strip().lower()) or (
+            existing.get("kind") if isinstance(existing, dict) else "custom_openai"
+        )
+        return (
+            clean_id,
+            kind,
+            {
+                "display_name": provider.strip(),
+                "base_url": (base_url or (existing or {}).get("base_url") or "http://127.0.0.1:8000/v1").strip(),
+                "env_var": f"{clean_id.upper()}_API_KEY",
+            },
+        )
+    raise AIEcosystemError(
+        f"Unknown external provider '{provider}'. Pass base_url=... for any custom OpenAI-compatible provider, or choose from: {', '.join(EXTERNAL_PROVIDER_PRESETS)}"
+    )
+
+
 def sanitize_model_id(raw: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", raw.lower()).strip("_")
 
@@ -305,6 +411,9 @@ class ModelRegistry:
                 device=m.get("device"),
                 estimated_vram_mib=m.get("estimated_vram_mib"),
                 estimated_ram_mib=m.get("estimated_ram_mib"),
+                provider=m.get("provider"),
+                remote_model=m.get("remote_model"),
+                base_url=m.get("base_url"),
             )
 
         for mid, ov in overrides.items():
@@ -316,6 +425,9 @@ class ModelRegistry:
                 info.source = "manifest+override"
             for field_name in (
                 "backend",
+                "provider",
+                "remote_model",
+                "base_url",
                 "purpose",
                 "path",
                 "mmproj_path",
@@ -481,3 +593,114 @@ class ModelRegistry:
         if primary:
             args.append("--primary")
         return self._run_aieco(args)
+
+    def external_presets(self) -> dict[str, dict[str, str]]:
+        """Return built-in external provider presets (NVIDIA NIM, OpenRouter, Anthropic, Google, ...)."""
+        return {k: dict(v) for k, v in EXTERNAL_PROVIDER_PRESETS.items()}
+
+    def register_external(
+        self,
+        provider: str,
+        remote_model: str,
+        *,
+        model_id: str | None = None,
+        api_key: str | None = None,
+        api_key_env: str | None = None,
+        base_url: str | None = None,
+        protocol: str | None = None,
+        headers: dict[str, str] | None = None,
+        purpose: str | None = None,
+        capabilities: list[str] | None = None,
+        recommended_ctx: int | None = None,
+        set_primary: bool = False,
+        reload_live: bool = False,
+    ) -> ModelInfo:
+        """Register ANY preset or custom external provider model as a Brain component (keys saved to 0600 secrets.json)."""
+        cfg = self.config_mgr.read()
+        prov, kind, preset = _resolve_provider_meta(
+            provider, base_url=base_url, protocol=protocol, cfg=cfg
+        )
+        remote = remote_model.strip()
+        if not remote:
+            raise AIEcosystemError("remote_model cannot be empty")
+        mid = sanitize_model_id(model_id or f"{prov}_{remote}")
+        if not mid:
+            raise AIEcosystemError("Registered model_id cannot be empty")
+
+        secrets_rel = cfg.get("secrets_file", "config/secrets.json")
+        secrets_path = (
+            Path(secrets_rel) if Path(secrets_rel).is_absolute() else (self.home / secrets_rel)
+        )
+        ref_key = f"provider:{prov}"
+        if api_key is not None and api_key.strip():
+            secrets_path.parent.mkdir(parents=True, exist_ok=True)
+            data = (
+                json.loads(secrets_path.read_text(encoding="utf-8"))
+                if secrets_path.is_file()
+                else {"secrets": {}}
+            )
+            data.setdefault("secrets", {})[ref_key] = api_key.strip()
+            tmp = secrets_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            tmp.replace(secrets_path)
+            os.chmod(secrets_path, 0o600)
+
+        ext_providers = cfg.setdefault("external_providers", {})
+        if prov not in ext_providers:
+            ext_entry: dict[str, Any] = {
+                "kind": kind,
+                "api_key_env": api_key_env or preset["env_var"],
+                "secret_ref": ref_key,
+            }
+            if base_url and base_url.strip():
+                ext_entry["base_url"] = base_url.strip()
+            if headers:
+                ext_entry["headers"] = dict(headers)
+            ext_providers[prov] = ext_entry
+
+        caps = list(capabilities) if capabilities else (
+            ["embeddings"] if "embed" in remote.lower() else ["chat"]
+        )
+        entry: dict[str, Any] = {
+            "enabled": True,
+            "backend": "external",
+            "provider": prov,
+            "remote_model": remote,
+            "api_key_env": api_key_env or preset["env_var"],
+            "secret_ref": ref_key,
+            "path": f"external://{prov}/{remote}",
+            "tier": "external",
+            "capabilities": caps,
+            "purpose": purpose or f"{preset['display_name']} external model ({remote})",
+            "recommended_ctx": int(recommended_ctx) if recommended_ctx is not None else 32768,
+        }
+        if base_url and base_url.strip():
+            entry["base_url"] = base_url.strip()
+
+        cfg.setdefault("models", {})[mid] = entry
+        cfg["disabled_models"] = [m for m in (cfg.get("disabled_models") or []) if m != mid]
+        if set_primary:
+            cfg["primary_model"] = mid
+        self.config_mgr.write(cfg)
+        if reload_live and self.config_mgr._reload_fn is not None:
+            self.config_mgr._reload_fn()
+        info = self.get(mid)
+        assert info is not None
+        return info
+
+    def list_external(self, include_disabled: bool = False) -> list[ModelInfo]:
+        return [m for m in self.list(include_disabled=include_disabled) if m.backend == "external"]
+
+    def remove_external(self, model_id: str, reload_live: bool = False) -> None:
+        cfg = self.config_mgr.read()
+        models = cfg.get("models") or {}
+        if model_id not in models:
+            raise AIEcosystemError(f"External model '{model_id}' not found in config")
+        del models[model_id]
+        if cfg.get("primary_model") == model_id:
+            cfg.pop("primary_model", None)
+        cfg["disabled_models"] = [m for m in (cfg.get("disabled_models") or []) if m != model_id]
+        self.config_mgr.write(cfg)
+        if reload_live and self.config_mgr._reload_fn is not None:
+            self.config_mgr._reload_fn()
