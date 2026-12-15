@@ -165,9 +165,9 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
                 None | Some("default") | Some("primary") => sup.primary_model_id(),
                 Some(id) => id.to_string(),
             };
-            if sup.find_available_model(&model_id).is_none() {
+            let Some(model) = sup.find_available_model(&model_id).cloned() else {
                 return json!({"ok": false, "error": sup.explain_unavailable_model(&model_id)});
-            }
+            };
             if explicit_named {
                 sup.activate_request_primary(&model_id);
             }
@@ -175,6 +175,7 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
                 obj.remove("action");
                 obj.insert("model".to_string(), json!(model_id));
             }
+            sup.normalize_chat_controls(&model, &mut payload);
             match sup.openai_chat_completions(&model_id, payload).await {
                 Ok(OpenAiChatResponse::Json(body)) => json!({"ok": true, "response": body}),
                 Ok(OpenAiChatResponse::UpstreamError { status, body }) => {
