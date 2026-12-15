@@ -1,0 +1,61 @@
+"""AIEcosystem Python SDK — non-API Brain (Unix IPC) + explicit APIClient (HTTP)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from .brain import Brain
+from .components import BrainConfigManager, ModelRegistry, scan_model_path
+from .models import (
+    ChatModel,
+    EmbeddingModel,
+    ImageGenModel,
+    ModelHandle,
+    ModelSet,
+    OcrModel,
+    OnnxModel,
+    UpscaleModel,
+)
+from .types import (
+    AIEcosystemError,
+    ChatResult,
+    DebugEvent,
+    EmbeddingResult,
+    ImageResult,
+    ModelInfo,
+    UpscaleResult,
+)
+from .unix_transport import UnixBrainTransport
+
+__all__ = [
+    "APIClient",
+    "AIEcosystemError",
+    "Brain",
+    "BrainConfigManager",
+    "ChatModel",
+    "ChatResult",
+    "DebugEvent",
+    "EmbeddingModel",
+    "EmbeddingResult",
+    "ImageGenModel",
+    "ImageResult",
+    "ModelHandle",
+    "ModelInfo",
+    "ModelRegistry",
+    "ModelSet",
+    "OcrModel",
+    "OnnxModel",
+    "UnixBrainTransport",
+    "UpscaleModel",
+    "UpscaleResult",
+    "scan_model_path",
+]
+
+
+def __getattr__(name: str) -> Any:
+    """Load HTTP APIClient only when explicitly imported."""
+    if name == "APIClient":
+        from .api_client import APIClient
+
+        return APIClient
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
