@@ -8,6 +8,7 @@ use std::time::Duration;
 pub const CONFIG_BOOL_KEYS: &[(&str, &str)] = &[
     ("brain.enabled", "Master switch for Brain core"),
     ("brain.internal_brain", "Hard-coupled model-to-model delegation"),
+    ("brain.external", "External API model providers (NVIDIA, OpenRouter, Anthropic, Google, ...)"),
     ("brain.chat", "LLM chat / thinking / reasoning module"),
     ("brain.vision", "Multimodal image input (mmproj) module"),
     ("brain.ocr", "OCR document reading (llama_ocr2) module"),
@@ -29,6 +30,7 @@ pub fn get_config_flag(cfg: &EngineConfig, key: &str) -> Option<bool> {
     match key {
         "brain.enabled" => Some(cfg.brain.enabled),
         "brain.internal_brain" => Some(cfg.brain.internal_brain),
+        "brain.external" => Some(cfg.brain.external),
         "brain.chat" => Some(cfg.brain.chat),
         "brain.vision" => Some(cfg.brain.vision),
         "brain.ocr" => Some(cfg.brain.ocr),
@@ -115,6 +117,7 @@ fn set_single_flag(cfg: &mut EngineConfig, key: &str, value: bool) -> Result<()>
     match key {
         "brain.enabled" => cfg.brain.enabled = value,
         "brain.internal_brain" => cfg.brain.internal_brain = value,
+        "brain.external" => cfg.brain.external = value,
         "brain.chat" => cfg.brain.chat = value,
         "brain.vision" => cfg.brain.vision = value,
         "brain.ocr" => cfg.brain.ocr = value,
