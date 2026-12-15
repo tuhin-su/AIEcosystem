@@ -28,7 +28,9 @@ pub fn generate_bash_completion() -> String {
             return 0
             ;;
         enable|disable)
-            COMPREPLY=( $(compgen -W "$config_keys" -- "$cur") )
+            local model_keys
+            model_keys="$(aieco ls --json 2>/dev/null | sed -n 's/.*"id": *"\([^"]*\)".*/model:\1/p' | tr '\n' ' ')"
+            COMPREPLY=( $(compgen -W "$config_keys $model_keys" -- "$cur") )
             return 0
             ;;
         completions)
@@ -86,7 +88,15 @@ _aieco() {{
 
     case "$words[2]" in
         enable|disable)
-            compadd {keys_joined}
+            local -a model_keys
+            model_keys=(${{(f)"$(aieco ls --json 2>/dev/null | sed -n 's/.*"id": *"\([^"]*\)".*/model:\1/p')"}})
+            compadd {keys_joined} $model_keys
+            return
+            ;;
+        export-model|set-primary)
+            local -a model_ids
+            model_ids=(${{(f)"$(aieco ls --json 2>/dev/null | sed -n 's/.*"id": *"\([^"]*\)".*/\1/p')"}})
+            compadd $model_ids
             return
             ;;
         completions)
@@ -98,10 +108,17 @@ _aieco() {{
             return
             ;;
         *)
-            if [[ "$words[CURRENT-1]" == "--register" ]]; then
-                _files
-                return
-            fi
+            case "$words[CURRENT-1]" in
+                --register|--config)
+                    _files
+                    return
+                    ;;
+                --home)
+                    _files -/
+                    return
+                    ;;
+            esac
+            compadd --home --config --hardware-update --register --help --version
             _describe 'command' subcommands
             ;;
     esac
