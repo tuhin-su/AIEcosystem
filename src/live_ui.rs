@@ -167,10 +167,17 @@ pub async fn run_ls(home: &Path, config: &EngineConfig, as_json: bool) -> Result
             "idle"
         };
         let total_mib = m.size_mib + m.mmproj_size_mib.unwrap_or(0.0);
+        let backend_display = if m.is_external() {
+            format!("ext:{}", m.provider.as_deref().unwrap_or("api"))
+        } else {
+            m.backend.as_deref().unwrap_or("llama").to_string()
+        };
         rows.push(json!({
             "id": m.id,
             "state": state,
-            "backend": m.backend.as_deref().unwrap_or("llama"),
+            "backend": backend_display,
+            "provider": m.provider,
+            "remote_model": m.remote_model,
             "tier": m.tier,
             "ctx": m.recommended_ctx.unwrap_or(0),
             "size_mib": total_mib,
