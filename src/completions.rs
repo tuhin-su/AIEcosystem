@@ -1,0 +1,140 @@
+use crate::config_tui::CONFIG_BOOL_KEYS;
+use anyhow::{Context, Result};
+use std::fs;
+use std::path::PathBuf;
+
+pub fn generate_bash_completion() -> String {
+    let mut keys: Vec<&str> = CONFIG_BOOL_KEYS.iter().map(|(k, _)| *k).collect();
+    keys.extend(["all", "brain.all", "api.all"]);
+    let keys_joined = keys.join(" ");
+
+    format!(
+        r#"_aieco_completions() {{
+    local cur prev words cword
+    cur="${{COMP_WORDS[COMP_CWORD]}}"
+    prev="${{COMP_WORDS[COMP_CWORD-1]}}"
+
+    local subcommands="serve status ls ps debug config enable disable export-model import-model set-primary completions build-ocr-runtime prepare-onnx-runtime prepare-install write-service-unit"
+    local top_flags="--home --config --hardware-update --register --help --version"
+    local config_keys="{keys_joined}"
+
+    case "$prev" in
+        --register|--config|import-model)
+            COMPREPLY=( $(compgen -f -- "$cur") )
+            return 0
+            ;;
+        --home)
+            COMPREPLY=( $(compgen -d -- "$cur") )
+            return 0
+            ;;
+        enable|disable)
+            COMPREPLY=( $(compgen -W "$config_keys" -- "$cur") )
+            return 0
+            ;;
+        completions)
+            COMPREPLY=( $(compgen -W "bash zsh install" -- "$cur") )
+            return 0
+            ;;
+        export-model|set-primary)
+            local models
+            models="$(aieco ls --json 2>/dev/null | sed -n 's/.*"id": *"\([^"]*\)".*/\1/p' | tr '\n' ' ')"
+            COMPREPLY=( $(compgen -W "$models" -- "$cur") )
+            return 0
+            ;;
+    esac
+
+    if [[ "$cur" == -* ]]; then
+        COMPREPLY=( $(compgen -W "$top_flags" -- "$cur") )
+        return 0
+    fi
+
+    if [[ $COMP_CWORD -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "$subcommands $top_flags" -- "$cur") )
+        return 0
+    fi
+}}
+
+complete -F _aieco_completions aieco
+"#
+    )
+}
+
+pub fn generate_zsh_completion() -> String {
+    let mut keys: Vec<&str> = CONFIG_BOOL_KEYS.iter().map(|(k, _)| *k).collect();
+    keys.extend(["all", "brain.all", "api.all"]);
+    let keys_joined = keys.join(" ");
+
+    format!(
+        r#"#compdef aieco
+
+_aieco() {{
+    local -a subcommands
+    subcommands=(
+        'serve:Run the background model engine and HTTP API server'
+        'status:Show model, brain, and API configuration'
+        'ls:Live inventory of configured models'
+        'ps:Live view of running models and GPU/RAM usage'
+        'debug:Live debug event stream'
+        'config:Interactive TUI to enable/disable config flags'
+        'enable:Enable a config flag or all flags'
+        'disable:Disable a config flag or all flags'
+        'export-model:Export a .xz model bundle (weights + metadata)'
+        'import-model:Import a .xz model bundle'
+        'set-primary:Set an enabled chat model as primary'
+        'completions:Generate or install shell completions'
+    )
+
+    case "$words[2]" in
+        enable|disable)
+            compadd {keys_joined}
+            return
+            ;;
+        completions)
+            compadd bash zsh install
+            return
+            ;;
+        import-model)
+            _files -g '*.xz'
+            return
+            ;;
+        *)
+            if [[ "$words[CURRENT-1]" == "--register" ]]; then
+                _files
+                return
+            fi
+            _describe 'command' subcommands
+            ;;
+    esac
+}}
+
+compdef _aieco aieco
+"#
+    )
+}
+
+pub fn install_bash_completion() -> Result<PathBuf> {
+    let home = std::env::var("HOME").context("HOME environment variable is not set")?;
+    let dir = PathBuf::from(home).join(".local/share/bash-completion/completions");
+    fs::create_dir_all(&dir)?;
+    let target = dir.join("aieco");
+    fs::write(&target, generate_bash_completion())?;
+    Ok(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completions_include_subcommands_and_config_keys() {
+        let bash = generate_bash_completion();
+        assert!(bash.contains("complete -F _aieco_completions aieco"));
+        assert!(bash.contains("brain.ocr"));
+        assert!(bash.contains("api.enabled"));
+        assert!(bash.contains("--register"));
+
+        let zsh = generate_zsh_completion();
+        assert!(zsh.contains("#compdef aieco"));
+        assert!(zsh.contains("brain.image_generation"));
+    }
+}
