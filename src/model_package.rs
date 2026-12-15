@@ -491,11 +491,9 @@ pub fn export_model_xz(
         );
     }
 
-    let stage = std::env::temp_dir().join(format!(
-        "aieco-export-{}-{}",
-        model_id,
-        std::process::id()
-    ));
+    let tmp_root = supervisor.root_dir.join("data/.tmp");
+    fs::create_dir_all(&tmp_root)?;
+    let stage = tmp_root.join(format!("export-{model_id}-{}", std::process::id()));
     if stage.exists() {
         let _ = fs::remove_dir_all(&stage);
     }
@@ -549,6 +547,7 @@ pub fn export_model_xz(
     }
 
     let status = Command::new("tar")
+        .env("XZ_OPT", "-T0")
         .arg("-cJf")
         .arg(&target)
         .arg("-C")
@@ -584,8 +583,10 @@ pub fn import_model_xz(
         );
     }
 
-    let extract_dir = std::env::temp_dir().join(format!(
-        "aieco-import-{}-{}",
+    let tmp_root = home.join("data/.tmp");
+    fs::create_dir_all(&tmp_root)?;
+    let extract_dir = tmp_root.join(format!(
+        "import-{}-{}",
         std::process::id(),
         chrono::Utc::now().timestamp_millis()
     ));
