@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from .brain import Brain
-from .components import BrainConfigManager, ModelRegistry, SoulManager, scan_model_path
+from .components import BrainConfigManager, LogManager, ModelRegistry, SoulManager, scan_model_path
 from .models import (
     ChatModel,
     EmbeddingModel,
@@ -24,6 +24,7 @@ from .types import (
     FeaturesResult,
     ImageInput,
     ImageResult,
+    LogSnapshot,
     ModelInfo,
     SegmentResult,
     SoulMemoryEntry,
@@ -46,6 +47,8 @@ __all__ = [
     "ImageGenModel",
     "ImageInput",
     "ImageResult",
+    "LogManager",
+    "LogSnapshot",
     "ModelHandle",
     "ModelInfo",
     "ModelRegistry",

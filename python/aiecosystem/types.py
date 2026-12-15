@@ -120,6 +120,41 @@ class SoulSnapshot:
         )
 
 
+@dataclass
+class LogSnapshot:
+    """Live view of runtime 5-level logging configuration and recent log lines."""
+
+    enabled: bool
+    loaded: bool
+    level: str
+    level_num: int
+    console: bool
+    dir: str
+    file: str
+    exists: bool
+    size_bytes: int
+    lines: list[str] = field(default_factory=list)
+    levels: list[dict[str, Any]] = field(default_factory=list)
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> LogSnapshot:
+        return cls(
+            enabled=bool(data.get("enabled", False)),
+            loaded=bool(data.get("loaded", False)),
+            level=str(data.get("level") or "info"),
+            level_num=int(data.get("level_num") or 3),
+            console=bool(data.get("console", True)),
+            dir=str(data.get("dir") or ""),
+            file=str(data.get("file") or ""),
+            exists=bool(data.get("exists", False)),
+            size_bytes=int(data.get("size_bytes") or 0),
+            lines=list(data.get("lines") or []),
+            levels=list(data.get("levels") or []),
+            raw=data,
+        )
+
+
 def _cosine_vectors(a: list[float], b: list[float]) -> float:
     dot = sum(x * y for x, y in zip(a, b))
     na = math.sqrt(sum(x * x for x in a))

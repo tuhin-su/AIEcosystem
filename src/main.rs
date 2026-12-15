@@ -1,9 +1,9 @@
 use aiecosystem::{
     communicator::{ApiState, start_communicator},
     completions, config_tui,
-    config::{EngineConfig, ExternalProviderKind, SecretStore, resolve_engine_home},
+    config::{EngineConfig, ExternalProviderKind, LogLevel, SecretStore, resolve_engine_home},
     hardware::HardwareProfile,
-    live_ui, model_package,
+    live_ui, logging, model_package,
     runtime::{self, ExternalProviderClient, ModelSupervisor},
     security, setup,
 };
@@ -74,6 +74,17 @@ enum Commands {
         /// Stream plain live event lines instead of the interactive scrollable terminal UI.
         #[arg(long)]
         no_tui: bool,
+    },
+    /// View or configure the 5-level runtime log system (error, warn, info, debug, trace).
+    Log {
+        #[command(subcommand)]
+        action: Option<LogCommands>,
+        /// Number of recent lines to display (`aieco log` default).
+        #[arg(long, default_value_t = 50)]
+        lines: usize,
+        /// Follow newly written log lines live.
+        #[arg(short, long)]
+        follow: bool,
     },
     /// Build the pinned patched C++ runtime used by Unlimited OCR 2.
     BuildOcrRuntime {
@@ -217,15 +228,36 @@ enum ExternalCommands {
     },
 }
 
+#[derive(Subcommand)]
+enum LogCommands {
+    /// Print recent readable timestamped log lines.
+    Tail {
+        #[arg(long, default_value_t = 50)]
+        lines: usize,
+        #[arg(short, long)]
+        follow: bool,
+    },
+    /// Set active log level: 1=error, 2=warn, 3=info, 4=debug, 5=trace.
+    Level {
+        /// Level (1..5 or error|warn|info|debug|trace).
+        value: String,
+    },
+    /// Enable runtime logging (log.enabled = true).
+    Enable,
+    /// Disable runtime logging (log.enabled = false; log code stays unloaded).
+    Disable,
+    /// Show log status, file path, and all 5 supported levels.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Truncate/remove persisted log files.
+    Clear,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     security::enforce_master_runtime_identity()?;
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "aiecosystem=info".into()),
-        )
-        .init();
 
     let cli = Cli::parse();
     let command = cli.command.unwrap_or(Commands::Serve {
@@ -308,6 +340,13 @@ async fn main() -> Result<()> {
         Commands::Ls { json } => return live_ui::run_ls(&home, &config, *json).await,
         Commands::Ps { watch, json } => return live_ui::run_ps(&config, *watch, *json).await,
         Commands::Debug { no_tui } => return live_ui::run_debug(&config, *no_tui).await,
+        Commands::Log {
+            action,
+            lines,
+            follow,
+        } => {
+            return run_log_command(&home, &config_path, action.as_ref(), *lines, *follow).await;
+        }
         Commands::Config => return config_tui::run_config_tui(&config_path),
         Commands::Enable { key: None } | Commands::Disable { key: None } => {
             return config_tui::run_config_tui(&config_path);
@@ -456,6 +495,7 @@ async fn main() -> Result<()> {
         Commands::Ls { .. }
         | Commands::Ps { .. }
         | Commands::Debug { .. }
+        | Commands::Log { .. }
         | Commands::Config
         | Commands::Enable { .. }
         | Commands::Disable { .. }
@@ -514,6 +554,7 @@ async fn main() -> Result<()> {
                     "single_model_mode": config.single_model_mode,
                     "runtime": supervisor.status(),
                     "brain": config.brain,
+                    "log": config.log,
                     "api": {
                         "enabled": config.api.enabled,
                         "openai_enabled": config.api.openai_enabled,
@@ -549,6 +590,9 @@ async fn main() -> Result<()> {
                 forward_args.push("--no-model-boot".to_string());
             }
             try_exec_sibling_binary(target_bin, &forward_args);
+            if let Some(logger) = logging::init_process_logging(&config.log, true)? {
+                supervisor.set_logger(Some(logger));
+            }
 
             if !config.api.enabled {
                 tracing::info!(
@@ -742,6 +786,177 @@ fn try_exec_sibling_binary(bin_name: &str, args: &[String]) {
         let err = std::process::Command::new(&sibling).args(args).exec();
         tracing::warn!("Failed to exec {}: {err}", sibling.display());
     }
+}
+
+async fn run_log_command(
+    home: &Path,
+    config_path: &Path,
+    action: Option<&LogCommands>,
+    default_lines: usize,
+    default_follow: bool,
+) -> Result<()> {
+    match action {
+        Some(LogCommands::Enable) => {
+            let mut raw = EngineConfig::load_or_init(config_path)?;
+            raw.log.enabled = true;
+            raw.save(config_path)?;
+            println!(
+                "Enabled runtime logging in {} (level={} [L{}]). Restart or reload daemon to apply live.",
+                config_path.display(),
+                raw.log.level,
+                raw.log.level.level_num()
+            );
+            Ok(())
+        }
+        Some(LogCommands::Disable) => {
+            let mut raw = EngineConfig::load_or_init(config_path)?;
+            raw.log.enabled = false;
+            raw.save(config_path)?;
+            println!(
+                "Disabled runtime logging in {} (log subsystem stays unloaded when disabled).",
+                config_path.display()
+            );
+            Ok(())
+        }
+        Some(LogCommands::Level { value }) => {
+            let Some(level) = LogLevel::parse(value) else {
+                anyhow::bail!(
+                    "Invalid log level '{value}'. Expected 1..=5 or error|warn|info|debug|trace"
+                );
+            };
+            let mut raw = EngineConfig::load_or_init(config_path)?;
+            raw.log.level = level;
+            raw.save(config_path)?;
+            println!(
+                "Set log.level = {} (L{}: {}) in {}.",
+                level,
+                level.level_num(),
+                level.description(),
+                config_path.display()
+            );
+            Ok(())
+        }
+        Some(LogCommands::Clear) => {
+            let mut cfg = EngineConfig::load_existing_or_default(config_path)?;
+            cfg.resolve_paths(home);
+            logging::clear_logs(&cfg.log)?;
+            println!("Cleared runtime log files in {}", cfg.log.dir.display());
+            Ok(())
+        }
+        Some(LogCommands::Status { json }) => {
+            let mut cfg = EngineConfig::load_existing_or_default(config_path)?;
+            cfg.resolve_paths(home);
+            let path = cfg.log.log_file_path();
+            let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if *json {
+                let levels: Vec<serde_json::Value> = LogLevel::ALL
+                    .iter()
+                    .map(|l| {
+                        serde_json::json!({
+                            "num": l.level_num(),
+                            "name": l.as_str(),
+                            "description": l.description(),
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "enabled": cfg.log.enabled,
+                        "level": cfg.log.level,
+                        "level_num": cfg.log.level.level_num(),
+                        "console": cfg.log.console,
+                        "dir": cfg.log.dir,
+                        "file": path,
+                        "exists": path.is_file(),
+                        "size_bytes": size_bytes,
+                        "max_size_mib": cfg.log.max_size_mib,
+                        "max_files": cfg.log.max_files,
+                        "levels": levels,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Log enabled: {} (if false, log subsystem is not loaded)\nActive level: {} (L{} — {})\nLog file: {} ({} bytes)\nConsole mirror: {}\n\nAvailable 5 levels:",
+                    cfg.log.enabled,
+                    cfg.log.level,
+                    cfg.log.level.level_num(),
+                    cfg.log.level.description(),
+                    path.display(),
+                    size_bytes,
+                    cfg.log.console,
+                );
+                for lvl in LogLevel::ALL {
+                    let marker = if lvl == cfg.log.level { "*" } else { " " };
+                    println!("  {marker} L{} {:<5} - {}", lvl.level_num(), lvl, lvl.description());
+                }
+            }
+            Ok(())
+        }
+        Some(LogCommands::Tail { lines, follow }) => {
+            tail_log_file(home, config_path, *lines, *follow).await
+        }
+        None => tail_log_file(home, config_path, default_lines, default_follow).await,
+    }
+}
+
+async fn tail_log_file(
+    home: &Path,
+    config_path: &Path,
+    max_lines: usize,
+    follow: bool,
+) -> Result<()> {
+    let mut cfg = EngineConfig::load_existing_or_default(config_path)?;
+    cfg.resolve_paths(home);
+    let path = cfg.log.log_file_path();
+    let lines = logging::read_recent_logs(&cfg.log, max_lines)?;
+    if lines.is_empty() && !follow {
+        if !cfg.log.enabled {
+            println!("Logging is currently disabled (log.enabled = false). Enable via `aieco log enable`.");
+        } else {
+            println!("No log entries recorded yet at {}.", path.display());
+        }
+        return Ok(());
+    }
+    for line in &lines {
+        println!("{line}");
+    }
+    if !follow {
+        return Ok(());
+    }
+    use std::io::{Read, Seek, SeekFrom};
+    println!("--- Following {} (Ctrl-C to stop) ---", path.display());
+    let mut pos = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let mut carry = String::new();
+    loop {
+        tokio::select! {
+            _ = shutdown_signal() => break,
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                if len < pos {
+                    // Rotated or truncated.
+                    pos = 0;
+                    carry.clear();
+                }
+                if len > pos
+                    && let Ok(mut file) = std::fs::File::open(&path)
+                    && file.seek(SeekFrom::Start(pos)).is_ok()
+                {
+                    let mut buf = String::new();
+                    if file.read_to_string(&mut buf).is_ok() && !buf.is_empty() {
+                        pos += buf.len() as u64;
+                        carry.push_str(&buf);
+                        while let Some(idx) = carry.find('\n') {
+                            let line = carry[..idx].trim_end_matches('\r');
+                            println!("{line}");
+                            carry.drain(..=idx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn shutdown_signal() {

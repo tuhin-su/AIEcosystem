@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from .types import AIEcosystemError, ModelInfo, SoulMemoryEntry, SoulSnapshot
+from .types import AIEcosystemError, LogSnapshot, ModelInfo, SoulMemoryEntry, SoulSnapshot
 
 try:
     import tomllib  # Python 3.11+
@@ -293,6 +293,9 @@ class BrainConfigManager:
         if key.startswith("api."):
             sub = key.split(".", 1)[1]
             return bool(cfg.get("api", {}).get(sub, True))
+        if key.startswith("log."):
+            sub = key.split(".", 1)[1]
+            return bool(cfg.get("log", {}).get(sub, True))
         if key.startswith("model:"):
             mid = key.split(":", 1)[1].strip()
             if mid in (cfg.get("disabled_models") or []):
@@ -311,6 +314,9 @@ class BrainConfigManager:
         elif key.startswith("api."):
             sub = key.split(".", 1)[1]
             cfg.setdefault("api", {})[sub] = bool(value)
+        elif key.startswith("log."):
+            sub = key.split(".", 1)[1]
+            cfg.setdefault("log", {})[sub] = bool(value)
         elif key.startswith("model:"):
             mid = key.split(":", 1)[1].strip()
             disabled = list(cfg.get("disabled_models") or [])
@@ -756,4 +762,90 @@ class SoulManager:
 
     def forget_all(self) -> None:
         """Clear all stored episodic memories while preserving SOUL.md."""
+        self._clear_fn()
+
+
+_VALID_LOG_LEVELS: dict[str | int, str] = {
+    1: "error",
+    "1": "error",
+    "l1": "error",
+    "err": "error",
+    "error": "error",
+    2: "warn",
+    "2": "warn",
+    "l2": "warn",
+    "warn": "warn",
+    "warning": "warn",
+    3: "info",
+    "3": "info",
+    "l3": "info",
+    "info": "info",
+    4: "debug",
+    "4": "debug",
+    "l4": "debug",
+    "debug": "debug",
+    5: "trace",
+    "5": "trace",
+    "l5": "trace",
+    "trace": "trace",
+}
+
+
+def normalize_log_level(level: int | str) -> str:
+    key: int | str = level.strip().lower() if isinstance(level, str) else level
+    if key in _VALID_LOG_LEVELS and not isinstance(key, bool):
+        return _VALID_LOG_LEVELS[key]
+    raise AIEcosystemError(
+        f"Invalid log level {level!r}; expected 1..5 or error|warn|info|debug|trace"
+    )
+
+
+class LogManager:
+    """Manage 5-level runtime logging (error..trace) and readable flow log inspection."""
+
+    def __init__(
+        self,
+        *,
+        get_fn: Any,
+        config_fn: Any,
+        clear_fn: Any,
+    ) -> None:
+        self._get_fn = get_fn
+        self._config_fn = config_fn
+        self._clear_fn = clear_fn
+
+    def get(self, lines: int = 100) -> LogSnapshot:
+        """Fetch log config, loaded state, 5-level catalog, and latest readable lines."""
+        return LogSnapshot.from_dict(self._get_fn(int(lines)))
+
+    def tail(self, lines: int = 50) -> list[str]:
+        """Return recent timestamped log lines."""
+        return self.get(lines=lines).lines
+
+    def set_level(self, level: int | str, *, persist: bool = True) -> LogSnapshot:
+        """Set log level (1..5 or error|warn|info|debug|trace) cleanly."""
+        norm = normalize_log_level(level)
+        return LogSnapshot.from_dict(self._config_fn({"level": norm, "persist": bool(persist)}))
+
+    def enable(
+        self,
+        *,
+        level: int | str | None = None,
+        console: bool | None = None,
+        persist: bool = True,
+    ) -> LogSnapshot:
+        """Enable and load the runtime log subsystem."""
+        payload: dict[str, Any] = {"enabled": True, "persist": bool(persist)}
+        if level is not None:
+            payload["level"] = normalize_log_level(level)
+        if console is not None:
+            payload["console"] = bool(console)
+        return LogSnapshot.from_dict(self._config_fn(payload))
+
+    def disable(self, *, persist: bool = True) -> LogSnapshot:
+        """Disable and unload the runtime log subsystem."""
+        return LogSnapshot.from_dict(self._config_fn({"enabled": False, "persist": bool(persist)}))
+
+    def clear(self) -> None:
+        """Clear persisted log files."""
         self._clear_fn()

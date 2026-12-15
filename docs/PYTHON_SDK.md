@@ -553,6 +553,27 @@ with Brain(auto_start=True) as brain:
     brain.soul.forget_all()
 ```
 
+### Recipe G: 5-Level Readable Runtime Logs (`brain.logs` / `aieco log`)
+
+Enable or disable runtime logging completely (when `log.enabled = false`, no logger, file writer, or subscriber is loaded), choose from **5 levels** (`1=error`, `2=warn`, `3=info`, `4=debug`, `5=trace`), and inspect timestamped request-to-model chains (`request -> model_a -> model_b -> response`):
+
+```python
+from aiecosystem import Brain
+
+with Brain(auto_start=True) as brain:
+    # Switch between 5 levels (1..5 or error|warn|info|debug|trace)
+    snap = brain.logs.set_level("debug")   # or 4
+    print(snap.enabled, snap.loaded, snap.level, snap.file)
+
+    # Tail readable timestamped request -> model -> model lines
+    for line in brain.logs.tail(lines=20):
+        print(line)
+
+    # Completely disable & unload the log system at runtime (or set log.enabled=false)
+    brain.logs.disable()
+    brain.logs.clear()
+```
+
 ---
 
 ## 7. Troubleshooting

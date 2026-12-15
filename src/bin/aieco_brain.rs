@@ -1,5 +1,6 @@
 use aiecosystem::config::{EngineConfig, resolve_engine_home};
 use aiecosystem::hardware::HardwareProfile;
+use aiecosystem::logging;
 use aiecosystem::runtime::{
     EmbeddingOptions, ImageGenerationOptions, ModelSupervisor, OnnxTaskOptions, OpenAiChatResponse,
 };
@@ -29,12 +30,6 @@ struct BrainCli {
 #[tokio::main]
 async fn main() -> Result<()> {
     security::enforce_master_runtime_identity()?;
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "aiecosystem=info".into()),
-        )
-        .init();
 
     let cli = BrainCli::parse();
     let home = resolve_engine_home(cli.home.as_deref());
@@ -45,6 +40,7 @@ async fn main() -> Result<()> {
     };
     let mut config = EngineConfig::load_or_init(&config_path)?;
     config.resolve_paths(&home);
+    let _ = logging::init_process_logging(&config.log, true)?;
     if !config.brain.enabled {
         tracing::warn!("brain.enabled is false in {}; aieco-brain exiting cleanly.", config_path.display());
         return Ok(());
@@ -198,6 +194,21 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
             Ok(()) => json!({"ok": true, "cleared": true, "memories": sup.soul_memories()}),
             Err(err) => json!({"ok": false, "error": err.to_string()}),
         },
+        "logs_get" => {
+            let max_lines = req.get("lines").and_then(Value::as_u64).unwrap_or(100) as usize;
+            match sup.log_snapshot_json(max_lines) {
+                Ok(logs) => json!({"ok": true, "logs": logs}),
+                Err(err) => json!({"ok": false, "error": err.to_string()}),
+            }
+        }
+        "logs_config" => match sup.update_log_settings(cfg_path, &req) {
+            Ok(logs) => json!({"ok": true, "logs": logs}),
+            Err(err) => json!({"ok": false, "error": err.to_string()}),
+        },
+        "logs_clear" => match sup.clear_logs() {
+            Ok(()) => json!({"ok": true, "cleared": true}),
+            Err(err) => json!({"ok": false, "error": err.to_string()}),
+        },
         "reload" => match sup.reload_brain_config(cfg_path) {
             Ok(brain) => json!({"ok": true, "brain": brain}),
             Err(err) => json!({"ok": false, "error": err.to_string()}),
@@ -224,6 +235,7 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
             if let Some(obj) = payload.as_object_mut() {
                 obj.remove("action");
                 obj.insert("model".to_string(), json!(model_id));
+                obj.insert("_aieco_source".to_string(), json!("IPC chat"));
             }
             sup.normalize_chat_controls(&model, &mut payload);
             match sup.openai_chat_completions(&model_id, payload).await {
@@ -276,7 +288,9 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty()),
             };
-            match sup.embed_texts(&model_id, &inputs, &emb_opts).await {
+            match sup
+                .embed_texts_with_flow(&model_id, &inputs, &emb_opts, "IPC embed", None)
+                .await {
                 Ok(res) => json!({"ok": true, "response": res}),
                 Err(err) => json!({"ok": false, "error": err.to_string()}),
             }
@@ -384,7 +398,17 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
                 });
             let out_dir = sup.root_dir.join("data/generated");
             match sup
-                .generate_image(&model_id, prompt, enhance, width, height, &out_dir, &opts)
+                .generate_image_with_flow(
+                    &model_id,
+                    prompt,
+                    enhance,
+                    width,
+                    height,
+                    &out_dir,
+                    &opts,
+                    "IPC generate_image",
+                    None,
+                )
                 .await
             {
                 Ok(res) => json!({
@@ -413,7 +437,16 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
             let tile_size = req.get("tile_size").and_then(Value::as_u64).unwrap_or(256) as u32;
             let out_dir = sup.root_dir.join("data/upscaled");
             match sup
-                .upscale_image(&model_id, image_b64, target_8k, repeats, tile_size, &out_dir)
+                .upscale_image_with_flow(
+                    &model_id,
+                    image_b64,
+                    target_8k,
+                    repeats,
+                    tile_size,
+                    &out_dir,
+                    "IPC upscale",
+                    None,
+                )
                 .await
             {
                 Ok(res) => json!({
@@ -479,8 +512,21 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
                     .and_then(Value::as_u64)
                     .map(|v| v as u32),
             };
+            let src = if act == "segment" {
+                "IPC segment"
+            } else {
+                "IPC features"
+            };
             match sup
-                .run_onnx_task(&model_id, task, "image/png", image_b64, &onnx_opts)
+                .run_onnx_task_with_flow(
+                    &model_id,
+                    task,
+                    "image/png",
+                    image_b64,
+                    &onnx_opts,
+                    src,
+                    None,
+                )
                 .await
             {
                 Ok(res) => json!({"ok": true, "response": res}),

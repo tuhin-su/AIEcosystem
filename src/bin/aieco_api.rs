@@ -1,6 +1,7 @@
 use aiecosystem::communicator::{ApiServer, ApiState};
 use aiecosystem::config::{EngineConfig, resolve_engine_home};
 use aiecosystem::hardware::HardwareProfile;
+use aiecosystem::logging;
 use aiecosystem::runtime::ModelSupervisor;
 use aiecosystem::security;
 use anyhow::Result;
@@ -25,12 +26,6 @@ struct ApiCli {
 #[tokio::main]
 async fn main() -> Result<()> {
     security::enforce_master_runtime_identity()?;
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "aiecosystem=info".into()),
-        )
-        .init();
 
     let cli = ApiCli::parse();
     let home = resolve_engine_home(cli.home.as_deref());
@@ -41,6 +36,7 @@ async fn main() -> Result<()> {
     };
     let mut config = EngineConfig::load_or_init(&config_path)?;
     config.resolve_paths(&home);
+    let _ = logging::init_process_logging(&config.log, true)?;
     if !config.api.enabled {
         tracing::warn!("api.enabled is false in {}; aieco-api exiting cleanly.", config_path.display());
         return Ok(());

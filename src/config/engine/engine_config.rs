@@ -1,4 +1,4 @@
-use super::{ApiConfig, BrainModulesConfig};
+use super::{ApiConfig, BrainModulesConfig, LogConfig};
 use crate::config::{ExternalProviderConfig, ModelConfigOverride};
 use anyhow::{Context, Result, bail};
 use rand::RngCore;
@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 pub struct EngineConfig {
     pub brain: BrainModulesConfig,
     pub api: ApiConfig,
+    pub log: LogConfig,
     pub data_dir: PathBuf,
     pub manifest_path: PathBuf,
     pub hardware_profile_path: PathBuf,
@@ -43,6 +44,7 @@ impl Default for EngineConfig {
         Self {
             brain: BrainModulesConfig::default(),
             api: ApiConfig::default(),
+            log: LogConfig::default(),
             data_dir: PathBuf::from("data"),
             manifest_path: PathBuf::from("models/manifest.toml"),
             hardware_profile_path: PathBuf::from("config/hardware_profile.toml"),
@@ -103,6 +105,7 @@ impl EngineConfig {
         self.hardware_profile_path = resolve_under(home, &self.hardware_profile_path);
         self.secrets_file = resolve_under(home, &self.secrets_file);
         self.soul_path = resolve_under(home, &self.soul_path);
+        self.log.dir = resolve_under(home, &self.log.dir);
         self.api.token_file = resolve_under(home, &self.api.token_file);
     }
 
@@ -116,6 +119,9 @@ impl EngineConfig {
         }
         if let Some(parent) = self.secrets_file.parent() {
             fs::create_dir_all(parent)?;
+        }
+        if self.log.enabled {
+            fs::create_dir_all(&self.log.dir)?;
         }
         Ok(())
     }

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 pub fn generate_bash_completion() -> String {
     let mut keys: Vec<&str> = CONFIG_BOOL_KEYS.iter().map(|(k, _)| *k).collect();
-    keys.extend(["all", "brain.all", "api.all"]);
+    keys.extend(["all", "brain.all", "api.all", "log.all"]);
     let keys_joined = keys.join(" ");
 
     format!(
@@ -14,7 +14,7 @@ pub fn generate_bash_completion() -> String {
     cur="${{COMP_WORDS[COMP_CWORD]}}"
     prev="${{COMP_WORDS[COMP_CWORD-1]}}"
 
-    local subcommands="serve status ls ps debug config enable disable external export-model import-model set-primary completions build-ocr-runtime prepare-onnx-runtime prepare-install write-service-unit"
+    local subcommands="serve status ls ps debug log config enable disable external export-model import-model set-primary completions build-ocr-runtime prepare-onnx-runtime prepare-install write-service-unit"
     local top_flags="--home --config --hardware-update --register --help --version"
     local config_keys="{keys_joined}"
     local ext_providers="nvidia openrouter anthropic google openai groq together deepseek mistral custom"
@@ -60,6 +60,16 @@ pub fn generate_bash_completion() -> String {
             COMPREPLY=( $(compgen -W "bash zsh install" -- "$cur") )
             return 0
             ;;
+        log)
+            COMPREPLY=( $(compgen -W "tail level enable disable status clear" -- "$cur") )
+            return 0
+            ;;
+        level)
+            if [[ "${{COMP_WORDS[1]}}" == "log" ]]; then
+                COMPREPLY=( $(compgen -W "1 2 3 4 5 error warn info debug trace" -- "$cur") )
+                return 0
+            fi
+            ;;
         export-model|set-primary)
             local models
             models="$(aieco ls --json 2>/dev/null | sed -n 's/.*"id": *"\([^"]*\)".*/\1/p' | tr '\n' ' ')"
@@ -86,7 +96,7 @@ complete -F _aieco_completions aieco
 
 pub fn generate_zsh_completion() -> String {
     let mut keys: Vec<&str> = CONFIG_BOOL_KEYS.iter().map(|(k, _)| *k).collect();
-    keys.extend(["all", "brain.all", "api.all"]);
+    keys.extend(["all", "brain.all", "api.all", "log.all"]);
     let keys_joined = keys.join(" ");
 
     format!(
@@ -100,6 +110,7 @@ _aieco() {{
         'ls:Live inventory of configured models'
         'ps:Live view of running models and GPU/RAM usage'
         'debug:Live debug event stream'
+        'log:View or configure the 5-level runtime log system'
         'config:Interactive TUI to enable/disable config flags'
         'enable:Enable a config flag or all flags'
         'disable:Disable a config flag or all flags'
@@ -133,6 +144,14 @@ _aieco() {{
             ;;
         completions)
             compadd bash zsh install
+            return
+            ;;
+        log)
+            if (( CURRENT == 3 )); then
+                compadd tail level enable disable status clear
+            elif [[ "$words[3]" == "level" ]]; then
+                compadd 1 2 3 4 5 error warn info debug trace
+            fi
             return
             ;;
         import-model)

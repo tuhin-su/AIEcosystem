@@ -18,6 +18,15 @@
     "http_bind": "127.0.0.1:7878",
     "token_file": "data/api-token"
   },
+  "log": {
+    "enabled": true,
+    "level": "info",
+    "dir": "data/logs",
+    "file_name": "aieco.log",
+    "console": true,
+    "max_size_mib": 32,
+    "max_files": 5
+  },
   "data_dir": "data",
   "manifest_path": "models/manifest.toml",
   "hardware_profile_path": "config/hardware_profile.toml",

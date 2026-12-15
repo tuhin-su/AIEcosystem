@@ -21,6 +21,8 @@ pub const CONFIG_BOOL_KEYS: &[(&str, &str)] = &[
     ("api.enabled", "Master switch for HTTP API server"),
     ("api.openai_enabled", "OpenAI-compatible /v1/* endpoints"),
     ("api.ollama_enabled", "Ollama-compatible /api/* endpoints"),
+    ("log.enabled", "Enable 5-level file & console logging (not loaded when false)"),
+    ("log.console", "Mirror log lines to stderr in server processes"),
     ("single_model_mode", "Restrict runtime to primary model only"),
     ("always_load_when_idle", "Keep primary model loaded when idle"),
     ("disable_thinking", "Suppress <think> blocks by default"),
@@ -44,6 +46,8 @@ pub fn get_config_flag(cfg: &EngineConfig, key: &str) -> Option<bool> {
         "api.enabled" => Some(cfg.api.enabled),
         "api.openai_enabled" => Some(cfg.api.openai_enabled),
         "api.ollama_enabled" => Some(cfg.api.ollama_enabled),
+        "log.enabled" => Some(cfg.log.enabled),
+        "log.console" => Some(cfg.log.console),
         "single_model_mode" => Some(cfg.single_model_mode),
         "always_load_when_idle" => Some(cfg.always_load_when_idle.unwrap_or(false)),
         "disable_thinking" => Some(cfg.disable_thinking.unwrap_or(false)),
@@ -82,6 +86,14 @@ pub fn set_config_flag(cfg: &mut EngineConfig, key: &str, value: bool) -> Result
         "api.all" => {
             for (k, _) in CONFIG_BOOL_KEYS {
                 if k.starts_with("api.") {
+                    set_single_flag(cfg, k, value)?;
+                    changed.push(format!("{k}={value}"));
+                }
+            }
+        }
+        "log.all" => {
+            for (k, _) in CONFIG_BOOL_KEYS {
+                if k.starts_with("log.") {
                     set_single_flag(cfg, k, value)?;
                     changed.push(format!("{k}={value}"));
                 }
@@ -132,6 +144,8 @@ fn set_single_flag(cfg: &mut EngineConfig, key: &str, value: bool) -> Result<()>
         "api.enabled" => cfg.api.enabled = value,
         "api.openai_enabled" => cfg.api.openai_enabled = value,
         "api.ollama_enabled" => cfg.api.ollama_enabled = value,
+        "log.enabled" => cfg.log.enabled = value,
+        "log.console" => cfg.log.console = value,
         "single_model_mode" => cfg.single_model_mode = value,
         "always_load_when_idle" => cfg.always_load_when_idle = Some(value),
         "disable_thinking" => cfg.disable_thinking = Some(value),

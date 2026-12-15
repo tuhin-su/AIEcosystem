@@ -4,6 +4,7 @@ pub mod config;
 pub mod config_tui;
 pub mod hardware;
 pub mod live_ui;
+pub mod logging;
 pub mod model_package;
 pub mod onnx;
 pub mod runtime;

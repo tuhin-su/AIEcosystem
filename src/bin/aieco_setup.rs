@@ -1,4 +1,5 @@
 use aiecosystem::config::{EngineConfig, resolve_engine_home};
+use aiecosystem::logging;
 use aiecosystem::security;
 use aiecosystem::setup;
 use anyhow::Result;
@@ -75,15 +76,18 @@ fn backend_enabled_in_config(home: &Path, config_arg: Option<&Path>, backend: &s
 #[tokio::main]
 async fn main() -> Result<()> {
     security::enforce_master_runtime_identity()?;
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "aiecosystem=info".into()),
-        )
-        .init();
 
     let cli = SetupCli::parse();
     let home = resolve_engine_home(cli.home.as_deref());
+    let cfg_path = match cli.config.as_deref() {
+        Some(path) if path.is_absolute() => path.to_path_buf(),
+        Some(path) => home.join(path),
+        None => home.join("config/config.json"),
+    };
+    if let Ok(mut cfg) = EngineConfig::load_existing_or_default(&cfg_path) {
+        cfg.resolve_paths(&home);
+        let _ = logging::init_process_logging(&cfg.log, true);
+    }
     match cli.command {
         SetupCommands::BuildOcrRuntime { output, if_needed } => {
             if if_needed && !backend_enabled_in_config(&home, cli.config.as_deref(), "llama_ocr2")? {

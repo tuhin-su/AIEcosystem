@@ -101,6 +101,13 @@ class _UnixMockServer:
         self.requests: list[dict] = []
         self.soul_md = "# Test Soul\nUnified test identity."
         self.soul_memories: list[dict[str, str]] = []
+        self.log_enabled = True
+        self.log_level = "info"
+        self.log_lines = [
+            "2026-12-15 16:10:01.102 [INFO ] flow       | REQ#0001 request -> primary_chat",
+            "2026-12-15 16:10:02.310 [INFO ] route      | REQ#0001 primary_chat -> flux_3_klein (pass: prompt)",
+            "2026-12-15 16:10:04.115 [INFO ] flow       | REQ#0001 DONE request -> primary_chat -> flux_3_klein -> response (3.01s)",
+        ]
         self._stop = False
         self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._srv.bind(str(sock_path))
@@ -177,6 +184,47 @@ class _UnixMockServer:
                 elif action == "soul_clear":
                     self.soul_memories.clear()
                     resp = {"ok": True, "cleared": True, "memories": []}
+                elif action == "logs_get":
+                    lvl_map = {"error": 1, "warn": 2, "info": 3, "debug": 4, "trace": 5}
+                    resp = {
+                        "ok": True,
+                        "logs": {
+                            "enabled": self.log_enabled,
+                            "loaded": self.log_enabled,
+                            "level": self.log_level,
+                            "level_num": lvl_map.get(self.log_level, 3),
+                            "console": True,
+                            "dir": str(self.sock_path.parent / "logs"),
+                            "file": str(self.sock_path.parent / "logs/aieco.log"),
+                            "exists": self.log_enabled,
+                            "size_bytes": 128 if self.log_enabled else 0,
+                            "lines": list(self.log_lines) if self.log_enabled else [],
+                        },
+                    }
+                elif action == "logs_config":
+                    if "enabled" in req:
+                        self.log_enabled = bool(req["enabled"])
+                    if "level" in req:
+                        self.log_level = str(req["level"])
+                    lvl_map = {"error": 1, "warn": 2, "info": 3, "debug": 4, "trace": 5}
+                    resp = {
+                        "ok": True,
+                        "logs": {
+                            "enabled": self.log_enabled,
+                            "loaded": self.log_enabled,
+                            "level": self.log_level,
+                            "level_num": lvl_map.get(self.log_level, 3),
+                            "console": True,
+                            "dir": str(self.sock_path.parent / "logs"),
+                            "file": str(self.sock_path.parent / "logs/aieco.log"),
+                            "exists": self.log_enabled,
+                            "size_bytes": 128 if self.log_enabled else 0,
+                            "lines": list(self.log_lines) if self.log_enabled else [],
+                        },
+                    }
+                elif action == "logs_clear":
+                    self.log_lines.clear()
+                    resp = {"ok": True, "cleared": True}
                 elif action == "chat":
                     p = req.get("payload") or {}
                     model = p.get("model") or req.get("model") or "primary_chat"
@@ -846,6 +894,123 @@ class TestPythonSdk(unittest.TestCase):
                 self.assertEqual(mems[0].kind, "fact")
                 client.soul.forget_all()
                 self.assertEqual(client.soul.memories(), [])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_five_level_log_system_and_readable_flow_logs(self) -> None:
+        from aiecosystem import APIClient, LogSnapshot
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _make_fake_home(home)
+            sock_path = home / "data/brain.sock"
+            srv = _UnixMockServer(sock_path)
+            try:
+                brain = Brain(home=home)
+                snap = brain.logs.get()
+                self.assertIsInstance(snap, LogSnapshot)
+                self.assertTrue(snap.enabled)
+                self.assertTrue(snap.loaded)
+                self.assertEqual(snap.level_num, 3)
+                self.assertTrue(any("primary_chat -> flux_3_klein" in l for l in brain.logs.tail()))
+
+                lvl5 = brain.logs.set_level(5)
+                self.assertEqual(lvl5.level, "trace")
+                self.assertEqual(lvl5.level_num, 5)
+
+                disabled = brain.logs.disable()
+                self.assertFalse(disabled.enabled)
+                self.assertFalse(disabled.loaded)
+                self.assertEqual(disabled.lines, [])
+
+                reenabled = brain.logs.enable(level="debug")
+                self.assertTrue(reenabled.enabled)
+                self.assertEqual(reenabled.level, "debug")
+                self.assertEqual(reenabled.level_num, 4)
+
+                brain.logs.clear()
+                self.assertEqual(brain.logs.tail(), [])
+
+                # Config flag helpers also handle log.enabled
+                brain.config.disable("log.enabled")
+                self.assertFalse(brain.config.get_flag("log.enabled"))
+                brain.config.enable("log.enabled")
+                self.assertTrue(brain.config.get_flag("log.enabled"))
+            finally:
+                srv.close()
+
+        log_state = {"enabled": True, "level": "info", "lines": ["2026-12-15 [INFO ] flow | REQ#0001 request -> primary"]}
+
+        class LogApiHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_args) -> None:
+                return
+
+            def _send(self, payload: dict) -> None:
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                if self.path.startswith("/v1/logs"):
+                    lvl_map = {"error": 1, "warn": 2, "info": 3, "debug": 4, "trace": 5}
+                    self._send({
+                        "enabled": log_state["enabled"],
+                        "loaded": log_state["enabled"],
+                        "level": log_state["level"],
+                        "level_num": lvl_map.get(log_state["level"], 3),
+                        "console": True,
+                        "dir": "data/logs",
+                        "file": "data/logs/aieco.log",
+                        "exists": True,
+                        "size_bytes": 64,
+                        "lines": list(log_state["lines"]) if log_state["enabled"] else [],
+                    })
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                if self.path == "/v1/logs/config":
+                    if "enabled" in req:
+                        log_state["enabled"] = bool(req["enabled"])
+                    if "level" in req:
+                        log_state["level"] = str(req["level"])
+                    lvl_map = {"error": 1, "warn": 2, "info": 3, "debug": 4, "trace": 5}
+                    self._send({
+                        "enabled": log_state["enabled"],
+                        "loaded": log_state["enabled"],
+                        "level": log_state["level"],
+                        "level_num": lvl_map.get(log_state["level"], 3),
+                        "console": True,
+                        "dir": "data/logs",
+                        "file": "data/logs/aieco.log",
+                        "exists": True,
+                        "size_bytes": 64,
+                        "lines": list(log_state["lines"]) if log_state["enabled"] else [],
+                    })
+
+            def do_DELETE(self) -> None:
+                if self.path == "/v1/logs":
+                    log_state["lines"].clear()
+                    self._send({"cleared": True})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _make_fake_home(home)
+            httpd = HTTPServer(("127.0.0.1", 0), LogApiHandler)
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                port = httpd.server_address[1]
+                client = APIClient(base_url=f"http://127.0.0.1:{port}", token="tok", home=home)
+                snap = client.logs.set_level(4)
+                self.assertEqual(snap.level, "debug")
+                self.assertEqual(snap.level_num, 4)
+                self.assertFalse(client.logs.disable().loaded)
+                client.logs.clear()
+                self.assertEqual(client.logs.tail(), [])
             finally:
                 httpd.shutdown()
                 httpd.server_close()

@@ -1,11 +1,12 @@
 use crate::config::{
-    BrainModulesConfig, EngineConfig, ExternalProviderConfig, ExternalProviderKind, ModelProfile,
-    SecretStore,
+    BrainModulesConfig, EngineConfig, ExternalProviderConfig, ExternalProviderKind, LogConfig,
+    LogLevel, ModelProfile, SecretStore,
 };
 use crate::hardware::{
     GamingStatus, HardwareProfile, check_gaming_and_power_with_vram, current_free_vram_mib,
     query_gpu_compute_vram_by_pid, query_live_gpu_telemetry,
 };
+use crate::logging::{AiecoLogger, FlowTrace, sanitize_single_line};
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use reqwest::Client;
@@ -275,6 +276,8 @@ pub struct ModelSupervisor {
     pub hardware: HardwareProfile,
     pub single_model_mode: bool,
     brain_config: std::sync::RwLock<BrainModulesConfig>,
+    log_config: std::sync::RwLock<LogConfig>,
+    logger: std::sync::RwLock<Option<Arc<AiecoLogger>>>,
     soul_path: std::sync::RwLock<PathBuf>,
     soul_memory_path: PathBuf,
     secrets_file: PathBuf,
@@ -565,6 +568,8 @@ pub struct DelegationArtifact {
 #[derive(Debug, Default)]
 struct DelegationExchangeState {
     last_text: Option<String>,
+    last_text_model: Option<String>,
+    last_image_model: Option<String>,
     last_image_path: Option<PathBuf>,
     last_image_mime: Option<String>,
     last_image_base64: Option<String>,
@@ -582,6 +587,7 @@ impl DelegationExchangeState {
         b64: String,
         attach_to_caller: bool,
     ) {
+        self.last_image_model = Some(model_id.to_string());
         self.last_image_path = Some(path.clone());
         self.last_image_mime = Some(mime.to_string());
         self.last_image_base64 = Some(b64.clone());
@@ -593,6 +599,53 @@ impl DelegationExchangeState {
             kind: kind.to_string(),
             path: path.display().to_string(),
         });
+    }
+}
+
+fn format_delegation_pass_summary(
+    req: &InternalDelegationRequest,
+    exchange: &DelegationExchangeState,
+) -> String {
+    let mut notes = Vec::new();
+    if let Some(p) = req.prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if p.contains("$prev") || p.contains("{prev}") {
+            let from = exchange.last_text_model.as_deref().unwrap_or("prev");
+            notes.push(format!("text=$prev(from {from})"));
+        } else {
+            notes.push(format!("prompt=\"{}\"", sanitize_single_line(p, 60)));
+        }
+    }
+    if let Some(inputs) = req.inputs.as_ref().filter(|v| !v.is_empty()) {
+        notes.push(format!("inputs={}", inputs.len()));
+    }
+    if let Some(imgs) = req.images.as_ref().filter(|v| !v.is_empty()) {
+        notes.push(format!("images={}", imgs.len()));
+    } else if req.image_base64.is_none()
+        && req.image_path.is_none()
+        && let Some(ref src) = exchange.last_image_model
+    {
+        notes.push(format!("image_from={src}"));
+    }
+    if let Some(w) = req.width
+        && let Some(h) = req.height
+    {
+        notes.push(format!("size={w}x{h}"));
+    }
+    if notes.is_empty() {
+        "auto".to_string()
+    } else {
+        notes.join(", ")
+    }
+}
+
+fn placement_log_label(placement: &PlacementTarget) -> String {
+    match placement {
+        PlacementTarget::PrimaryGpu => "PrimaryGpu".to_string(),
+        PlacementTarget::SecondaryGpu {
+            partition_budget_mib,
+        } => format!("SecondaryGpu(budget={partition_budget_mib}MiB)"),
+        PlacementTarget::FastRamSlot => "FastRamSlot(CPU)".to_string(),
+        PlacementTarget::ExternalRemote { provider } => format!("ExternalRemote({provider:?})"),
     }
 }
 
@@ -757,6 +810,14 @@ impl ModelSupervisor {
         } else {
             root_dir.join(&config.data_dir).join("soul_memory.json")
         };
+        let logger = if config.log.enabled {
+            Some(match crate::logging::current_process_logger() {
+                Some(proc_log) => proc_log,
+                None => AiecoLogger::open(config.log.clone(), false, false)?,
+            })
+        } else {
+            None
+        };
 
         Ok(Arc::new(Self {
             root_dir,
@@ -764,6 +825,8 @@ impl ModelSupervisor {
             hardware,
             single_model_mode,
             brain_config: std::sync::RwLock::new(config.brain.clone()),
+            log_config: std::sync::RwLock::new(config.log.clone()),
+            logger: std::sync::RwLock::new(logger),
             soul_path: std::sync::RwLock::new(config.soul_path.clone()),
             soul_memory_path,
             secrets_file: config.secrets_file.clone(),
@@ -880,12 +943,157 @@ impl ModelSupervisor {
     }
 
     pub fn reload_brain_config(&self, config_path: &Path) -> Result<BrainModulesConfig> {
-        let cfg = EngineConfig::load_existing_or_default(config_path)?;
+        let mut cfg = EngineConfig::load_existing_or_default(config_path)?;
+        cfg.resolve_paths(&self.root_dir);
         *self.brain_config.write().unwrap() = cfg.brain.clone();
         *self.soul_path.write().unwrap() = cfg.soul_path.clone();
         *self.external_providers.write().unwrap() = cfg.external_providers.clone();
+        self.apply_log_config(&cfg.log)?;
         self.emit_live_event("CONFIG", None, "Reloaded brain module config from disk");
+        self.log_event(
+            LogLevel::Info,
+            "config",
+            &format!(
+                "Reloaded config (brain={}, soul={}, log_enabled={}, log_level={})",
+                cfg.brain.enabled, cfg.brain.soul, cfg.log.enabled, cfg.log.level
+            ),
+        );
         Ok(cfg.brain)
+    }
+
+    pub fn active_logger(&self) -> Option<Arc<AiecoLogger>> {
+        self.logger
+            .read()
+            .unwrap()
+            .clone()
+            .filter(|l| l.is_enabled())
+    }
+
+    pub fn set_logger(&self, logger: Option<Arc<AiecoLogger>>) {
+        *self.logger.write().unwrap() = logger;
+    }
+
+    pub fn log_config(&self) -> LogConfig {
+        self.log_config.read().unwrap().clone()
+    }
+
+    pub fn is_log_loaded(&self) -> bool {
+        self.active_logger().is_some()
+    }
+
+    pub fn apply_log_config(&self, next: &LogConfig) -> Result<()> {
+        *self.log_config.write().unwrap() = next.clone();
+        if crate::logging::has_process_logger() {
+            let reloaded = crate::logging::reload_process_logger(next)?;
+            *self.logger.write().unwrap() = reloaded;
+            return Ok(());
+        }
+        if !next.enabled {
+            if let Some(old) = self.logger.write().unwrap().take() {
+                old.close();
+            }
+            return Ok(());
+        }
+        let mut guard = self.logger.write().unwrap();
+        if let Some(existing) = guard.as_ref() {
+            existing.update_config(next.clone())?;
+        } else {
+            *guard = Some(AiecoLogger::open(next.clone(), false, false)?);
+        }
+        Ok(())
+    }
+
+    pub fn log_snapshot_json(&self, max_lines: usize) -> Result<Value> {
+        let cfg = self.log_config();
+        let loaded = self.is_log_loaded();
+        let path = cfg.log_file_path();
+        let lines = if cfg.enabled {
+            crate::logging::read_recent_logs(&cfg, max_lines)?
+        } else {
+            Vec::new()
+        };
+        let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let levels: Vec<Value> = LogLevel::ALL
+            .iter()
+            .map(|l| {
+                json!({
+                    "num": l.level_num(),
+                    "name": l.as_str(),
+                    "description": l.description(),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "enabled": cfg.enabled,
+            "loaded": loaded,
+            "level": cfg.level,
+            "level_num": cfg.level.level_num(),
+            "console": cfg.console,
+            "dir": cfg.dir,
+            "file": path,
+            "exists": path.is_file(),
+            "size_bytes": size_bytes,
+            "max_size_mib": cfg.max_size_mib,
+            "max_files": cfg.max_files,
+            "levels": levels,
+            "lines": lines,
+        }))
+    }
+
+    pub fn clear_logs(&self) -> Result<()> {
+        crate::logging::clear_logs(&self.log_config())
+    }
+
+    pub fn update_log_settings(&self, config_path: &Path, body: &Value) -> Result<Value> {
+        let mut next = self.log_config();
+        let persist = body
+            .get("persist")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
+            next.enabled = enabled;
+        }
+        if let Some(console) = body.get("console").and_then(Value::as_bool) {
+            next.console = console;
+        }
+        if let Some(lvl_val) = body.get("level") {
+            let parsed = match lvl_val {
+                Value::String(s) => LogLevel::parse(s),
+                Value::Number(n) => n
+                    .as_u64()
+                    .and_then(|v| u8::try_from(v).ok())
+                    .and_then(LogLevel::from_u8),
+                _ => None,
+            }
+            .context("Invalid 'level': expected 1..=5 or error|warn|info|debug|trace")?;
+            next.level = parsed;
+        }
+        self.apply_log_config(&next)?;
+        if persist {
+            let mut disk_cfg = EngineConfig::load_existing_or_default(config_path)?;
+            disk_cfg.log.enabled = next.enabled;
+            disk_cfg.log.level = next.level;
+            disk_cfg.log.console = next.console;
+            disk_cfg.save(config_path)?;
+        }
+        self.log_event(
+            LogLevel::Info,
+            "config",
+            &format!(
+                "Updated log settings (enabled={}, level={}, console={})",
+                next.enabled, next.level, next.console
+            ),
+        );
+        self.log_snapshot_json(50)
+    }
+
+    #[inline]
+    pub fn log_event(&self, level: LogLevel, target: &str, msg: &str) {
+        if let Some(logger) = self.active_logger()
+            && logger.is_level_enabled(level)
+        {
+            logger.write_line(level, target, msg);
+        }
     }
 
     pub fn soul_enabled(&self) -> bool {
@@ -1046,7 +1254,14 @@ impl ModelSupervisor {
         let mut added = Vec::new();
         for (kind, note) in notes {
             match self.remember_soul_note(&kind, model_id, &note) {
-                Ok(Some(entry)) => added.push(entry),
+                Ok(Some(entry)) => {
+                    self.log_event(
+                        LogLevel::Debug,
+                        "soul",
+                        &format!("memory <- {model_id}: ({}) {}", entry.kind, entry.note),
+                    );
+                    added.push(entry);
+                }
                 Ok(None) => {}
                 Err(err) => {
                     tracing::warn!("Failed to persist soul memory from '{model_id}': {err}");
@@ -2400,6 +2615,11 @@ impl ModelSupervisor {
             .as_object_mut()
             .and_then(|obj| obj.remove("soul"))
             .and_then(|v| v.as_bool());
+        let request_source = payload
+            .as_object_mut()
+            .and_then(|obj| obj.remove("_aieco_source"))
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "runtime/chat".to_string());
         let allowed_models: Option<Vec<String>> = payload
             .as_object_mut()
             .and_then(|obj| obj.remove("allowed_models"))
@@ -2437,6 +2657,46 @@ impl ModelSupervisor {
             .is_some_and(|m| m.backend.as_deref() == Some("llama_ocr2"));
         let soul_active = self.soul_enabled() && explicit_soul.unwrap_or(true) && !is_ocr_only;
 
+        let logger = self.active_logger();
+        let mut flow = if logger.is_some() {
+            let msg_count = payload
+                .get("messages")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let is_stream_req = payload
+                .get("stream")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let f = FlowTrace::start(
+                logger,
+                &request_source,
+                model_id,
+                &format!(
+                    "msgs={msg_count}, stream={is_stream_req}, brain={internal_brain_enabled}, soul={soul_active}"
+                ),
+            );
+            if f.is_level_enabled(LogLevel::Trace)
+                && let Some(preview) = payload
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.last())
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_str)
+            {
+                f.stage(
+                    LogLevel::Trace,
+                    "prompt",
+                    format!(
+                        "user -> {model_id}: \"{}\"",
+                        sanitize_single_line(preview, 140)
+                    ),
+                );
+            }
+            f
+        } else {
+            FlowTrace::disabled()
+        };
+
         if soul_active {
             if let Some(Value::Array(msgs)) =
                 payload.as_object_mut().and_then(|obj| obj.remove("messages"))
@@ -2449,7 +2709,26 @@ impl ModelSupervisor {
         }
 
         if !internal_brain_enabled {
-            return self.run_single_chat_completion(model_id, &mut payload).await;
+            let res = self
+                .run_single_chat_completion_with_flow(model_id, &mut payload, Some(&flow))
+                .await;
+            match &res {
+                Ok(OpenAiChatResponse::Json(body)) => {
+                    let comp = body
+                        .pointer("/usage/completion_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    flow.finish(&format!("direct, tokens={comp}"));
+                }
+                Ok(OpenAiChatResponse::Stream { .. } | OpenAiChatResponse::SseChannel { .. }) => {
+                    flow.finish("direct, streaming");
+                }
+                Ok(OpenAiChatResponse::UpstreamError { status, .. }) => {
+                    flow.fail(&format!("HTTP {status}"));
+                }
+                Err(err) => flow.fail(&err.to_string()),
+            }
+            return res;
         }
 
         let original_stream = payload
@@ -2464,7 +2743,20 @@ impl ModelSupervisor {
         let Some(Value::Array(base_messages)) =
             payload.as_object_mut().and_then(|obj| obj.remove("messages"))
         else {
-            return self.run_single_chat_completion(model_id, &mut payload).await;
+            let res = self
+                .run_single_chat_completion_with_flow(model_id, &mut payload, Some(&flow))
+                .await;
+            match &res {
+                Ok(OpenAiChatResponse::Json(_)) => flow.finish("direct"),
+                Ok(OpenAiChatResponse::Stream { .. } | OpenAiChatResponse::SseChannel { .. }) => {
+                    flow.finish("direct, streaming");
+                }
+                Ok(OpenAiChatResponse::UpstreamError { status, .. }) => {
+                    flow.fail(&format!("HTTP {status}"));
+                }
+                Err(err) => flow.fail(&err.to_string()),
+            }
+            return res;
         };
 
         let brain_prompt =
@@ -2489,7 +2781,16 @@ impl ModelSupervisor {
             }
             payload["messages"] = Value::Array(std::mem::take(&mut working_messages));
 
-            let resp = self.run_single_chat_completion(model_id, &mut payload).await?;
+            let resp = match self
+                .run_single_chat_completion_with_flow(model_id, &mut payload, Some(&flow))
+                .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    flow.fail(&err.to_string());
+                    return Err(err);
+                }
+            };
             // Move working_messages back out of shared payload without cloning.
             if let Some(Value::Array(msgs)) =
                 payload.as_object_mut().and_then(|obj| obj.remove("messages"))
@@ -2519,6 +2820,11 @@ impl ModelSupervisor {
                                 .resolve_brain_target_id(target_ref)
                                 .unwrap_or_else(|| target_ref.to_string());
                             if resolved_id == model_id {
+                                flow.stage(
+                                    LogLevel::Warn,
+                                    "route",
+                                    format!("skipped self-delegation {model_id} -> {model_id}"),
+                                );
                                 combined_results.push(format!(
                                     "[AIECO_DELEGATION_ERROR model=\"{resolved_id}\"]Cannot delegate to yourself. Answer the user directly or choose a different peer model.[/AIECO_DELEGATION_ERROR]"
                                 ));
@@ -2527,12 +2833,25 @@ impl ModelSupervisor {
                             if let Some(ref allowed) = allowed_models
                                 && !allowed.iter().any(|a| a == &resolved_id)
                             {
+                                flow.stage(
+                                    LogLevel::Warn,
+                                    "route",
+                                    format!("blocked out-of-scope delegation {model_id} -> {resolved_id}"),
+                                );
                                 combined_results.push(format!(
                                     "[AIECO_DELEGATION_ERROR model=\"{resolved_id}\"]Model '{resolved_id}' is outside the caller's allowed_models scope.[/AIECO_DELEGATION_ERROR]"
                                 ));
                                 continue;
                             }
 
+                            if flow.is_active() {
+                                let pass_summary = format_delegation_pass_summary(&req, &exchange);
+                                flow.pass(
+                                    model_id,
+                                    &resolved_id,
+                                    format!("hop={}, {pass_summary}", hop + 1),
+                                );
+                            }
                             self.emit_live_event(
                                 "DELEGATE",
                                 Some(&resolved_id),
@@ -2541,10 +2860,12 @@ impl ModelSupervisor {
                             match self
                                 .execute_internal_delegation(
                                     &resolved_id,
+                                    model_id,
                                     &req,
                                     &working_messages,
                                     suppress_thinking,
                                     soul_active,
+                                    &mut flow,
                                     &mut exchange,
                                 )
                                 .await
@@ -2556,6 +2877,11 @@ impl ModelSupervisor {
                                     ));
                                 }
                                 Err(err) => {
+                                    flow.stage(
+                                        LogLevel::Warn,
+                                        "route",
+                                        format!("{resolved_id} -> {model_id} error: {err}"),
+                                    );
                                     tracing::warn!(
                                         "Internal brain delegation '{model_id}' -> '{resolved_id}' failed: {err}"
                                     );
@@ -2596,9 +2922,28 @@ impl ModelSupervisor {
                     if !accumulated_soul_memories.is_empty() {
                         body["aieco_soul_memories_added"] = Value::Array(accumulated_soul_memories);
                     }
+                    let comp = body
+                        .pointer("/usage/completion_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    flow.finish(&format!(
+                        "hops={}, tokens={comp}",
+                        delegation_chain.len()
+                    ));
                     return Ok(OpenAiChatResponse::Json(body));
                 }
-                other => return Ok(other),
+                other => {
+                    match &other {
+                        OpenAiChatResponse::Stream { .. } | OpenAiChatResponse::SseChannel { .. } => {
+                            flow.finish(&format!("hops={}, streaming", delegation_chain.len()));
+                        }
+                        OpenAiChatResponse::UpstreamError { status, .. } => {
+                            flow.fail(&format!("HTTP {status}"));
+                        }
+                        OpenAiChatResponse::Json(_) => {}
+                    }
+                    return Ok(other);
+                }
             }
         }
 
@@ -2679,10 +3024,11 @@ impl ModelSupervisor {
         Ok(self.http.post(&retry_url).json(payload).send().await?)
     }
 
-    async fn run_single_chat_completion(
+    async fn run_single_chat_completion_with_flow(
         self: &Arc<Self>,
         model_id: &str,
         payload: &mut Value,
+        flow: Option<&FlowTrace>,
     ) -> Result<OpenAiChatResponse> {
         let suppress_thinking = payload
             .as_object_mut()
@@ -2711,6 +3057,18 @@ impl ModelSupervisor {
             } else {
                 None
             };
+            if let Some(f) = flow
+                && f.is_level_enabled(LogLevel::Debug)
+            {
+                f.stage(
+                    LogLevel::Debug,
+                    "placement",
+                    format!(
+                        "{model_id} -> {} (free_vram={live_free:?} MiB, soul_capture={soul_capture_active})",
+                        placement_log_label(&placement)
+                    ),
+                );
+            }
             (placement, ext_spec)
         };
         if let Some(spec) = external_model_opt {
@@ -2967,9 +3325,44 @@ impl ModelSupervisor {
         inputs: &[String],
         opts: &EmbeddingOptions,
     ) -> Result<Value> {
-        let prepared = prepare_embedding_inputs(inputs, opts.task_type.as_deref())?;
-        let mut body = self.embed_raw(model_id, &prepared).await?;
+        self.openai_embeddings_with_flow(model_id, inputs, opts, "runtime/openai_embed")
+            .await
+    }
+
+    pub async fn openai_embeddings_with_flow(
+        &self,
+        model_id: &str,
+        inputs: &[String],
+        opts: &EmbeddingOptions,
+        source: &str,
+    ) -> Result<Value> {
+        let mut flow = FlowTrace::start(
+            self.active_logger(),
+            source,
+            model_id,
+            &format!(
+                "inputs={}, task_type={:?}, dims={:?}",
+                inputs.len(),
+                opts.task_type,
+                opts.dimensions
+            ),
+        );
+        let prepared = match prepare_embedding_inputs(inputs, opts.task_type.as_deref()) {
+            Ok(p) => p,
+            Err(err) => {
+                flow.fail(&err.to_string());
+                return Err(err);
+            }
+        };
+        let mut body = match self.embed_raw(model_id, &prepared).await {
+            Ok(b) => b,
+            Err(err) => {
+                flow.fail(&err.to_string());
+                return Err(err);
+            }
+        };
         body["model"] = json!(model_id);
+        let mut out_dims = 0usize;
         if let Some(dim) = opts.dimensions
             && let Some(items) = body.get_mut("data").and_then(Value::as_array_mut)
         {
@@ -2977,10 +3370,18 @@ impl ModelSupervisor {
                 if let Some(arr) = item.get("embedding").and_then(Value::as_array) {
                     let vec: Vec<f32> = arr.iter().filter_map(|n| n.as_f64().map(|v| v as f32)).collect();
                     let truncated = truncate_and_normalize_embedding(vec, Some(dim));
+                    out_dims = out_dims.max(truncated.len());
                     item["embedding"] = json!(truncated);
                 }
             }
+        } else if let Some(first_len) = body
+            .pointer("/data/0/embedding")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+        {
+            out_dims = first_len;
         }
+        flow.finish(&format!("vectors={}, dims={out_dims}", inputs.len()));
         Ok(body)
     }
 
@@ -2990,8 +3391,51 @@ impl ModelSupervisor {
         inputs: &[String],
         opts: &EmbeddingOptions,
     ) -> Result<Value> {
-        let prepared = prepare_embedding_inputs(inputs, opts.task_type.as_deref())?;
-        let body = self.embed_raw(model_id, &prepared).await?;
+        self.embed_texts_with_flow(model_id, inputs, opts, "runtime/embed", None)
+            .await
+    }
+
+    pub async fn embed_texts_with_flow(
+        &self,
+        model_id: &str,
+        inputs: &[String],
+        opts: &EmbeddingOptions,
+        source: &str,
+        outer_flow: Option<&mut FlowTrace>,
+    ) -> Result<Value> {
+        let mut owned_flow = if outer_flow.is_none() {
+            Some(FlowTrace::start(
+                self.active_logger(),
+                source,
+                model_id,
+                &format!(
+                    "inputs={}, task_type={:?}, dims={:?}",
+                    inputs.len(),
+                    opts.task_type,
+                    opts.dimensions
+                ),
+            ))
+        } else {
+            None
+        };
+        let prepared = match prepare_embedding_inputs(inputs, opts.task_type.as_deref()) {
+            Ok(p) => p,
+            Err(err) => {
+                if let Some(f) = owned_flow.as_mut() {
+                    f.fail(&err.to_string());
+                }
+                return Err(err);
+            }
+        };
+        let body = match self.embed_raw(model_id, &prepared).await {
+            Ok(b) => b,
+            Err(err) => {
+                if let Some(f) = owned_flow.as_mut() {
+                    f.fail(&err.to_string());
+                }
+                return Err(err);
+            }
+        };
         let vectors = body
             .get("data")
             .and_then(Value::as_array)
@@ -3013,6 +3457,9 @@ impl ModelSupervisor {
             })
             .collect::<Result<Vec<_>>>()?;
         let dimensions = vectors.first().map_or(0, Vec::len);
+        if let Some(f) = owned_flow.as_mut() {
+            f.finish(&format!("vectors={}, dims={dimensions}", vectors.len()));
+        }
         Ok(json!({
             "model": model_id,
             "dimensions": dimensions,
@@ -3031,6 +3478,49 @@ impl ModelSupervisor {
         output_dir: &Path,
         options: &ImageGenerationOptions,
     ) -> Result<ImageGenerationResult> {
+        self.generate_image_with_flow(
+            model_id,
+            prompt,
+            enhance_prompt,
+            width,
+            height,
+            output_dir,
+            options,
+            "runtime/generate_image",
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn generate_image_with_flow(
+        &self,
+        model_id: &str,
+        prompt: &str,
+        enhance_prompt: bool,
+        width: u32,
+        height: u32,
+        output_dir: &Path,
+        options: &ImageGenerationOptions,
+        source: &str,
+        outer_flow: Option<&mut FlowTrace>,
+    ) -> Result<ImageGenerationResult> {
+        let mut owned_flow = if outer_flow.is_none() {
+            Some(FlowTrace::start(
+                self.active_logger(),
+                source,
+                model_id,
+                &format!(
+                    "size={width}x{height}, refs={}, init={}, enhance={enhance_prompt}",
+                    options.ref_images_base64.len(),
+                    options.init_image_base64.is_some()
+                ),
+            ))
+        } else {
+            None
+        };
+        let mut flow_ref = outer_flow.or(owned_flow.as_mut());
+
         let _operation = self.operation_gate.lock().await;
         self.active_inference_count.fetch_add(1, Ordering::SeqCst);
         let _guard = InferenceGuard(self);
@@ -3056,6 +3546,9 @@ impl ModelSupervisor {
             .with_context(|| self.explain_unavailable_model(model_id))?
             .clone();
         if model.backend.as_deref() != Some("stable_diffusion") {
+            if let Some(f) = flow_ref.as_deref_mut() {
+                f.fail("Model not configured for image generation");
+            }
             bail!("Model '{model_id}' is not configured for image generation");
         }
         let encoder_id = model
@@ -3076,6 +3569,13 @@ impl ModelSupervisor {
                         tracing::info!(
                             "Chaining image request through prompt model '{prompt_model_id}' then '{model_id}'"
                         );
+                        if let Some(f) = flow_ref.as_deref_mut() {
+                            f.pass(
+                                model_id,
+                                prompt_model_id,
+                                format!("enhance prompt \"{}\"", sanitize_single_line(prompt, 60)),
+                            );
+                        }
                         let planning_messages = if has_conditioning {
                             let first_img = options
                                 .ref_images_base64
@@ -3123,6 +3623,13 @@ impl ModelSupervisor {
                                 {
                                     final_prompt = refined.to_string();
                                     model_chain.push(prompt_model_id.to_string());
+                                    if let Some(f) = flow_ref.as_deref_mut() {
+                                        f.return_to(
+                                            prompt_model_id,
+                                            model_id,
+                                            format!("enhanced prompt [{} chars]", final_prompt.len()),
+                                        );
+                                    }
                                 } else {
                                     tracing::warn!(
                                         "Prompt model '{prompt_model_id}' returned an empty prompt; using the original request"
@@ -3281,9 +3788,25 @@ impl ModelSupervisor {
         if let Err(error) = restore {
             tracing::warn!("Could not restore primary model after image generation: {error}");
         }
+        let bytes = match command_result {
+            Ok(b) => b,
+            Err(err) => {
+                if let Some(f) = flow_ref.as_deref_mut() {
+                    f.fail(&err.to_string());
+                }
+                return Err(err);
+            }
+        };
+        if let Some(f) = owned_flow.as_mut() {
+            f.finish(&format!(
+                "{width}x{height}, bytes={}, file={}",
+                bytes.len(),
+                output_path.display()
+            ));
+        }
         Ok(ImageGenerationResult {
             output_path,
-            bytes: command_result?,
+            bytes,
             model_chain,
         })
     }
@@ -3297,6 +3820,41 @@ impl ModelSupervisor {
         tile_size: u32,
         output_dir: &Path,
     ) -> Result<ImageUpscaleResult> {
+        self.upscale_image_with_flow(
+            model_id,
+            image_base64,
+            target_8k,
+            repeats,
+            tile_size,
+            output_dir,
+            "runtime/upscale",
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upscale_image_with_flow(
+        &self,
+        model_id: &str,
+        image_base64: &str,
+        target_8k: bool,
+        repeats: u32,
+        tile_size: u32,
+        output_dir: &Path,
+        source: &str,
+        outer_flow: Option<&mut FlowTrace>,
+    ) -> Result<ImageUpscaleResult> {
+        let mut owned_flow = if outer_flow.is_none() {
+            Some(FlowTrace::start(
+                self.active_logger(),
+                source,
+                model_id,
+                &format!("repeats={repeats}, tile={tile_size}, target_8k={target_8k}"),
+            ))
+        } else {
+            None
+        };
         let _operation = self.operation_gate.lock().await;
         self.active_inference_count.fetch_add(1, Ordering::SeqCst);
         let _guard = InferenceGuard(self);
@@ -3435,6 +3993,12 @@ impl ModelSupervisor {
         if let Err(error) = restore {
             tracing::warn!("Could not restore primary model after image upscale: {error}");
         }
+        if let Some(f) = owned_flow.as_mut() {
+            f.finish(&format!(
+                "{input_width}x{input_height} -> {output_width}x{output_height}, file={}",
+                output_path.display()
+            ));
+        }
         Ok(ImageUpscaleResult {
             output_path,
             bytes,
@@ -3449,10 +4013,43 @@ impl ModelSupervisor {
         &self,
         model_id: &str,
         task: &str,
-        _image_mime: &str,
+        image_mime: &str,
         image_base64: &str,
         options: &OnnxTaskOptions,
     ) -> Result<Value> {
+        self.run_onnx_task_with_flow(
+            model_id,
+            task,
+            image_mime,
+            image_base64,
+            options,
+            "runtime/onnx",
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_onnx_task_with_flow(
+        &self,
+        model_id: &str,
+        task: &str,
+        _image_mime: &str,
+        image_base64: &str,
+        options: &OnnxTaskOptions,
+        source: &str,
+        outer_flow: Option<&mut FlowTrace>,
+    ) -> Result<Value> {
+        let mut owned_flow = if outer_flow.is_none() {
+            Some(FlowTrace::start(
+                self.active_logger(),
+                source,
+                model_id,
+                &format!("task={task}"),
+            ))
+        } else {
+            None
+        };
         // ONNX runs on CPU with cached sessions; do not block behind GPU operation_gate.
         self.active_inference_count.fetch_add(1, Ordering::SeqCst);
         let _guard = InferenceGuard(self);
@@ -3479,25 +4076,49 @@ impl ModelSupervisor {
         let model_path = model_path.clone();
         let runtime_library = runtime_library.clone();
         let model_id = model_id.to_string();
-        let task = task.to_string();
+        let task_owned = task.to_string();
         let image_base64 = image_base64.to_string();
         let options = options.clone();
         let threads = self.hardware.optimal_threads.max(1);
-        let result = tokio::task::spawn_blocking(move || {
+        let run_res = tokio::task::spawn_blocking(move || {
             crate::onnx::run(
                 &model_path,
                 &runtime_library,
                 &model_id,
-                &task,
+                &task_owned,
                 &image_base64,
                 &options,
                 threads,
             )
         })
         .await
-        .context("ONNX inference task failed")??;
+        .context("ONNX inference task failed")
+        .and_then(|r| r);
+        let result = match run_res {
+            Ok(v) => v,
+            Err(err) => {
+                if let Some(f) = owned_flow.as_mut() {
+                    f.fail(&err.to_string());
+                }
+                return Err(err);
+            }
+        };
         self.emit_live_event("DONE", None, format!("onnx {}ms", started.elapsed().as_millis()));
         self.set_live_op(None);
+        if let Some(f) = owned_flow.as_mut() {
+            let extra = if task == "segmentation" {
+                format!(
+                    "task={task}, instances={}",
+                    result.get("instance_count").and_then(Value::as_u64).unwrap_or(0)
+                )
+            } else {
+                format!(
+                    "task={task}, dim={}",
+                    result.get("dim").and_then(Value::as_u64).unwrap_or(0)
+                )
+            };
+            f.finish(&extra);
+        }
         Ok(result)
     }
 
@@ -3686,15 +4307,19 @@ impl ModelSupervisor {
     }
 
     /// Executes an internal model-to-model delegation directly in-process via `ModelSupervisor`.
+    #[allow(clippy::too_many_arguments)]
     async fn execute_internal_delegation(
         self: &Arc<Self>,
         target_id: &str,
+        caller_id: &str,
         req: &InternalDelegationRequest,
         conversation_messages: &[Value],
         suppress_thinking: bool,
         soul_active: bool,
+        flow: &mut FlowTrace,
         exchange: &mut DelegationExchangeState,
     ) -> Result<String> {
+        let hop_started = Instant::now();
         let model = self
             .find_available_model(target_id)
             .with_context(|| self.explain_unavailable_model(target_id))?
@@ -3771,7 +4396,10 @@ impl ModelSupervisor {
             if let Some(max_tok) = req.max_tokens {
                 target_payload["max_tokens"] = json!(max_tok);
             }
-            return match self.run_single_chat_completion(&model.id, &mut target_payload).await? {
+            return match self
+                .run_single_chat_completion_with_flow(&model.id, &mut target_payload, Some(flow))
+                .await?
+            {
                 OpenAiChatResponse::Json(body) => {
                     let text = body
                         .pointer("/choices/0/message/content")
@@ -3779,6 +4407,16 @@ impl ModelSupervisor {
                         .unwrap_or("")
                         .to_string();
                     exchange.last_text = Some(text.clone());
+                    exchange.last_text_model = Some(model.id.clone());
+                    flow.return_to(
+                        &model.id,
+                        caller_id,
+                        format!(
+                            "{} chars -> $prev ({}ms)",
+                            text.len(),
+                            hop_started.elapsed().as_millis()
+                        ),
+                    );
                     Ok(text)
                 }
                 OpenAiChatResponse::UpstreamError { status, body } => {
@@ -3806,9 +4444,21 @@ impl ModelSupervisor {
                 dimensions: req.dimensions,
                 task_type: req.task_type.clone(),
             };
-            let res = self.embed_texts(&model.id, &inputs, &emb_opts).await?;
+            let res = self
+                .embed_texts_with_flow(&model.id, &inputs, &emb_opts, "delegation", Some(flow))
+                .await?;
             let summary = summarize_embeddings_for_brain(&res);
             exchange.last_text = Some(summary.clone());
+            exchange.last_text_model = Some(model.id.clone());
+            flow.return_to(
+                &model.id,
+                caller_id,
+                format!(
+                    "{} embeddings ({}ms)",
+                    inputs.len(),
+                    hop_started.elapsed().as_millis()
+                ),
+            );
             return Ok(summary);
         }
 
@@ -3869,7 +4519,17 @@ impl ModelSupervisor {
             });
             let out_dir = self.root_dir.join("data/generated");
             let res = self
-                .generate_image(&model.id, &prompt, enhance, width, height, &out_dir, &opts)
+                .generate_image_with_flow(
+                    &model.id,
+                    &prompt,
+                    enhance,
+                    width,
+                    height,
+                    &out_dir,
+                    &opts,
+                    "delegation",
+                    Some(flow),
+                )
                 .await?;
             let b64 = base64::engine::general_purpose::STANDARD.encode(&res.bytes);
             let path_str = res.output_path.display().to_string();
@@ -3882,6 +4542,16 @@ impl ModelSupervisor {
                 true,
             );
             exchange.last_text = Some(path_str.clone());
+            exchange.last_text_model = Some(model.id.clone());
+            flow.return_to(
+                &model.id,
+                caller_id,
+                format!(
+                    "generated_image {width}x{height} [{}] ({}ms)",
+                    res.output_path.display(),
+                    hop_started.elapsed().as_millis()
+                ),
+            );
             return Ok(json!({
                 "output_path": res.output_path,
                 "bytes": res.bytes.len(),
@@ -3900,7 +4570,16 @@ impl ModelSupervisor {
             let tile_size = req.tile_size.unwrap_or(256);
             let out_dir = self.root_dir.join("data/upscaled");
             let res = self
-                .upscale_image(&model.id, &image_b64, target_8k, repeats, tile_size, &out_dir)
+                .upscale_image_with_flow(
+                    &model.id,
+                    &image_b64,
+                    target_8k,
+                    repeats,
+                    tile_size,
+                    &out_dir,
+                    "delegation",
+                    Some(flow),
+                )
                 .await?;
             let b64 = base64::engine::general_purpose::STANDARD.encode(&res.bytes);
             let path_str = res.output_path.display().to_string();
@@ -3913,6 +4592,18 @@ impl ModelSupervisor {
                 true,
             );
             exchange.last_text = Some(path_str);
+            exchange.last_text_model = Some(model.id.clone());
+            flow.return_to(
+                &model.id,
+                caller_id,
+                format!(
+                    "upscaled_image {}x{} [{}] ({}ms)",
+                    res.output_width,
+                    res.output_height,
+                    res.output_path.display(),
+                    hop_started.elapsed().as_millis()
+                ),
+            );
             return Ok(json!({
                 "output_path": res.output_path,
                 "input_size": [res.input_width, res.input_height],
@@ -3941,7 +4632,15 @@ impl ModelSupervisor {
                 image_size: req.image_size,
             };
             let res = self
-                .run_onnx_task(&model.id, task, &mime, &image_b64, &onnx_opts)
+                .run_onnx_task_with_flow(
+                    &model.id,
+                    task,
+                    &mime,
+                    &image_b64,
+                    &onnx_opts,
+                    "delegation",
+                    Some(flow),
+                )
                 .await?;
             let summary = if task == "segmentation" {
                 self.summarize_segmentation_for_brain(&model.id, &res, exchange)?
@@ -3949,6 +4648,15 @@ impl ModelSupervisor {
                 summarize_features_for_brain(&res)
             };
             exchange.last_text = Some(summary.clone());
+            exchange.last_text_model = Some(model.id.clone());
+            flow.return_to(
+                &model.id,
+                caller_id,
+                format!(
+                    "onnx {task} ({}ms)",
+                    hop_started.elapsed().as_millis()
+                ),
+            );
             return Ok(summary);
         }
 
@@ -5274,5 +5982,138 @@ capabilities = ["embeddings"]
         assert!(captured[0].contains("Active Voice: soul_peer"));
         assert!(captured[1].contains("[AIECO_EPISODIC_MEMORY]"));
         assert!(captured[1].contains("Keep architecture grounded in Rust"));
+    }
+
+    #[tokio::test]
+    async fn log_system_unloads_when_disabled_and_traces_multi_model_hops() {
+        use axum::{Json, Router, http::StatusCode, routing::post};
+        use tokio::net::TcpListener;
+
+        let root = TempRoot::new("log-flow-runtime");
+        root.touch("runtimes/llama.cpp/llama-b13171/llama-server");
+        root.touch("models/primary.gguf");
+        root.write(
+            "models/manifest.toml",
+            "[[models]]\nid = \"primary\"\npath = \"models/primary.gguf\"\ncapabilities = [\"chat\"]\n",
+        );
+
+        // 1. Disabled at load: logger stays None (not loaded) and creates no log files.
+        let mut cfg_off = EngineConfig::default();
+        cfg_off.log.enabled = false;
+        cfg_off.resolve_paths(&root.path);
+        cfg_off.ensure_dirs().unwrap();
+        assert!(!cfg_off.log.dir.exists());
+
+        let sup_off = ModelSupervisor::load(root.path.clone(), &cfg_off, dummy_hardware()).unwrap();
+        assert!(!sup_off.is_log_loaded());
+        assert!(!cfg_off.log.log_file_path().exists());
+
+        // 2. Enabled with multi-model internal delegation: trace request -> model_a -> model_b -> model_a -> response.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let app = Router::new().route(
+                "/v1/chat/completions",
+                post(|Json(body): Json<Value>| async move {
+                    let model = body["model"].as_str().unwrap_or("");
+                    let last = body["messages"]
+                        .as_array()
+                        .and_then(|arr| arr.last())
+                        .and_then(|m| m["content"].as_str())
+                        .unwrap_or("");
+                    let reply = if model == "coordinator_ext" && !last.contains("AIECO_DELEGATION_RESULT") {
+                        "<aieco_delegate>{\"model\":\"worker_ext\",\"prompt\":\"Analyze design\"}</aieco_delegate>".to_string()
+                    } else if model == "worker_ext" {
+                        "Detailed peer analysis".to_string()
+                    } else {
+                        "Final synthesized answer".to_string()
+                    };
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "id": "log-hop-1",
+                            "object": "chat.completion",
+                            "created": 0,
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "message": {"role": "assistant", "content": reply},
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {"prompt_tokens": 10, "completion_tokens": 12, "total_tokens": 22}
+                        })),
+                    )
+                }),
+            );
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg_on = EngineConfig::default();
+        cfg_on.log.enabled = true;
+        cfg_on.log.level = LogLevel::Info;
+        cfg_on.log.console = false;
+        cfg_on.resolve_paths(&root.path);
+        cfg_on.ensure_dirs().unwrap();
+
+        let mut secrets = SecretStore::default();
+        secrets.set("provider:openai", "sk-mock-log-secret-token");
+        secrets.save(&cfg_on.secrets_file).unwrap();
+        for id in ["coordinator_ext", "worker_ext"] {
+            cfg_on.models.insert(
+                id.to_string(),
+                crate::config::ModelConfigOverride {
+                    enabled: Some(true),
+                    backend: Some("external".to_string()),
+                    provider: Some("openai".to_string()),
+                    remote_model: Some(id.to_string()),
+                    base_url: Some(format!("http://{addr}/v1")),
+                    secret_ref: Some("provider:openai".to_string()),
+                    capabilities: Some(vec!["chat".to_string()]),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let sup_on = ModelSupervisor::load(root.path.clone(), &cfg_on, dummy_hardware()).unwrap();
+        assert!(sup_on.is_log_loaded());
+
+        let resp = sup_on
+            .openai_chat_completions(
+                "coordinator_ext",
+                json!({
+                    "_aieco_source": "API /v1/chat/completions",
+                    "model": "coordinator_ext",
+                    "messages": [{"role": "user", "content": "Coordinate with worker"}],
+                    "allowed_models": ["worker_ext"],
+                    "soul": false
+                }),
+            )
+            .await
+            .unwrap();
+        match resp {
+            OpenAiChatResponse::Json(body) => {
+                assert_eq!(body["choices"][0]["message"]["content"], "Final synthesized answer");
+            }
+            _ => panic!("expected Json"),
+        }
+
+        let snap = sup_on.log_snapshot_json(50).unwrap();
+        let joined = snap["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("REQ#0001 request -> coordinator_ext"));
+        assert!(joined.contains("coordinator_ext -> worker_ext (pass:"));
+        assert!(joined.contains("worker_ext -> coordinator_ext (return:"));
+        assert!(joined.contains("DONE request -> coordinator_ext -> worker_ext -> coordinator_ext -> response"));
+
+        // Toggling log.enabled = false unloads logger cleanly.
+        let mut disabled_log = cfg_on.log.clone();
+        disabled_log.enabled = false;
+        sup_on.apply_log_config(&disabled_log).unwrap();
+        assert!(!sup_on.is_log_loaded());
     }
 }

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 from .brain import _build_chat_payload
-from .components import BrainConfigManager, ModelRegistry, SoulManager
+from .components import BrainConfigManager, LogManager, ModelRegistry, SoulManager
 from .models import (
     ChatModel,
     EmbeddingModel,
@@ -70,6 +70,11 @@ class APIClient:
                 },
             ),
             clear_fn=lambda: self.delete_json("/v1/brain/soul/memory"),
+        )
+        self.logs = LogManager(
+            get_fn=lambda lines: self.get_json(f"/v1/logs?lines={int(lines)}"),
+            config_fn=lambda payload: self.post_json("/v1/logs/config", payload),
+            clear_fn=lambda: self.delete_json("/v1/logs"),
         )
         cfg = self.config.read()
         api_cfg = cfg.get("api") or {}

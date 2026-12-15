@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-from .components import BrainConfigManager, ModelRegistry, SoulManager
+from .components import BrainConfigManager, LogManager, ModelRegistry, SoulManager
 from .models import (
     ChatModel,
     EmbeddingModel,
@@ -154,6 +154,11 @@ class Brain:
                 },
             ),
             clear_fn=lambda: self.transport.request("soul_clear"),
+        )
+        self.logs = LogManager(
+            get_fn=lambda lines: self.transport.request("logs_get", {"lines": lines})["logs"],
+            config_fn=lambda payload: self.transport.request("logs_config", payload)["logs"],
+            clear_fn=lambda: self.transport.request("logs_clear"),
         )
 
     def __enter__(self) -> Brain:

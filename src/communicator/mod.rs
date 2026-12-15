@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -44,6 +44,8 @@ pub(crate) fn build_router(state: ApiState) -> Router {
             )
             .route("/v1/brain/soul/remember", post(soul_remember_endpoint))
             .route("/v1/brain/soul/memory", delete(soul_clear_memory_endpoint))
+            .route("/v1/logs", get(logs_get_endpoint).delete(logs_clear_endpoint))
+            .route("/v1/logs/config", post(logs_config_endpoint))
             .route("/v1/config/reload", post(config_reload_endpoint))
             .route("/v1/debug/stream", get(live_debug_stream_endpoint))
             .route("/v1/chat/completions", post(openai_chat_completions_endpoint))
@@ -526,6 +528,66 @@ async fn soul_clear_memory_endpoint(State(state): State<ApiState>, headers: Head
     }
 }
 
+#[derive(serde::Deserialize)]
+struct LogsQuery {
+    lines: Option<usize>,
+}
+
+async fn logs_get_endpoint(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Query(query): Query<LogsQuery>,
+) -> Response {
+    if !authorized(&headers, &state.token) {
+        return unauthorized_response();
+    }
+    let limit = query.lines.unwrap_or(100);
+    match state.supervisor.log_snapshot_json(limit) {
+        Ok(snap) => (StatusCode::OK, Json(snap)).into_response(),
+        Err(err) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "logs_read_failed",
+            err.to_string(),
+        ),
+    }
+}
+
+async fn logs_config_endpoint(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !authorized(&headers, &state.token) {
+        return unauthorized_response();
+    }
+    let cfg_path = state.supervisor.root_dir.join("config/config.json");
+    match state.supervisor.update_log_settings(&cfg_path, &body) {
+        Ok(snap) => (StatusCode::OK, Json(snap)).into_response(),
+        Err(err) => api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_log_config",
+            err.to_string(),
+        ),
+    }
+}
+
+async fn logs_clear_endpoint(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state.token) {
+        return unauthorized_response();
+    }
+    match state.supervisor.clear_logs() {
+        Ok(()) => (StatusCode::OK, Json(json!({ "cleared": true }))).into_response(),
+        Err(err) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "logs_clear_failed",
+            err.to_string(),
+        ),
+    }
+}
+
 async fn config_reload_endpoint(State(state): State<ApiState>, headers: HeaderMap) -> Response {
     if !authorized(&headers, &state.token) {
         return unauthorized_response();
@@ -633,10 +695,16 @@ async fn openai_chat_completions_endpoint(
         .and_then(Value::as_str)
         .map(str::trim)
         .is_some_and(|m| !m.is_empty() && !matches!(m, "default" | "primary"));
-    let (model_id, payload) = match prepare_openai_chat_payload(&state.supervisor, request) {
+    let (model_id, mut payload) = match prepare_openai_chat_payload(&state.supervisor, request) {
         Ok(parsed) => parsed,
         Err(response) => return response,
     };
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert(
+            "_aieco_source".to_string(),
+            json!("API /v1/chat/completions"),
+        );
+    }
     let was_stream = payload
         .get("stream")
         .and_then(Value::as_bool)
@@ -801,7 +869,7 @@ async fn openai_embeddings_endpoint(
     };
     match state
         .supervisor
-        .openai_embeddings(&model.id, &inputs, &emb_opts)
+        .openai_embeddings_with_flow(&model.id, &inputs, &emb_opts, "API /v1/embeddings")
         .await
     {
         Ok(body) => (StatusCode::OK, Json(body)).into_response(),
@@ -883,7 +951,7 @@ async fn images_generate_endpoint(
         });
     match state
         .supervisor
-        .generate_image(
+        .generate_image_with_flow(
             &model.id,
             prompt,
             enhance_prompt,
@@ -891,6 +959,8 @@ async fn images_generate_endpoint(
             height,
             &state.output_dir.join("generated"),
             &gen_opts,
+            "API /v1/images/generations",
+            None,
         )
         .await
     {
@@ -977,13 +1047,15 @@ async fn images_upscale_endpoint(
 
     match state
         .supervisor
-        .upscale_image(
+        .upscale_image_with_flow(
             &model.id,
             &image.base64,
             target_8k,
             repeats,
             tile_size,
             &state.output_dir.join("upscaled"),
+            "API /v1/images/upscale",
+            None,
         )
         .await
     {
@@ -1089,9 +1161,22 @@ async fn run_onnx_api_endpoint(
         );
     }
     let onnx_opts = parse_onnx_options(request, point);
+    let source = if task == "segmentation" {
+        "API /v1/images/segment"
+    } else {
+        "API /v1/images/features"
+    };
     match state
         .supervisor
-        .run_onnx_task(&model.id, task, &image.mime_type, &image.base64, &onnx_opts)
+        .run_onnx_task_with_flow(
+            &model.id,
+            task,
+            &image.mime_type,
+            &image.base64,
+            &onnx_opts,
+            source,
+            None,
+        )
         .await
     {
         Ok(mut result) => {
@@ -1353,10 +1438,20 @@ async fn run_ollama_completion(
         .and_then(Value::as_str)
         .map(str::trim)
         .is_some_and(|m| !m.is_empty() && !matches!(m, "default" | "primary"));
-    let (model_id, payload) = match prepare_openai_chat_payload(&state.supervisor, openai_req) {
+    let (model_id, mut payload) = match prepare_openai_chat_payload(&state.supervisor, openai_req) {
         Ok(parsed) => parsed,
         Err(resp) => return resp,
     };
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert(
+            "_aieco_source".to_string(),
+            json!(if is_generate {
+                "API /api/generate"
+            } else {
+                "API /api/chat"
+            }),
+        );
+    }
     let was_stream = payload
         .get("stream")
         .and_then(Value::as_bool)
@@ -1602,7 +1697,7 @@ async fn ollama_embed_endpoint(
     };
     match state
         .supervisor
-        .embed_texts(&model.id, &inputs, &emb_opts)
+        .embed_texts_with_flow(&model.id, &inputs, &emb_opts, "API /api/embed", None)
         .await
     {
         Ok(mut result) => {
@@ -2223,9 +2318,37 @@ capabilities = ["upscale"]
         .await;
         assert_eq!(soul_mem.status(), StatusCode::OK);
         assert_eq!(state.supervisor.soul_memories().len(), 1);
-        let soul_clear = soul_clear_memory_endpoint(State(state.clone()), headers).await;
+        let soul_clear = soul_clear_memory_endpoint(State(state.clone()), headers.clone()).await;
         assert_eq!(soul_clear.status(), StatusCode::OK);
         assert!(state.supervisor.soul_memories().is_empty());
+
+        let logs_unauth =
+            logs_get_endpoint(State(state.clone()), HeaderMap::new(), Query(LogsQuery { lines: None }))
+                .await;
+        assert_eq!(logs_unauth.status(), StatusCode::UNAUTHORIZED);
+        let logs_ok =
+            logs_get_endpoint(State(state.clone()), headers.clone(), Query(LogsQuery { lines: Some(25) }))
+                .await;
+        assert_eq!(logs_ok.status(), StatusCode::OK);
+        let logs_lvl = logs_config_endpoint(
+            State(state.clone()),
+            headers.clone(),
+            Json(json!({"level": 5, "enabled": true, "persist": false})),
+        )
+        .await;
+        assert_eq!(logs_lvl.status(), StatusCode::OK);
+        assert_eq!(state.supervisor.log_config().level.level_num(), 5);
+        assert!(state.supervisor.is_log_loaded());
+        let logs_off = logs_config_endpoint(
+            State(state.clone()),
+            headers.clone(),
+            Json(json!({"enabled": false, "persist": false})),
+        )
+        .await;
+        assert_eq!(logs_off.status(), StatusCode::OK);
+        assert!(!state.supervisor.is_log_loaded());
+        let logs_clear = logs_clear_endpoint(State(state.clone()), headers).await;
+        assert_eq!(logs_clear.status(), StatusCode::OK);
 
         assert!(request_mentions_8k(&json!({"prompt": "Make it 8K please"})));
         assert!(!request_mentions_8k(&json!({"prompt": "Upscale 4x"})));
