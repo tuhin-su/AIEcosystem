@@ -185,13 +185,30 @@ pub fn run_config_tui(config_path: &Path) -> Result<()> {
     let items = collect_tui_items(&cfg, config_path);
     let _guard = TerminalGuard::enter()?;
     let mut cursor: usize = 0;
+    let mut scroll_offset: usize = 0;
     let mut dirty = false;
     let mut status_msg = String::from("Space/Enter: toggle | a: all on | n: all off | s: save | q: quit");
     let mut stdin = io::stdin();
     let mut buf = [0_u8; 16];
 
     loop {
-        render_config_tui(&cfg, &items, cursor, dirty, &status_msg, config_path);
+        let (_cols, rows) = terminal_size();
+        let body_rows = rows.saturating_sub(5).max(4);
+        if cursor < scroll_offset {
+            scroll_offset = cursor;
+        } else if cursor >= scroll_offset + body_rows {
+            scroll_offset = cursor + 1 - body_rows;
+        }
+        render_config_tui(
+            &cfg,
+            &items,
+            cursor,
+            scroll_offset,
+            body_rows,
+            dirty,
+            &status_msg,
+            config_path,
+        );
         match stdin.read(&mut buf) {
             Ok(0) => {
                 std::thread::sleep(Duration::from_millis(25));
@@ -207,6 +224,10 @@ pub fn run_config_tui(config_path: &Path) -> Result<()> {
                     if cursor + 1 < items.len() {
                         cursor += 1;
                     }
+                } else if bytes == b"\x1b[5~" {
+                    cursor = cursor.saturating_sub(body_rows / 2);
+                } else if bytes == b"\x1b[6~" {
+                    cursor = (cursor + (body_rows / 2).max(1)).min(items.len().saturating_sub(1));
                 } else if bytes == [b' '] || bytes == [b'\r'] || bytes == [b'\n'] {
                     let key = &items[cursor].0;
                     let cur = get_config_flag(&cfg, key).unwrap_or(false);
@@ -240,6 +261,8 @@ fn render_config_tui(
     cfg: &EngineConfig,
     items: &[(String, String)],
     cursor: usize,
+    scroll_offset: usize,
+    body_rows: usize,
     dirty: bool,
     status_msg: &str,
     config_path: &Path,
@@ -250,12 +273,15 @@ fn render_config_tui(
     out.push_str("\x1b[H\x1b[2J");
     let dirty_badge = if dirty { " \x1b[33m[UNSAVED]\x1b[0m" } else { " \x1b[32m[SAVED]\x1b[0m" };
     out.push_str(&format!(
-        "\x1b[1;36mAIEcosystem Config TUI\x1b[0m{dirty_badge}  \x1b[2m({})\x1b[0m\n",
+        "\x1b[1;36mAIEcosystem Config TUI\x1b[0m{dirty_badge}  \x1b[2m[{}/{}] ({})\x1b[0m\n",
+        cursor + 1,
+        items.len(),
         config_path.display()
     ));
     out.push_str(&format!("\x1b[2m{}\x1b[0m\n", "─".repeat(w)));
 
-    for (idx, (key, desc)) in items.iter().enumerate() {
+    let end = (scroll_offset + body_rows).min(items.len());
+    for (idx, (key, desc)) in items.iter().enumerate().take(end).skip(scroll_offset) {
         let val = get_config_flag(cfg, key).unwrap_or(false);
         let pointer = if idx == cursor { "\x1b[1;36m>\x1b[0m" } else { " " };
         let badge = if val {
