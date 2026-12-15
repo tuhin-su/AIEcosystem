@@ -381,8 +381,14 @@ async fn openai_models_endpoint(State(state): State<ApiState>, headers: HeaderMa
                 "id": model.id,
                 "object": "model",
                 "created": 0,
-                "owned_by": "aiecosystem",
+                "owned_by": if model.is_external() {
+                    model.provider.as_deref().unwrap_or("external")
+                } else {
+                    "aiecosystem"
+                },
                 "backend": model.backend.as_deref().unwrap_or("llama"),
+                "provider": model.provider,
+                "remote_model": model.remote_model,
                 "primary": model.id == primary_id,
                 "configured_primary": model.id == configured_primary_id,
                 "active": active_gpu_id.as_deref() == Some(model.id.as_str()),
@@ -568,6 +574,30 @@ async fn openai_chat_completions_endpoint(
         Ok(OpenAiChatResponse::UpstreamError { status, body }) => {
             let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
             (code, Json(body)).into_response()
+        }
+        Ok(OpenAiChatResponse::SseChannel { mut rx, lease }) => {
+            let (tx, out_rx) = mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(16);
+            tokio::spawn(async move {
+                let _lease = lease;
+                while let Some(item) = rx.recv().await {
+                    if tx.send(item).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                .header(header::CACHE_CONTROL, "no-cache")
+                .body(Body::from_stream(ChannelByteStream { rx: out_rx }))
+                .unwrap_or_else(|err| {
+                    api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "stream_init_failed",
+                        err.to_string(),
+                    )
+                })
         }
         Ok(OpenAiChatResponse::Stream { mut response, lease }) => {
             let (tx, rx) = mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(16);
@@ -1270,6 +1300,56 @@ async fn run_ollama_completion(
             let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
             (code, Json(body)).into_response()
         }
+        Ok(OpenAiChatResponse::SseChannel { rx: mut sse_rx, lease }) => {
+            let (tx, rx) = mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(16);
+            let stream_model = model_id.clone();
+            tokio::spawn(async move {
+                let _lease = lease;
+                let mut sse_buf = String::new();
+                let mut sent_done = false;
+                while let Some(item) = sse_rx.recv().await {
+                    match item {
+                        Ok(bytes) => {
+                            if !process_sse_chunk_for_ollama(
+                                &bytes,
+                                &mut sse_buf,
+                                &stream_model,
+                                is_generate,
+                                &tx,
+                                &mut sent_done,
+                            )
+                            .await
+                            {
+                                return;
+                            }
+                            if sent_done {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(err)).await;
+                            return;
+                        }
+                    }
+                }
+                if !sent_done {
+                    send_ollama_done(&stream_model, is_generate, &tx).await;
+                }
+            });
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")
+                .header(header::CACHE_CONTROL, "no-cache")
+                .body(Body::from_stream(ChannelByteStream { rx }))
+                .unwrap_or_else(|err| {
+                    api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "stream_init_failed",
+                        err.to_string(),
+                    )
+                })
+        }
         Ok(OpenAiChatResponse::Stream { mut response, lease }) => {
             let (tx, rx) = mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(16);
             let stream_model = model_id.clone();
@@ -1283,58 +1363,17 @@ async fn run_ollama_completion(
                         chunk = response.chunk() => {
                             match chunk {
                                 Ok(Some(bytes)) => {
-                                    sse_buf.push_str(&String::from_utf8_lossy(&bytes));
-                                    while let Some(pos) = sse_buf.find('\n') {
-                                        let line = sse_buf[..pos].trim().to_string();
-                                        sse_buf.drain(..=pos);
-                                        let Some(data) = line.strip_prefix("data: ") else {
-                                            continue;
-                                        };
-                                        if data == "[DONE]" {
-                                            let done_obj = if is_generate {
-                                                json!({
-                                                    "model": stream_model,
-                                                    "created_at": chrono::Utc::now().to_rfc3339(),
-                                                    "response": "",
-                                                    "done": true,
-                                                    "done_reason": "stop",
-                                                })
-                                            } else {
-                                                json!({
-                                                    "model": stream_model,
-                                                    "created_at": chrono::Utc::now().to_rfc3339(),
-                                                    "message": {"role": "assistant", "content": ""},
-                                                    "done": true,
-                                                    "done_reason": "stop",
-                                                })
-                                            };
-                                            let _ = tx.send(Ok(Bytes::from(format!("{done_obj}\n")))).await;
-                                            sent_done = true;
-                                            break;
-                                        }
-                                        if let Ok(ev) = serde_json::from_str::<Value>(data)
-                                            && let Some(delta_text) = ev.pointer("/choices/0/delta/content").and_then(Value::as_str)
-                                            && !delta_text.is_empty()
-                                        {
-                                            let chunk_obj = if is_generate {
-                                                json!({
-                                                    "model": stream_model,
-                                                    "created_at": chrono::Utc::now().to_rfc3339(),
-                                                    "response": delta_text,
-                                                    "done": false,
-                                                })
-                                            } else {
-                                                json!({
-                                                    "model": stream_model,
-                                                    "created_at": chrono::Utc::now().to_rfc3339(),
-                                                    "message": {"role": "assistant", "content": delta_text},
-                                                    "done": false,
-                                                })
-                                            };
-                                            if tx.send(Ok(Bytes::from(format!("{chunk_obj}\n")))).await.is_err() {
-                                                return;
-                                            }
-                                        }
+                                    if !process_sse_chunk_for_ollama(
+                                        &bytes,
+                                        &mut sse_buf,
+                                        &stream_model,
+                                        is_generate,
+                                        &tx,
+                                        &mut sent_done,
+                                    )
+                                    .await
+                                    {
+                                        return;
                                     }
                                     if sent_done {
                                         break;
@@ -1342,22 +1381,7 @@ async fn run_ollama_completion(
                                 }
                                 Ok(None) => {
                                     if !sent_done {
-                                        let done_obj = if is_generate {
-                                            json!({
-                                                "model": stream_model,
-                                                "created_at": chrono::Utc::now().to_rfc3339(),
-                                                "response": "",
-                                                "done": true,
-                                            })
-                                        } else {
-                                            json!({
-                                                "model": stream_model,
-                                                "created_at": chrono::Utc::now().to_rfc3339(),
-                                                "message": {"role": "assistant", "content": ""},
-                                                "done": true,
-                                            })
-                                        };
-                                        let _ = tx.send(Ok(Bytes::from(format!("{done_obj}\n")))).await;
+                                        send_ollama_done(&stream_model, is_generate, &tx).await;
                                     }
                                     break;
                                 }
@@ -1633,6 +1657,78 @@ fn parse_point(args: &Value) -> Result<Option<(f32, f32)>> {
         bail!("Segmentation point x and y values must be normalized from 0 to 1");
     }
     Ok(Some((x as f32, y as f32)))
+}
+
+async fn send_ollama_done(
+    stream_model: &str,
+    is_generate: bool,
+    tx: &mpsc::Sender<std::result::Result<Bytes, std::io::Error>>,
+) {
+    let done_obj = if is_generate {
+        json!({
+            "model": stream_model,
+            "created_at": chrono::Utc::now().to_rfc3339(),
+            "response": "",
+            "done": true,
+            "done_reason": "stop",
+        })
+    } else {
+        json!({
+            "model": stream_model,
+            "created_at": chrono::Utc::now().to_rfc3339(),
+            "message": {"role": "assistant", "content": ""},
+            "done": true,
+            "done_reason": "stop",
+        })
+    };
+    let _ = tx.send(Ok(Bytes::from(format!("{done_obj}\n")))).await;
+}
+
+async fn process_sse_chunk_for_ollama(
+    bytes: &Bytes,
+    sse_buf: &mut String,
+    stream_model: &str,
+    is_generate: bool,
+    tx: &mpsc::Sender<std::result::Result<Bytes, std::io::Error>>,
+    sent_done: &mut bool,
+) -> bool {
+    sse_buf.push_str(&String::from_utf8_lossy(bytes));
+    while let Some(pos) = sse_buf.find('\n') {
+        let line = sse_buf[..pos].trim().to_string();
+        sse_buf.drain(..=pos);
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        if data == "[DONE]" {
+            send_ollama_done(stream_model, is_generate, tx).await;
+            *sent_done = true;
+            return true;
+        }
+        if let Ok(ev) = serde_json::from_str::<Value>(data)
+            && let Some(delta_text) = ev.pointer("/choices/0/delta/content").and_then(Value::as_str)
+            && !delta_text.is_empty()
+        {
+            let chunk_obj = if is_generate {
+                json!({
+                    "model": stream_model,
+                    "created_at": chrono::Utc::now().to_rfc3339(),
+                    "response": delta_text,
+                    "done": false,
+                })
+            } else {
+                json!({
+                    "model": stream_model,
+                    "created_at": chrono::Utc::now().to_rfc3339(),
+                    "message": {"role": "assistant", "content": delta_text},
+                    "done": false,
+                })
+            };
+            if tx.send(Ok(Bytes::from(format!("{chunk_obj}\n")))).await.is_err() {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]
