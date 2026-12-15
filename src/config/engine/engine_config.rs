@@ -16,6 +16,7 @@ pub struct EngineConfig {
     pub manifest_path: PathBuf,
     pub hardware_profile_path: PathBuf,
     pub secrets_file: PathBuf,
+    pub soul_path: PathBuf,
     pub single_model_mode: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub primary_model: Option<String>,
@@ -46,6 +47,7 @@ impl Default for EngineConfig {
             manifest_path: PathBuf::from("models/manifest.toml"),
             hardware_profile_path: PathBuf::from("config/hardware_profile.toml"),
             secrets_file: PathBuf::from("config/secrets.json"),
+            soul_path: PathBuf::from("config/SOUL.md"),
             single_model_mode: false,
             primary_model: None,
             always_load_when_idle: None,
@@ -100,6 +102,7 @@ impl EngineConfig {
         self.manifest_path = resolve_under(home, &self.manifest_path);
         self.hardware_profile_path = resolve_under(home, &self.hardware_profile_path);
         self.secrets_file = resolve_under(home, &self.secrets_file);
+        self.soul_path = resolve_under(home, &self.soul_path);
         self.api.token_file = resolve_under(home, &self.api.token_file);
     }
 

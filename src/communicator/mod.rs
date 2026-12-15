@@ -13,7 +13,7 @@ use axum::{
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use base64::Engine;
 use futures_core::Stream;
@@ -38,6 +38,12 @@ pub(crate) fn build_router(state: ApiState) -> Router {
             .route("/v1/models", get(openai_models_endpoint))
             .route("/v1/ps", get(live_ps_endpoint))
             .route("/v1/brain/topology", get(brain_topology_endpoint))
+            .route(
+                "/v1/brain/soul",
+                get(soul_get_endpoint).post(soul_set_endpoint),
+            )
+            .route("/v1/brain/soul/remember", post(soul_remember_endpoint))
+            .route("/v1/brain/soul/memory", delete(soul_clear_memory_endpoint))
             .route("/v1/config/reload", post(config_reload_endpoint))
             .route("/v1/debug/stream", get(live_debug_stream_endpoint))
             .route("/v1/chat/completions", post(openai_chat_completions_endpoint))
@@ -407,6 +413,117 @@ async fn brain_topology_endpoint(State(state): State<ApiState>, headers: HeaderM
         return unauthorized_response();
     }
     (StatusCode::OK, Json(state.supervisor.brain_topology_json())).into_response()
+}
+
+async fn soul_get_endpoint(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state.token) {
+        return unauthorized_response();
+    }
+    (StatusCode::OK, Json(state.supervisor.soul_snapshot_json())).into_response()
+}
+
+async fn soul_set_endpoint(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !authorized(&headers, &state.token) {
+        return unauthorized_response();
+    }
+    let Some(content) = body
+        .get("soul_md")
+        .or_else(|| body.get("content"))
+        .and_then(Value::as_str)
+    else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "missing_soul_content",
+            "'soul_md' string is required",
+        );
+    };
+    match state.supervisor.write_soul(content) {
+        Ok(_) => (StatusCode::OK, Json(state.supervisor.soul_snapshot_json())).into_response(),
+        Err(err) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "soul_write_failed",
+            err.to_string(),
+        ),
+    }
+}
+
+async fn soul_remember_endpoint(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !authorized(&headers, &state.token) {
+        return unauthorized_response();
+    }
+    let note = body
+        .get("note")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if note.is_empty() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "missing_note",
+            "'note' must be a non-empty string",
+        );
+    }
+    let kind = body
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("reflection");
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| state.supervisor.primary_model_id());
+    match state.supervisor.remember_soul_note(kind, &model, note) {
+        Ok(entry) => (
+            StatusCode::OK,
+            Json(json!({
+                "added": entry.is_some(),
+                "entry": entry,
+                "memories": state.supervisor.soul_memories(),
+            })),
+        )
+            .into_response(),
+        Err(err) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "soul_memory_failed",
+            err.to_string(),
+        ),
+    }
+}
+
+async fn soul_clear_memory_endpoint(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state.token) {
+        return unauthorized_response();
+    }
+    match state.supervisor.clear_soul_memory() {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({
+                "cleared": true,
+                "memories": state.supervisor.soul_memories(),
+            })),
+        )
+            .into_response(),
+        Err(err) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "soul_memory_clear_failed",
+            err.to_string(),
+        ),
+    }
 }
 
 async fn config_reload_endpoint(State(state): State<ApiState>, headers: HeaderMap) -> Response {
@@ -2084,8 +2201,31 @@ capabilities = ["upscale"]
         let ps_ok = live_ps_endpoint(State(state.clone()), headers.clone()).await;
         assert_eq!(ps_ok.status(), StatusCode::OK);
 
-        let ollama_ps = ollama_ps_endpoint(State(state.clone()), headers).await;
+        let ollama_ps = ollama_ps_endpoint(State(state.clone()), headers.clone()).await;
         assert_eq!(ollama_ps.status(), StatusCode::OK);
+
+        let soul_unauth = soul_get_endpoint(State(state.clone()), HeaderMap::new()).await;
+        assert_eq!(soul_unauth.status(), StatusCode::UNAUTHORIZED);
+        let soul_ok = soul_get_endpoint(State(state.clone()), headers.clone()).await;
+        assert_eq!(soul_ok.status(), StatusCode::OK);
+        let soul_set = soul_set_endpoint(
+            State(state.clone()),
+            headers.clone(),
+            Json(json!({"soul_md": "# Soul\nUnified test soul."})),
+        )
+        .await;
+        assert_eq!(soul_set.status(), StatusCode::OK);
+        let soul_mem = soul_remember_endpoint(
+            State(state.clone()),
+            headers.clone(),
+            Json(json!({"kind": "preference", "note": "Keep answers concise"})),
+        )
+        .await;
+        assert_eq!(soul_mem.status(), StatusCode::OK);
+        assert_eq!(state.supervisor.soul_memories().len(), 1);
+        let soul_clear = soul_clear_memory_endpoint(State(state.clone()), headers).await;
+        assert_eq!(soul_clear.status(), StatusCode::OK);
+        assert!(state.supervisor.soul_memories().is_empty());
 
         assert!(request_mentions_8k(&json!({"prompt": "Make it 8K please"})));
         assert!(!request_mentions_8k(&json!({"prompt": "Upscale 4x"})));

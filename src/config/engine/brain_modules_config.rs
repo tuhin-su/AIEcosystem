@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 pub struct BrainModulesConfig {
     pub enabled: bool,
+    pub soul: bool,
     pub internal_brain: bool,
     pub external: bool,
     pub chat: bool,
@@ -20,6 +21,7 @@ impl Default for BrainModulesConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            soul: true,
             internal_brain: true,
             external: true,
             chat: true,

@@ -33,6 +33,11 @@ pub use brain::{InternalDelegationRequest, parse_internal_delegations};
 use brain::{
     extract_latest_image_from_messages, format_model_brain_line,
     inject_internal_brain_system_prompt, model_delegation_param_spec, split_data_url,
+    soul::{
+        SoulMemoryEntry, append_soul_memory, build_soul_system_block, clear_soul_memories,
+        inject_soul_system_prompt, load_soul_memories, parse_and_strip_soul_memories,
+        read_soul_markdown, resolve_soul_path, write_soul_markdown,
+    },
 };
 pub use enums::{OpenAiChatResponse, PlacementTarget};
 pub use external::{ExternalEndpointSpec, ExternalProviderClient};
@@ -270,6 +275,8 @@ pub struct ModelSupervisor {
     pub hardware: HardwareProfile,
     pub single_model_mode: bool,
     brain_config: std::sync::RwLock<BrainModulesConfig>,
+    soul_path: std::sync::RwLock<PathBuf>,
+    soul_memory_path: PathBuf,
     secrets_file: PathBuf,
     external_providers: std::sync::RwLock<std::collections::BTreeMap<String, ExternalProviderConfig>>,
     pub always_load_when_idle: bool,
@@ -745,12 +752,20 @@ impl ModelSupervisor {
         live_sys.refresh_cpu_usage();
         live_sys.refresh_processes(ProcessesToUpdate::All, true);
 
+        let soul_memory_path = if config.data_dir.is_absolute() {
+            config.data_dir.join("soul_memory.json")
+        } else {
+            root_dir.join(&config.data_dir).join("soul_memory.json")
+        };
+
         Ok(Arc::new(Self {
             root_dir,
             manifest,
             hardware,
             single_model_mode,
             brain_config: std::sync::RwLock::new(config.brain.clone()),
+            soul_path: std::sync::RwLock::new(config.soul_path.clone()),
+            soul_memory_path,
             secrets_file: config.secrets_file.clone(),
             external_providers: std::sync::RwLock::new(config.external_providers.clone()),
             always_load_when_idle,
@@ -867,9 +882,182 @@ impl ModelSupervisor {
     pub fn reload_brain_config(&self, config_path: &Path) -> Result<BrainModulesConfig> {
         let cfg = EngineConfig::load_existing_or_default(config_path)?;
         *self.brain_config.write().unwrap() = cfg.brain.clone();
+        *self.soul_path.write().unwrap() = cfg.soul_path.clone();
         *self.external_providers.write().unwrap() = cfg.external_providers.clone();
         self.emit_live_event("CONFIG", None, "Reloaded brain module config from disk");
         Ok(cfg.brain)
+    }
+
+    pub fn soul_enabled(&self) -> bool {
+        let cfg = self.brain_config();
+        cfg.enabled && cfg.soul
+    }
+
+    pub fn resolved_soul_path(&self) -> PathBuf {
+        let configured = self.soul_path.read().unwrap().clone();
+        resolve_soul_path(&self.root_dir, &configured)
+    }
+
+    pub fn read_soul(&self) -> String {
+        let configured = self.soul_path.read().unwrap().clone();
+        read_soul_markdown(&self.root_dir, &configured)
+    }
+
+    pub fn write_soul(&self, content: &str) -> Result<PathBuf> {
+        let configured = self.soul_path.read().unwrap().clone();
+        let written = write_soul_markdown(&self.root_dir, &configured, content)?;
+        self.emit_live_event(
+            "SOUL",
+            None,
+            format!("Updated SOUL.md ({} bytes)", content.len()),
+        );
+        Ok(written)
+    }
+
+    pub fn soul_memories(&self) -> Vec<SoulMemoryEntry> {
+        load_soul_memories(&self.soul_memory_path)
+    }
+
+    pub fn remember_soul_note(
+        &self,
+        kind: &str,
+        model_id: &str,
+        note: &str,
+    ) -> Result<Option<SoulMemoryEntry>> {
+        let saved = append_soul_memory(&self.soul_memory_path, kind, model_id, note)?;
+        if let Some(ref entry) = saved {
+            self.emit_live_event(
+                "SOUL_MEM",
+                Some(model_id),
+                format!("Remembered ({}) {}", entry.kind, entry.note),
+            );
+        }
+        Ok(saved)
+    }
+
+    pub fn clear_soul_memory(&self) -> Result<()> {
+        clear_soul_memories(&self.soul_memory_path)?;
+        self.emit_live_event("SOUL_MEM", None, "Cleared episodic soul memory");
+        Ok(())
+    }
+
+    pub fn build_self_state_summary(&self, active_model_id: &str) -> String {
+        let active_model = self.find_available_model(active_model_id);
+        let active_caps = active_model
+            .and_then(|m| m.capabilities.as_deref())
+            .map(|c| c.join(", "))
+            .unwrap_or_else(|| "chat".to_string());
+        let active_backend = active_model
+            .and_then(|m| m.backend.as_deref())
+            .unwrap_or("llama");
+        let active_purpose = active_model
+            .and_then(|m| m.purpose.as_deref())
+            .unwrap_or("General local assistant");
+
+        let gpu_line = if let Some(gpu) = self.hardware.gpus.first() {
+            let free_mib = current_free_vram_mib().unwrap_or(gpu.vram_free_mib);
+            format!(
+                "{} ({} / {} MiB VRAM free)",
+                gpu.name, free_mib, gpu.vram_total_mib
+            )
+        } else {
+            "CPU/RAM only (no discrete GPU detected)".to_string()
+        };
+        let gaming_now = *self.gaming_active.lock().unwrap();
+        let on_ac = *self.on_ac_power.lock().unwrap();
+        let available: Vec<String> = self
+            .available_models()
+            .map(|m| {
+                let caps = m.capabilities.as_deref().unwrap_or(&[]).join(",");
+                format!("{}[{}]", m.id, caps)
+            })
+            .collect();
+        let cfg = self.brain_config();
+
+        [
+            format!(
+                "- Active Voice: {active_model_id} (backend={active_backend}, caps=[{active_caps}]) - {active_purpose}"
+            ),
+            format!(
+                "- Hardware: GPU={gpu_line} | Host RAM={} MiB | Optimal CPU threads={} | Power={} | Gaming mode={}",
+                self.hardware.ram_total_mib,
+                self.hardware.optimal_threads,
+                if on_ac { "AC" } else { "Battery" },
+                if gaming_now {
+                    "ACTIVE (conserving GPU)"
+                } else {
+                    "idle"
+                }
+            ),
+            format!(
+                "- Engine Brain: primary={} | coupled_brain={} | modules(vision={}, image_gen={}, ocr={}, embed={}, upscale={}, seg={}, features={}) | peer_models=[{}]",
+                self.primary_model_id(),
+                cfg.enabled && cfg.internal_brain,
+                cfg.vision,
+                cfg.image_generation,
+                cfg.ocr,
+                cfg.embeddings,
+                cfg.upscale,
+                cfg.segmentation,
+                cfg.visual_features,
+                available.join(", ")
+            ),
+        ]
+        .join("\n")
+    }
+
+    pub fn build_soul_prompt_block(&self, active_model_id: &str) -> String {
+        let soul_md = self.read_soul();
+        let self_state = self.build_self_state_summary(active_model_id);
+        let memories = self.soul_memories();
+        build_soul_system_block(&soul_md, &self_state, &memories)
+    }
+
+    pub fn soul_snapshot_json(&self) -> Value {
+        let primary = self.primary_model_id();
+        json!({
+            "enabled": self.soul_enabled(),
+            "soul_path": self.resolved_soul_path(),
+            "memory_path": self.soul_memory_path,
+            "soul_md": self.read_soul(),
+            "self_state": self.build_self_state_summary(&primary),
+            "memories": self.soul_memories(),
+        })
+    }
+
+    fn process_soul_memories_in_response(&self, model_id: &str, body: &mut Value) {
+        let Some(raw) = body
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            return;
+        };
+        let (cleaned, notes) = parse_and_strip_soul_memories(&raw);
+        if notes.is_empty() {
+            return;
+        }
+        if let Some(obj) = body
+            .pointer_mut("/choices/0/message")
+            .and_then(Value::as_object_mut)
+        {
+            obj.insert("content".to_string(), json!(cleaned));
+        }
+        let mut added = Vec::new();
+        for (kind, note) in notes {
+            match self.remember_soul_note(&kind, model_id, &note) {
+                Ok(Some(entry)) => added.push(entry),
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!("Failed to persist soul memory from '{model_id}': {err}");
+                }
+            }
+        }
+        if !added.is_empty()
+            && let Some(obj) = body.as_object_mut()
+        {
+            obj.insert("aieco_soul_memories_added".to_string(), json!(added));
+        }
     }
 
     pub fn resolve_external_kind(&self, model: &ManifestModel) -> ExternalProviderKind {
@@ -2208,6 +2396,10 @@ impl ModelSupervisor {
             .as_object_mut()
             .and_then(|obj| obj.remove("internal_brain"))
             .and_then(|v| v.as_bool());
+        let explicit_soul = payload
+            .as_object_mut()
+            .and_then(|obj| obj.remove("soul"))
+            .and_then(|v| v.as_bool());
         let allowed_models: Option<Vec<String>> = payload
             .as_object_mut()
             .and_then(|obj| obj.remove("allowed_models"))
@@ -2240,6 +2432,22 @@ impl ModelSupervisor {
                 None => !has_external_tools && has_other_models,
             };
 
+        let is_ocr_only = self
+            .find_available_model(model_id)
+            .is_some_and(|m| m.backend.as_deref() == Some("llama_ocr2"));
+        let soul_active = self.soul_enabled() && explicit_soul.unwrap_or(true) && !is_ocr_only;
+
+        if soul_active {
+            if let Some(Value::Array(msgs)) =
+                payload.as_object_mut().and_then(|obj| obj.remove("messages"))
+            {
+                let soul_block = self.build_soul_prompt_block(model_id);
+                payload["messages"] = Value::Array(inject_soul_system_prompt(msgs, &soul_block));
+            }
+        } else if let Some(obj) = payload.as_object_mut() {
+            obj.insert("_aieco_suppress_soul".to_string(), json!(true));
+        }
+
         if !internal_brain_enabled {
             return self.run_single_chat_completion(model_id, &mut payload).await;
         }
@@ -2264,6 +2472,7 @@ impl ModelSupervisor {
         let mut working_messages = inject_internal_brain_system_prompt(base_messages, &brain_prompt);
         let mut delegation_chain: Vec<String> = Vec::new();
         let mut exchange = DelegationExchangeState::default();
+        let mut accumulated_soul_memories: Vec<Value> = Vec::new();
         let caller_supports_vision = self
             .find_available_model(model_id)
             .is_some_and(|m| m.supports("vision"));
@@ -2275,6 +2484,9 @@ impl ModelSupervisor {
                 && !delegation_chain.is_empty()
                 && hop == max_hops;
             payload["stream"] = json!(use_native_stream);
+            if !soul_active {
+                payload["_aieco_suppress_soul"] = json!(true);
+            }
             payload["messages"] = Value::Array(std::mem::take(&mut working_messages));
 
             let resp = self.run_single_chat_completion(model_id, &mut payload).await?;
@@ -2286,6 +2498,12 @@ impl ModelSupervisor {
             }
             match resp {
                 OpenAiChatResponse::Json(mut body) => {
+                    if let Some(Value::Array(hop_memories)) = body
+                        .as_object_mut()
+                        .and_then(|obj| obj.remove("aieco_soul_memories_added"))
+                    {
+                        accumulated_soul_memories.extend(hop_memories);
+                    }
                     let content = body
                         .pointer("/choices/0/message/content")
                         .and_then(Value::as_str)
@@ -2326,6 +2544,7 @@ impl ModelSupervisor {
                                     &req,
                                     &working_messages,
                                     suppress_thinking,
+                                    soul_active,
                                     &mut exchange,
                                 )
                                 .await
@@ -2373,6 +2592,9 @@ impl ModelSupervisor {
                     }
                     if !exchange.artifacts.is_empty() {
                         body["aieco_artifacts"] = json!(exchange.artifacts);
+                    }
+                    if !accumulated_soul_memories.is_empty() {
+                        body["aieco_soul_memories_added"] = Value::Array(accumulated_soul_memories);
                     }
                     return Ok(OpenAiChatResponse::Json(body));
                 }
@@ -2467,6 +2689,16 @@ impl ModelSupervisor {
             .and_then(|obj| obj.remove("_aieco_suppress_thinking"))
             .and_then(|v| v.as_bool())
             .unwrap_or(self.disable_thinking);
+        let suppress_soul = payload
+            .as_object_mut()
+            .and_then(|obj| obj.remove("_aieco_suppress_soul"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let soul_capture_active = self.soul_enabled()
+            && !suppress_soul
+            && self
+                .find_available_model(model_id)
+                .is_some_and(|m| m.backend.as_deref() != Some("llama_ocr2"));
         let (placement, external_model_opt) = {
             let model = self
                 .find_available_model(model_id)
@@ -2516,6 +2748,9 @@ impl ModelSupervisor {
             return match ext_resp {
                 OpenAiChatResponse::Json(mut body) => {
                     clean_openai_chat_response(&mut body, suppress_thinking);
+                    if soul_capture_active {
+                        self.process_soul_memories_in_response(model_id, &mut body);
+                    }
                     let comp = body
                         .pointer("/usage/completion_tokens")
                         .and_then(Value::as_u64)
@@ -2631,6 +2866,9 @@ impl ModelSupervisor {
             let mut body: Value = resp.json().await?;
             body["model"] = json!(model_id);
             clean_openai_chat_response(&mut body, suppress_thinking);
+            if soul_capture_active {
+                self.process_soul_memories_in_response(model_id, &mut body);
+            }
             let comp = body
                 .pointer("/usage/completion_tokens")
                 .and_then(Value::as_u64)
@@ -3319,6 +3557,9 @@ impl ModelSupervisor {
         json!({
             "brain_enabled": brain_cfg.enabled,
             "coupled_brain": brain_cfg.enabled && brain_cfg.internal_brain,
+            "soul_enabled": self.soul_enabled(),
+            "soul_path": self.resolved_soul_path(),
+            "soul_memories_count": self.soul_memories().len(),
             "modules": brain_cfg,
             "primary_model": self.primary_model_id(),
             "hardware": {
@@ -3451,6 +3692,7 @@ impl ModelSupervisor {
         req: &InternalDelegationRequest,
         conversation_messages: &[Value],
         suppress_thinking: bool,
+        soul_active: bool,
         exchange: &mut DelegationExchangeState,
     ) -> Result<String> {
         let model = self
@@ -3500,6 +3742,12 @@ impl ModelSupervisor {
             }
             target_messages.push(json!({"role": "user", "content": user_content}));
 
+            let peer_soul_active = soul_active && backend != "llama_ocr2";
+            if peer_soul_active {
+                let soul_block = self.build_soul_prompt_block(&model.id);
+                target_messages = inject_soul_system_prompt(target_messages, &soul_block);
+            }
+
             let effective_suppress = req.disable_thinking.unwrap_or(suppress_thinking);
             apply_concise_and_thinking_controls(
                 &mut target_messages,
@@ -3514,6 +3762,9 @@ impl ModelSupervisor {
                 "internal_brain": false,
                 "_aieco_suppress_thinking": effective_suppress,
             });
+            if !peer_soul_active {
+                target_payload["_aieco_suppress_soul"] = json!(true);
+            }
             if let Some(temp) = req.temperature {
                 target_payload["temperature"] = json!(temp);
             }
@@ -3862,35 +4113,6 @@ impl ModelSupervisor {
         }
         Ok(extract_latest_image_from_messages(conversation_messages)
             .map(|(m, b)| (Cow::Borrowed(m), Cow::Borrowed(b))))
-    }
-
-    fn resolve_delegation_image_data_url<'a>(
-        &self,
-        req: &'a InternalDelegationRequest,
-        conversation_messages: &'a [Value],
-    ) -> Result<Option<Cow<'a, str>>> {
-        if let Some(raw) = req.image_base64.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if raw.starts_with("data:") {
-                return Ok(Some(Cow::Borrowed(raw)));
-            }
-            return Ok(Some(Cow::Owned(format!("data:image/png;base64,{raw}"))));
-        }
-        if req.image_path.as_deref().is_none_or(|s| s.trim().is_empty()) {
-            for msg in conversation_messages.iter().rev() {
-                if let Some(parts) = msg.get("content").and_then(Value::as_array) {
-                    for part in parts.iter().rev() {
-                        if let Some(url) = part.pointer("/image_url/url").and_then(Value::as_str)
-                            && url.starts_with("data:")
-                        {
-                            return Ok(Some(Cow::Borrowed(url)));
-                        }
-                    }
-                }
-            }
-        }
-        Ok(self
-            .resolve_delegation_image_base64(req, conversation_messages)?
-            .map(|(mime, b64)| Cow::Owned(format!("data:{mime};base64,{b64}"))))
     }
 }
 
@@ -4923,5 +5145,134 @@ capabilities = ["embeddings"]
         let parsed: Value = serde_json::from_str(&emb_summary).unwrap();
         assert_eq!(parsed["count"], 2);
         assert_eq!(parsed["pairwise_cosine"][0]["cosine"], 0.0);
+    }
+
+    #[tokio::test]
+    async fn soul_injection_self_state_and_memory_reflection_work() {
+        use axum::{Json, Router, http::StatusCode, routing::post};
+        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+        use tokio::net::TcpListener;
+
+        let seen_system = StdArc::new(StdMutex::new(Vec::<String>::new()));
+        let seen_ref = StdArc::clone(&seen_system);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let app = Router::new().route(
+                "/v1/chat/completions",
+                post(move |Json(body): Json<Value>| {
+                    let seen = StdArc::clone(&seen_ref);
+                    async move {
+                        let sys = body["messages"]
+                            .as_array()
+                            .and_then(|arr| arr.first())
+                            .and_then(|m| m["content"].as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        seen.lock().unwrap().push(sys);
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "id": "soul-test-1",
+                                "object": "chat.completion",
+                                "created": 0,
+                                "model": body["model"],
+                                "choices": [{
+                                    "index": 0,
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "Understood.\n<aieco_memory>{\"kind\":\"preference\",\"note\":\"Keep architecture grounded in Rust\"}</aieco_memory>"
+                                    },
+                                    "finish_reason": "stop"
+                                }],
+                                "usage": {"prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 18}
+                            })),
+                        )
+                    }
+                }),
+            );
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let root = TempRoot::new("soul-runtime");
+        root.touch("runtimes/llama.cpp/llama-b13171/llama-server");
+        root.touch("models/primary.gguf");
+        root.write(
+            "models/manifest.toml",
+            "[[models]]\nid = \"primary\"\npath = \"models/primary.gguf\"\ncapabilities = [\"chat\"]\n",
+        );
+        root.write(
+            "config/SOUL.md",
+            "# Test Soul\n\nI am the unified voice of TestAIEco.",
+        );
+
+        let mut cfg = EngineConfig::default();
+        cfg.resolve_paths(&root.path);
+        cfg.ensure_dirs().unwrap();
+        let mut secrets = SecretStore::default();
+        secrets.set("provider:openai", "sk-mock-soul");
+        secrets.save(&cfg.secrets_file).unwrap();
+        cfg.models.insert(
+            "soul_peer".to_string(),
+            crate::config::ModelConfigOverride {
+                enabled: Some(true),
+                backend: Some("external".to_string()),
+                provider: Some("openai".to_string()),
+                remote_model: Some("gpt-4o-mini".to_string()),
+                base_url: Some(format!("http://{addr}/v1")),
+                secret_ref: Some("provider:openai".to_string()),
+                purpose: Some("Unified voice peer".to_string()),
+                capabilities: Some(vec!["chat".to_string()]),
+                ..Default::default()
+            },
+        );
+
+        let sup = ModelSupervisor::load(root.path.clone(), &cfg, dummy_hardware()).unwrap();
+        assert!(sup.soul_enabled());
+
+        let resp = sup
+            .openai_chat_completions(
+                "soul_peer",
+                json!({
+                    "model": "soul_peer",
+                    "messages": [{"role": "user", "content": "Who are you?"}],
+                    "internal_brain": false
+                }),
+            )
+            .await
+            .unwrap();
+        match resp {
+            OpenAiChatResponse::Json(body) => {
+                assert_eq!(body["choices"][0]["message"]["content"], "Understood.");
+                assert_eq!(
+                    body["aieco_soul_memories_added"][0]["note"],
+                    "Keep architecture grounded in Rust"
+                );
+            }
+            _ => panic!("expected Json"),
+        }
+
+        // Second turn should now include the stored episodic memory inside [AIECO_EPISODIC_MEMORY].
+        let _ = sup
+            .openai_chat_completions(
+                "soul_peer",
+                json!({
+                    "model": "soul_peer",
+                    "messages": [{"role": "user", "content": "Recall preference"}],
+                    "internal_brain": false
+                }),
+            )
+            .await
+            .unwrap();
+
+        let captured = seen_system.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert!(captured[0].contains("[AIECO_SOUL]"));
+        assert!(captured[0].contains("unified voice of TestAIEco"));
+        assert!(captured[0].contains("[AIECO_SELF_STATE]"));
+        assert!(captured[0].contains("Active Voice: soul_peer"));
+        assert!(captured[1].contains("[AIECO_EPISODIC_MEMORY]"));
+        assert!(captured[1].contains("Keep architecture grounded in Rust"));
     }
 }

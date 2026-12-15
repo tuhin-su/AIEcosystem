@@ -1,4 +1,5 @@
 mod internal_delegation_request;
+pub mod soul;
 
 pub use internal_delegation_request::{InternalDelegationRequest, parse_internal_delegations};
 pub(crate) use internal_delegation_request::{

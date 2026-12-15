@@ -150,6 +150,54 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
     match req.get("action").and_then(Value::as_str).unwrap_or("") {
         "ps" => json!({"ok": true, "ps": sup.live_ps_snapshot()}),
         "topology" => json!({"ok": true, "topology": sup.brain_topology_json()}),
+        "soul_get" => json!({"ok": true, "soul": sup.soul_snapshot_json()}),
+        "soul_set" => {
+            let Some(content) = req
+                .get("soul_md")
+                .or_else(|| req.get("content"))
+                .and_then(Value::as_str)
+            else {
+                return json!({"ok": false, "error": "'soul_md' string is required"});
+            };
+            match sup.write_soul(content) {
+                Ok(_) => json!({"ok": true, "soul": sup.soul_snapshot_json()}),
+                Err(err) => json!({"ok": false, "error": err.to_string()}),
+            }
+        }
+        "soul_remember" => {
+            let note = req
+                .get("note")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if note.is_empty() {
+                return json!({"ok": false, "error": "'note' must be a non-empty string"});
+            }
+            let kind = req
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("reflection");
+            let model = req
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| sup.primary_model_id());
+            match sup.remember_soul_note(kind, &model, note) {
+                Ok(entry) => json!({
+                    "ok": true,
+                    "added": entry.is_some(),
+                    "entry": entry,
+                    "memories": sup.soul_memories(),
+                }),
+                Err(err) => json!({"ok": false, "error": err.to_string()}),
+            }
+        }
+        "soul_clear" => match sup.clear_soul_memory() {
+            Ok(()) => json!({"ok": true, "cleared": true, "memories": sup.soul_memories()}),
+            Err(err) => json!({"ok": false, "error": err.to_string()}),
+        },
         "reload" => match sup.reload_brain_config(cfg_path) {
             Ok(brain) => json!({"ok": true, "brain": brain}),
             Err(err) => json!({"ok": false, "error": err.to_string()}),
