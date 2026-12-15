@@ -94,11 +94,6 @@ pub fn parse_internal_delegations(content: &str) -> Option<Vec<InternalDelegatio
     }
 }
 
-/// Parses a single `<aieco_delegate>{...}</aieco_delegate>` directive from model output.
-pub fn parse_internal_delegation(content: &str) -> Option<InternalDelegationRequest> {
-    parse_internal_delegations(content).and_then(|mut v| v.drain(..).next())
-}
-
 pub(crate) fn inject_internal_brain_system_prompt(
     mut messages: Vec<Value>,
     brain_prompt: &str,
