@@ -131,6 +131,12 @@ fn resolve_requested_model<'a>(
     supervisor: &'a ModelSupervisor,
     requested: Option<&str>,
 ) -> std::result::Result<&'a ManifestModel, (StatusCode, String)> {
+    if !supervisor.brain_config().enabled {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Brain core is disabled in config.json (brain.enabled = false)".to_string(),
+        ));
+    }
     let trimmed = requested.map(str::trim).filter(|s| !s.is_empty());
     let candidate = match trimmed {
         None | Some("default") | Some("primary") => supervisor.primary_model_id(),
@@ -156,6 +162,14 @@ fn resolve_capability_model<'a>(
     requested: Option<&str>,
     capability: &str,
 ) -> std::result::Result<&'a ManifestModel, Response> {
+    if !supervisor.brain_config().enabled {
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "brain_disabled",
+            "Brain core is disabled in config.json (brain.enabled = false)",
+        ));
+    }
     let model = match requested.map(str::trim).filter(|s| !s.is_empty() && *s != "default") {
         Some(id) => resolve_requested_model(supervisor, Some(id))
             .map_err(|(status, msg)| api_error(status, "invalid_request_error", "model_not_found", msg))?,
@@ -267,7 +281,14 @@ fn prepare_openai_chat_payload(
     };
     let requested_model = obj.get("model").and_then(Value::as_str).map(str::to_string);
     let model = resolve_requested_model(supervisor, requested_model.as_deref()).map_err(
-        |(status, msg)| api_error(status, "invalid_request_error", "model_not_found", msg),
+        |(status, msg)| {
+            let (err_type, code) = if status == StatusCode::SERVICE_UNAVAILABLE {
+                ("server_error", "brain_disabled")
+            } else {
+                ("invalid_request_error", "model_not_found")
+            };
+            api_error(status, err_type, code, msg)
+        },
     )?;
     if !matches!(
         model.backend.as_deref().unwrap_or("llama"),
