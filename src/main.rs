@@ -1,10 +1,10 @@
 use aiecosystem::{
     communicator::{ApiState, start_communicator},
     completions, config_tui,
-    config::{EngineConfig, resolve_engine_home},
+    config::{EngineConfig, ExternalProviderKind, SecretStore, resolve_engine_home},
     hardware::HardwareProfile,
     live_ui, model_package,
-    runtime::{self, ModelSupervisor},
+    runtime::{self, ExternalProviderClient, ModelSupervisor},
     security, setup,
 };
 #[cfg(test)]
@@ -135,19 +135,85 @@ enum Commands {
     Config,
     /// Enable a config flag (or open TUI if no key is given; supports 'all', 'brain.all', 'api.all', 'model:<id>').
     Enable {
-        /// Config key to set to true (e.g. brain.ocr, api.enabled, all).
+        /// Config key to set to true (e.g. brain.ocr, brain.external, api.enabled, all).
         key: Option<String>,
     },
     /// Disable a config flag (or open TUI if no key is given; supports 'all', 'brain.all', 'api.all', 'model:<id>').
     Disable {
-        /// Config key to set to false (e.g. api.enabled, brain.image_generation, all).
+        /// Config key to set to false (e.g. api.enabled, brain.external, all).
         key: Option<String>,
+    },
+    /// Register and manage external API model providers (NVIDIA, OpenRouter, Anthropic, Google, ...).
+    External {
+        #[command(subcommand)]
+        action: ExternalCommands,
     },
     /// Generate or install shell autocompletions (bash, zsh, install) for double-Tab support.
     Completions {
         /// Target shell or action: bash, zsh, or install.
         #[arg(default_value = "bash")]
         shell: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ExternalCommands {
+    /// Register an external provider model as a Brain component (interactive unless --model is passed).
+    Add {
+        /// Provider preset or profile name (nvidia, openrouter, anthropic, google, openai, groq, together, deepseek, mistral, custom).
+        provider: Option<String>,
+        /// Remote upstream model identifier (e.g. nvidia/llama-3.1-nemotron-70b-instruct, claude-3-7-sonnet-latest).
+        #[arg(long)]
+        model: Option<String>,
+        /// Local Brain model alias ID.
+        #[arg(long)]
+        id: Option<String>,
+        /// API key to store safely in config/secrets.json (0600).
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Environment variable containing the API key.
+        #[arg(long)]
+        api_key_env: Option<String>,
+        /// Override provider base URL.
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Comma-separated capabilities (e.g. chat,vision,thinking,embeddings).
+        #[arg(long)]
+        capabilities: Option<String>,
+        /// Model purpose summary shown in Brain catalogs.
+        #[arg(long)]
+        purpose: Option<String>,
+        /// Recommended context window size.
+        #[arg(long)]
+        ctx: Option<u32>,
+        /// Promote this external model as the primary Brain model.
+        #[arg(long)]
+        primary: bool,
+    },
+    /// List registered external provider models and credential status.
+    List {
+        /// Output JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Query live available model IDs from a configured external provider.
+    Models {
+        /// Provider name (nvidia, openrouter, anthropic, google, openai, ...).
+        provider: String,
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long)]
+        api_key_env: Option<String>,
+    },
+    /// Send a lightweight probe prompt to verify a registered external Brain component.
+    Test {
+        /// Registered external model ID.
+        model_id: String,
+    },
+    /// Remove a registered external model from config.json.
+    Remove {
+        /// Registered external model ID.
+        model_id: String,
     },
 }
 
@@ -219,6 +285,21 @@ async fn main() -> Result<()> {
     let home = resolve_engine_home(cli.home.as_deref());
     let config_path = resolve_config_path(&home, cli.config.as_deref())?;
     if let Some(ref reg_path) = cli.register {
+        let raw_reg = reg_path.to_string_lossy();
+        let looks_external = !reg_path.exists()
+            && (raw_reg.eq_ignore_ascii_case("external")
+                || ExternalProviderKind::from_str_name(&raw_reg).is_some()
+                || raw_reg
+                    .split_once(':')
+                    .is_some_and(|(p, _)| ExternalProviderKind::from_str_name(p).is_some()));
+        if looks_external {
+            return model_package::register_external_interactive(
+                &home,
+                &config_path,
+                Some(&raw_reg),
+            )
+            .await;
+        }
         return model_package::register_model_interactive(&home, &config_path, reg_path);
     }
     let mut config = EngineConfig::load_existing_or_default(&config_path)?;
@@ -261,6 +342,106 @@ async fn main() -> Result<()> {
             }
             return Ok(());
         }
+        Commands::External { action } => {
+            match action {
+                ExternalCommands::Add {
+                    provider,
+                    model: Some(remote_model),
+                    id,
+                    api_key,
+                    api_key_env,
+                    base_url,
+                    capabilities,
+                    purpose,
+                    ctx,
+                    primary,
+                } => {
+                    let prov_str = provider.as_deref().unwrap_or("openai");
+                    let caps = capabilities.as_deref().map(|raw| {
+                        raw.split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    });
+                    let profile = model_package::register_external_model(
+                        &home,
+                        &config_path,
+                        model_package::ExternalRegistrationInput {
+                            provider: prov_str.to_string(),
+                            remote_model: remote_model.clone(),
+                            model_id: id.clone(),
+                            api_key: api_key.clone(),
+                            api_key_env: api_key_env.clone(),
+                            base_url: base_url.clone(),
+                            purpose: purpose.clone(),
+                            capabilities: caps,
+                            recommended_ctx: *ctx,
+                            set_as_primary: *primary,
+                        },
+                    )?;
+                    println!(
+                        "Registered external Brain component '{}' ({}:{}) into {}.",
+                        profile.id,
+                        profile.provider.as_deref().unwrap_or("external"),
+                        profile.remote_model.as_deref().unwrap_or(""),
+                        config_path.display()
+                    );
+                }
+                ExternalCommands::Add { provider, .. } => {
+                    model_package::register_external_interactive(
+                        &home,
+                        &config_path,
+                        provider.as_deref(),
+                    )
+                    .await?;
+                }
+                ExternalCommands::List { json } => {
+                    model_package::list_external_models(&home, &config_path, *json)?;
+                }
+                ExternalCommands::Models {
+                    provider,
+                    base_url,
+                    api_key_env,
+                } => {
+                    let kind = ExternalProviderKind::from_str_name(provider)
+                        .ok_or_else(|| anyhow::anyhow!("Unknown provider preset '{provider}'"))?;
+                    let store = SecretStore::load(&config.secrets_file).unwrap_or_default();
+                    let (key, _) = store
+                        .resolve_api_key(
+                            "",
+                            kind.canonical_name(),
+                            api_key_env.as_deref(),
+                            None,
+                            kind.default_env_var(),
+                        )
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "No API key found for {} (set {} or add it via 'aieco external add {}')",
+                                kind.display_name(),
+                                api_key_env.as_deref().unwrap_or(kind.default_env_var()),
+                                kind.canonical_name()
+                            )
+                        })?;
+                    let list = ExternalProviderClient::list_remote_models(
+                        kind,
+                        base_url.as_deref(),
+                        &key,
+                    )
+                    .await?;
+                    for item in list {
+                        println!("{item}");
+                    }
+                }
+                ExternalCommands::Test { model_id } => {
+                    model_package::test_external_model(&home, &config_path, model_id).await?;
+                }
+                ExternalCommands::Remove { model_id } => {
+                    model_package::remove_external_model(&config_path, model_id)?;
+                }
+            }
+            return Ok(());
+        }
         _ => {}
     }
     let mut config = EngineConfig::load_or_init(&config_path)?;
@@ -278,6 +459,7 @@ async fn main() -> Result<()> {
         | Commands::Config
         | Commands::Enable { .. }
         | Commands::Disable { .. }
+        | Commands::External { .. }
         | Commands::Completions { .. } => unreachable!(),
         Commands::Status => {
             let models = supervisor
@@ -285,7 +467,12 @@ async fn main() -> Result<()> {
                 .models
                 .iter()
                 .map(|model| {
-                    let path = supervisor.resolve_asset(&model.path);
+                    let is_ext = model.is_external();
+                    let path = if is_ext {
+                        PathBuf::from(&model.path)
+                    } else {
+                        supervisor.resolve_asset(&model.path)
+                    };
                     let mmproj = model
                         .mmproj_path
                         .as_ref()
@@ -307,9 +494,11 @@ async fn main() -> Result<()> {
                         "enabled":supervisor.is_model_enabled(model),
                         "available":supervisor.model_is_available(model),
                         "backend":model.backend.as_deref().unwrap_or("llama"),
+                        "provider":model.provider,
+                        "remote_model":model.remote_model,
                         "capabilities":model.capabilities,
                         "path":path,
-                        "exists":path.is_file(),
+                        "exists":if is_ext { supervisor.model_assets_exist(model) } else { path.is_file() },
                         "mmproj_exists":mmproj.as_ref().is_none_or(|p| p.is_file()),
                         "vae_exists":vae.as_ref().is_none_or(|p| p.is_file()),
                         "encoder_exists":encoder_exists,
