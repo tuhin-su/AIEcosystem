@@ -17,7 +17,7 @@ AIECO_API := $(APP_HOME)/target/release/aieco-api
 AIECO_SETUP := $(APP_HOME)/target/release/aieco-setup
 
 .DEFAULT_GOAL := help
-.PHONY: all help check build ocr-runtime onnx-runtime optional-runtimes clean-old install init-config install-service install-service-unit prod run stop start hardware-update status uninstall clean
+.PHONY: all help check build ocr-runtime onnx-runtime optional-runtimes clean-old install init-config install-service install-service-unit prod run stop start hardware-update status python-test python-install uninstall clean
 
 all: build
 
@@ -32,6 +32,8 @@ help:
 	@echo "  make run              - Run the API service in the foreground"
 	@echo "  make stop|start       - Stop or start the user service"
 	@echo "  make status           - Show local model and API endpoint status"
+	@echo "  make python-test      - Run Python SDK unit tests"
+	@echo "  make python-install   - Register the aiecosystem Python package offline"
 	@echo "  make uninstall        - Remove the /opt app and user service; preserve project data"
 
 check-user:
@@ -86,6 +88,7 @@ install: build optional-runtimes
 	install -m 755 "$(OPT_AIECO_BRAIN)" "$(BIN_DIR)/aieco-brain"
 	install -m 755 "$(OPT_AIECO_API)" "$(BIN_DIR)/aieco-api"
 	install -m 755 "$(OPT_AIECO_SETUP)" "$(BIN_DIR)/aieco-setup"
+	$(MAKE) --no-print-directory PYTHON_PKG_DIR="$(OPT_HOME)/python" python-install
 	@if [ -f "$(USER_UNIT)" ]; then \
 		$(MAKE) --no-print-directory install-service-unit; \
 		systemctl --user try-restart aiecosystem.service 2>/dev/null || true; \
@@ -123,9 +126,26 @@ status: build
 	"$(AIECO)" --home "$(APP_HOME)" status
 	-systemctl --user --no-pager --full status aiecosystem.service
 
+python-test:
+	PYTHONPATH="$(APP_HOME)/python" python3 -m unittest discover -s "$(APP_HOME)/python/tests" -v
+
+PYTHON_PKG_DIR ?= $(APP_HOME)/python
+python-install:
+	@USER_SITE="$$(python3 -m site --user-site)"; \
+	install -d -m 755 "$$USER_SITE"; \
+	if command -v pip3 >/dev/null 2>&1 && pip3 install --no-build-isolation --no-deps --user -e "$(PYTHON_PKG_DIR)" >/dev/null 2>&1; then \
+		echo "Registered aiecosystem Python package via pip (--user -e $(PYTHON_PKG_DIR))."; \
+	else \
+		printf '%s\n' "$(PYTHON_PKG_DIR)" > "$$USER_SITE/aiecosystem.pth"; \
+		echo "Registered aiecosystem Python package via $$USER_SITE/aiecosystem.pth -> $(PYTHON_PKG_DIR)."; \
+	fi
+
 uninstall: check-user
 	-systemctl --user disable --now aiecosystem.service 2>/dev/null || true
 	rm -f "$(USER_UNIT)" "$(BIN_DIR)/aieco" "$(BIN_DIR)/aieco-brain" "$(BIN_DIR)/aieco-api" "$(BIN_DIR)/aieco-setup"
+	@USER_SITE="$$(python3 -m site --user-site 2>/dev/null || true)"; \
+	if [ -n "$$USER_SITE" ]; then rm -f "$$USER_SITE/aiecosystem.pth"; fi
+	-pip3 uninstall -y aiecosystem >/dev/null 2>&1 || true
 	$(SUDO) rm -rf "$(OPT_HOME)"
 	-systemctl --user daemon-reload 2>/dev/null || true
 	@echo "Removed the /opt brain service. Project model and config data remain in the checkout."
