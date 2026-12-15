@@ -39,19 +39,49 @@ fn read_existing_token(config: &EngineConfig) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+async fn fetch_live_ps_from_unix_sock(sock_path: &Path) -> Result<Value> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+    let stream = UnixStream::connect(sock_path)
+        .await
+        .with_context(|| format!("Failed to connect to {}", sock_path.display()))?;
+    let (reader, mut writer) = stream.into_split();
+    writer.write_all(b"{\"action\":\"ps\"}\n").await?;
+    let mut line = String::new();
+    BufReader::new(reader).read_line(&mut line).await?;
+    let resp: Value = serde_json::from_str(line.trim())?;
+    if !resp["ok"].as_bool().unwrap_or(false) {
+        bail!("brain.sock ps error: {}", resp["error"]);
+    }
+    Ok(resp["ps"].clone())
+}
+
 async fn fetch_live_ps(client: &Client, config: &EngineConfig, token: &str) -> Result<Value> {
+    let sock_path = config.data_dir.join("brain.sock");
+    if !config.api.enabled && sock_path.exists() {
+        return fetch_live_ps_from_unix_sock(&sock_path).await;
+    }
     let url = format!("{}/v1/ps", base_url(config));
-    let resp = client
+    match client
         .get(&url)
         .bearer_auth(token)
         .timeout(Duration::from_secs(3))
         .send()
         .await
-        .with_context(|| format!("Daemon not reachable at {}", config.api.http_bind))?;
-    if !resp.status().is_success() {
-        bail!("GET /v1/ps returned {}", resp.status());
+    {
+        Ok(resp) => {
+            if !resp.status().is_success() {
+                bail!("GET /v1/ps returned {}", resp.status());
+            }
+            Ok(resp.json().await?)
+        }
+        Err(http_err) => {
+            if sock_path.exists() {
+                return fetch_live_ps_from_unix_sock(&sock_path).await;
+            }
+            Err(http_err).with_context(|| format!("Daemon not reachable at {}", config.api.http_bind))
+        }
     }
-    Ok(resp.json().await?)
 }
 
 fn format_size(mib: f64) -> String {
