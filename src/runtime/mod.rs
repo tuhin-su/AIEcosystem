@@ -25,7 +25,7 @@ mod manifest;
 mod media;
 mod telemetry;
 
-pub use brain::{InternalDelegationRequest, parse_internal_delegation, parse_internal_delegations};
+pub use brain::{InternalDelegationRequest, parse_internal_delegations};
 use brain::{
     extract_latest_image_from_messages, format_model_brain_line,
     inject_internal_brain_system_prompt, model_delegation_param_spec, split_data_url,
@@ -43,7 +43,7 @@ pub struct ModelSupervisor {
     pub manifest: ManifestFile,
     pub hardware: HardwareProfile,
     pub single_model_mode: bool,
-    pub brain_config: BrainModulesConfig,
+    brain_config: std::sync::RwLock<BrainModulesConfig>,
     pub always_load_when_idle: bool,
     pub idle_unload_secs: u64,
     pub disable_thinking: bool,
@@ -332,7 +332,7 @@ impl ModelSupervisor {
             manifest,
             hardware,
             single_model_mode,
-            brain_config: config.brain.clone(),
+            brain_config: std::sync::RwLock::new(config.brain.clone()),
             always_load_when_idle,
             idle_unload_secs,
             disable_thinking,
@@ -435,32 +435,44 @@ impl ModelSupervisor {
         })
     }
 
+    pub fn brain_config(&self) -> BrainModulesConfig {
+        self.brain_config.read().unwrap().clone()
+    }
+
+    pub fn reload_brain_config(&self, config_path: &Path) -> Result<BrainModulesConfig> {
+        let cfg = EngineConfig::load_existing_or_default(config_path)?;
+        *self.brain_config.write().unwrap() = cfg.brain.clone();
+        self.emit_live_event("CONFIG", None, "Reloaded brain module config from disk");
+        Ok(cfg.brain)
+    }
+
     /// Checks whether the modular Brain capability required by `model` is enabled in `config.json`.
     pub fn is_module_enabled_for(&self, model: &ManifestModel) -> bool {
-        if !self.brain_config.enabled {
+        let brain_cfg = self.brain_config.read().unwrap();
+        if !brain_cfg.enabled {
             return false;
         }
         let backend = model.backend.as_deref().unwrap_or("llama");
         if model.supports("embeddings") {
-            return self.brain_config.embeddings;
+            return brain_cfg.embeddings;
         }
         if model.supports("image_generation") {
-            return self.brain_config.image_generation;
+            return brain_cfg.image_generation;
         }
         if model.supports("image_upscale") || model.supports("upscale") {
-            return self.brain_config.upscale;
+            return brain_cfg.upscale;
         }
         if model.supports("segmentation") {
-            return self.brain_config.segmentation;
+            return brain_cfg.segmentation;
         }
         if model.supports("visual_features") {
-            return self.brain_config.visual_features;
+            return brain_cfg.visual_features;
         }
         if backend == "llama_ocr2" || (model.supports("ocr") && !model.supports("chat")) {
-            return self.brain_config.ocr;
+            return brain_cfg.ocr;
         }
         if model.supports("chat") {
-            return self.brain_config.chat;
+            return brain_cfg.chat;
         }
         true
     }
@@ -1081,17 +1093,15 @@ impl ModelSupervisor {
         check_gaming_and_power_with_vram(&own_pids, vram_trig, &hints, need_free_vram)
     }
 
-    fn reap_dead_gpu_proc(&self) -> Option<String> {
-        let mut guard = self.gpu_proc.lock().unwrap();
+    fn reap_dead_slot(slot: &Mutex<Option<ManagedChild>>, label: &str) -> Option<String> {
+        let mut guard = slot.lock().unwrap();
         if let Some(ref mut proc) = *guard {
             match proc.child.try_wait() {
                 Ok(None) => return Some(proc.model_id.clone()),
                 Ok(Some(exit_status)) => {
                     let id = proc.model_id.clone();
                     guard.take();
-                    *self.gaming_last_used_at.lock().unwrap() = None;
-                    *self.active_primary_override.lock().unwrap() = None;
-                    tracing::warn!("Reaped exited llama-server for '{id}' ({exit_status})");
+                    tracing::warn!("Reaped exited {label} llama-server for '{id}' ({exit_status})");
                     return None;
                 }
                 Err(_) => return Some(proc.model_id.clone()),
@@ -1100,10 +1110,19 @@ impl ModelSupervisor {
         None
     }
 
+    fn reap_dead_gpu_proc(&self) -> Option<String> {
+        let alive = Self::reap_dead_slot(&self.gpu_proc, "GPU1");
+        if alive.is_none() {
+            *self.gaming_last_used_at.lock().unwrap() = None;
+            *self.active_primary_override.lock().unwrap() = None;
+        }
+        alive
+    }
+
     fn should_idle_unload_now(&self) -> Option<u64> {
         let has_loaded = self.reap_dead_gpu_proc().is_some()
-            || self.secondary_gpu_proc.lock().unwrap().is_some()
-            || self.cpu_proc.lock().unwrap().is_some();
+            || Self::reap_dead_slot(&self.secondary_gpu_proc, "GPU2").is_some()
+            || Self::reap_dead_slot(&self.cpu_proc, "RAM").is_some();
         let active = self.active_inference_count.load(Ordering::SeqCst);
         let elapsed = self
             .gaming_last_used_at
@@ -1589,7 +1608,8 @@ impl ModelSupervisor {
         model_id: &str,
         mut payload: Value,
     ) -> Result<OpenAiChatResponse> {
-        if !self.brain_config.enabled {
+        let brain_cfg = self.brain_config();
+        if !brain_cfg.enabled {
             bail!("Brain core is disabled in config.json (brain.enabled = false)");
         }
         let explicit_internal_brain = payload
@@ -1601,7 +1621,7 @@ impl ModelSupervisor {
             .and_then(Value::as_array)
             .is_some_and(|arr| !arr.is_empty());
         let has_other_models = self.available_models().any(|m| m.id != model_id);
-        let internal_brain_enabled = self.brain_config.internal_brain
+        let internal_brain_enabled = brain_cfg.internal_brain
             && match explicit_internal_brain {
                 Some(flag) => flag && has_other_models,
                 None => !has_external_tools && has_other_models,
@@ -1763,6 +1783,35 @@ impl ModelSupervisor {
         }
     }
 
+    async fn retry_chat_with_cpu_offload(
+        &self,
+        model_id: &str,
+        placement: &PlacementTarget,
+        payload: &Value,
+    ) -> Result<reqwest::Response> {
+        let retry_port = match placement {
+            PlacementTarget::FastRamSlot => {
+                self.unload_cpu_model();
+                self.ensure_cpu_model(model_id)?;
+                self.wait_server_ready(self.cpu_port, 90).await?;
+                self.cpu_port
+            }
+            PlacementTarget::SecondaryGpu { .. } => {
+                self.unload_secondary_gpu_model();
+                self.ensure_cpu_model(model_id)?;
+                self.wait_server_ready(self.cpu_port, 90).await?;
+                self.cpu_port
+            }
+            PlacementTarget::PrimaryGpu => {
+                self.ensure_gpu_model_with_offload(model_id, true)?;
+                self.wait_server_ready(self.primary_port, 90).await?;
+                self.primary_port
+            }
+        };
+        let retry_url = format!("http://127.0.0.1:{retry_port}/v1/chat/completions");
+        Ok(self.http.post(&retry_url).json(payload).send().await?)
+    }
+
     async fn run_single_chat_completion(
         self: &Arc<Self>,
         model_id: &str,
@@ -1819,9 +1868,8 @@ impl ModelSupervisor {
                 tracing::warn!(
                     "OpenAI inference on '{model_id}' returned {status} ({body}); retrying CPU/RAM offload"
                 );
-                self.ensure_gpu_model_with_offload(model_id, true)?;
-                self.wait_server_ready(self.primary_port, 90).await?;
-                self.http.post(&url).json(&payload).send().await?
+                self.retry_chat_with_cpu_offload(model_id, &placement, &payload)
+                    .await?
             }
             Ok(resp) if resp.status().is_client_error() => {
                 let status = resp.status().as_u16();
@@ -1840,9 +1888,8 @@ impl ModelSupervisor {
                 tracing::warn!(
                     "OpenAI inference request on '{model_id}' failed ({err}); retrying CPU/RAM offload"
                 );
-                self.ensure_gpu_model_with_offload(model_id, true)?;
-                self.wait_server_ready(self.primary_port, 90).await?;
-                self.http.post(&url).json(&payload).send().await?
+                self.retry_chat_with_cpu_offload(model_id, &placement, &payload)
+                    .await?
             }
             Err(err) => return Err(err.into()),
         };
@@ -2426,10 +2473,11 @@ impl ModelSupervisor {
                 })
             })
             .collect();
+        let brain_cfg = self.brain_config();
         json!({
-            "brain_enabled": self.brain_config.enabled,
-            "coupled_brain": self.brain_config.enabled && self.brain_config.internal_brain,
-            "modules": self.brain_config,
+            "brain_enabled": brain_cfg.enabled,
+            "coupled_brain": brain_cfg.enabled && brain_cfg.internal_brain,
+            "modules": brain_cfg,
             "primary_model": self.primary_model_id(),
             "hardware": {
                 "cpu_brand": self.hardware.cpu_brand,
@@ -3324,13 +3372,13 @@ capabilities = ["upscale"]
 
     #[test]
     fn internal_brain_parses_delegation_and_builds_catalog() {
-        assert!(parse_internal_delegation("Hello, world!").is_none());
-        let parsed = parse_internal_delegation(
+        assert!(parse_internal_delegations("Hello, world!").is_none());
+        let parsed = parse_internal_delegations(
             r#"<aieco_delegate>{"model":"qwen3_vl_8b_thinking","prompt":"Solve deeply"}</aieco_delegate>"#,
         )
         .unwrap();
-        assert_eq!(parsed.model, "qwen3_vl_8b_thinking");
-        assert_eq!(parsed.prompt.as_deref(), Some("Solve deeply"));
+        assert_eq!(parsed[0].model, "qwen3_vl_8b_thinking");
+        assert_eq!(parsed[0].prompt.as_deref(), Some("Solve deeply"));
 
         let root = TempRoot::new("internal-brain");
         root.touch("runtimes/llama.cpp/llama-b13171/llama-server");
