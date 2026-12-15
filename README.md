@@ -69,4 +69,4 @@ Useful CLI commands:
 - `aieco export-model <id>` / `aieco import-model <bundle.xz>` — Portable `.xz` archive export/import holding both weights and metadata.
 - `aieco completions install` — Install double-Tab bash completion.
 
-See [the operator guide](docs/GUIDE.md), [agent backend setup](docs/AGENT_BACKEND.md), and [runtime architecture](docs/ARCHITECTURE.md).
+See [the Python SDK guide](docs/PYTHON_SDK.md), [the operator guide](docs/GUIDE.md), [agent backend setup](docs/AGENT_BACKEND.md), and [runtime architecture](docs/ARCHITECTURE.md).
