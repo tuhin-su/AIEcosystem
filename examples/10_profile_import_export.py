@@ -1,62 +1,39 @@
 #!/usr/bin/env python3
-"""Test ModelProfile export, import, and primary switching via aieco CLI."""
+"""Test .xz model bundle export, import, and primary switching via aiecosystem SDK."""
 
 from __future__ import annotations
 
 import json
-import shutil
-import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
-AIECO_BIN = shutil.which("aieco") or "/opt/aiecosystem/target/release/aieco"
-HOME_DIR = Path("/opt/aiecosystem") if Path("/opt/aiecosystem/models/manifest.toml").is_file() else Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "python"))
 
-
-def _run(args: list[str]) -> str:
-    proc = subprocess.run([AIECO_BIN, *args], capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        raise RuntimeError(f"Command failed ({proc.returncode}): {' '.join(args)}\n{proc.stderr}\n{proc.stdout}")
-    return proc.stdout.strip()
+from aiecosystem import Brain
 
 
 def main() -> int:
-    print("=== ModelProfile Export / Import / Set-Primary ===")
-    with tempfile.TemporaryDirectory(prefix="aieco_profile_test_") as tmp:
+    print("=== .xz Model Bundle Export / Import / Set-Primary ===")
+    with tempfile.TemporaryDirectory(prefix="aieco_xz_test_") as tmp:
         tmp_dir = Path(tmp)
-        profile_path = tmp_dir / "qwen3_vl_4b.profile.json"
+        bundle_path = tmp_dir / "qwen3_vl_4b.aieco.tar.xz"
         temp_cfg = tmp_dir / "config.json"
 
-        out1 = _run([
-            "--home", str(HOME_DIR),
-            "export-model", "qwen3_vl_4b_primary",
-            "--output", str(profile_path),
-            "--set-primary",
-        ])
-        print(out1)
-        profile = json.loads(profile_path.read_text(encoding="utf-8"))
-        print(f"Profile keys: {sorted(profile.keys())}")
+        brain = Brain(home=REPO_ROOT, config_path=temp_cfg)
+        exported = brain.models.export_xz("qwen3_vl_4b_primary", bundle_path, set_primary=True)
+        print(f"Exported .xz bundle: {exported}")
+        assert exported.is_file()
 
-        out2 = _run([
-            "--home", str(HOME_DIR),
-            "--config", str(temp_cfg),
-            "import-model", str(profile_path),
-            "--id", "custom_primary_demo",
-            "--primary",
-        ])
-        print(out2)
+        out_import = brain.models.import_xz(exported, model_id="custom_primary_demo", primary=True)
+        print(out_import)
 
-        out3 = _run([
-            "--home", str(HOME_DIR),
-            "--config", str(temp_cfg),
-            "set-primary", "custom_primary_demo",
-        ])
-        print(out3)
-
+        brain.models.set_primary("custom_primary_demo")
         saved = json.loads(temp_cfg.read_text(encoding="utf-8"))
         assert saved["primary_model"] == "custom_primary_demo"
         assert "custom_primary_demo" in saved["models"]
-        print("Verified config.json round-trip cleanly.")
+        print("Verified .xz bundle round-trip and config.json cleanly.")
     return 0
 
 
