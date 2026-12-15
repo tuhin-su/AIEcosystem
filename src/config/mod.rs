@@ -1,7 +1,11 @@
 mod engine;
+mod enums;
+mod external;
 mod models;
 
 pub use engine::{ApiConfig, BrainModulesConfig, EngineConfig};
+pub use enums::{ExternalProtocolFamily, ExternalProviderKind};
+pub use external::{ExternalProviderConfig, SecretStore};
 pub use models::{ModelConfigOverride, ModelProfile};
 
 use std::path::{Path, PathBuf};
