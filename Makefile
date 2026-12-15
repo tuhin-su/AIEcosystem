@@ -1,5 +1,5 @@
 CARGO ?= cargo
-override RUN_USER := master
+RUN_USER ?= $(shell id -un)
 override RUN_UID := 1000
 override RUN_GID := 1000
 APP_HOME ?= $(CURDIR)
@@ -35,8 +35,8 @@ help:
 	@echo "  make uninstall        - Remove the /opt app and user service; preserve project data"
 
 check-user:
-	@if [ "$$(id -u)" != "$(RUN_UID)" ] || [ "$$(id -g)" != "$(RUN_GID)" ] || [ "$$(id -un)" != "$(RUN_USER)" ]; then \
-		echo "Refusing to run AIEcosystem build/tool commands as $$(id -u):$$(id -un). Required: $(RUN_UID):$(RUN_USER) (gid $(RUN_GID))." >&2; exit 1; \
+	@if [ "$$(id -u)" != "$(RUN_UID)" ] || [ "$$(id -g)" != "$(RUN_GID)" ]; then \
+		echo "Refusing to run AIEcosystem build/tool commands as $$(id -u):$$(id -g). Required UID:GID $(RUN_UID):$(RUN_GID)." >&2; exit 1; \
 	fi
 
 check: check-user
