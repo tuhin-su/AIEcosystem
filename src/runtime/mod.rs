@@ -748,6 +748,12 @@ impl ModelSupervisor {
             .clone();
         self.unload_cpu_model();
         std::thread::sleep(Duration::from_millis(80));
+        if is_local_port_alive(self.cpu_port) {
+            bail!(
+                "Cannot start Fast RAM slot for '{model_id}': port {} is already in use by another process",
+                self.cpu_port
+            );
+        }
         let (child, ctx, ngl, nkvo, cpu_only) =
             self.spawn_llama_on_port(&model, self.cpu_port, false, Some(0), true)?;
         *self.cpu_proc.lock().unwrap() = Some(child);
@@ -776,6 +782,12 @@ impl ModelSupervisor {
             .clone();
         self.unload_secondary_gpu_model();
         std::thread::sleep(Duration::from_millis(80));
+        if is_local_port_alive(self.secondary_gpu_port) {
+            bail!(
+                "Cannot start 2nd GPU partition for '{model_id}': port {} is already in use by another process",
+                self.secondary_gpu_port
+            );
+        }
         let (child, ctx, ngl, nkvo, cpu_only) = self.spawn_llama_on_port(
             &model,
             self.secondary_gpu_port,
