@@ -9,6 +9,16 @@ pub struct ModelProfile {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret_ref: Option<String>,
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mmproj_path: Option<String>,
@@ -46,6 +56,11 @@ impl Default for ModelProfile {
             schema_version: 1,
             id: String::new(),
             backend: Some("llama".to_string()),
+            provider: None,
+            remote_model: None,
+            base_url: None,
+            api_key_env: None,
+            secret_ref: None,
             path: String::new(),
             mmproj_path: None,
             vae_path: None,
@@ -70,6 +85,11 @@ impl From<&ModelProfile> for ModelConfigOverride {
         Self {
             enabled: Some(true),
             backend: profile.backend.clone(),
+            provider: profile.provider.clone(),
+            remote_model: profile.remote_model.clone(),
+            base_url: profile.base_url.clone(),
+            api_key_env: profile.api_key_env.clone(),
+            secret_ref: profile.secret_ref.clone(),
             path: Some(profile.path.clone()),
             mmproj_path: profile.mmproj_path.clone(),
             vae_path: profile.vae_path.clone(),
