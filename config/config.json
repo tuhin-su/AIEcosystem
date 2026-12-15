@@ -1,6 +1,20 @@
 {
+  "brain": {
+    "enabled": true,
+    "internal_brain": true,
+    "chat": true,
+    "vision": true,
+    "ocr": true,
+    "embeddings": true,
+    "image_generation": true,
+    "upscale": true,
+    "segmentation": true,
+    "visual_features": true
+  },
   "api": {
     "enabled": true,
+    "openai_enabled": true,
+    "ollama_enabled": true,
     "http_bind": "127.0.0.1:7878",
     "token_file": "data/api-token"
   },
