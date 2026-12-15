@@ -17,8 +17,9 @@
 
 1. Clients connect to `http://127.0.0.1:7878/v1/...` (OpenAI) or `http://127.0.0.1:7878/api/...` (Ollama) with `Authorization: Bearer …`.
 2. Requests target a specific capability endpoint or model ID (`llama.cpp` for chat/vision/OCR/embeddings, `stable-diffusion.cpp` for FLUX generation & 4x/8K ESRGAN upscaling, ONNX Runtime for CPSAM & DINOv2).
-3. The model supervisor serializes heavy operations and avoids overlapping accelerator loads.
-4. AIEcosystem retains no conversation history and executes no external tool calls.
+3. **Hard-Bound Internal Brain (`ModelSupervisor`):** Any chat model can autonomously invoke any other available local model in-process (via `<aieco_delegate>{...}</aieco_delegate>`) without external HTTP/API round-trips, passing prompts, images, or embeddings directly in-process across `llama.cpp`, `stable-diffusion.cpp`, and ONNX Runtime.
+4. The model supervisor serializes heavy operations and avoids overlapping accelerator loads.
+5. AIEcosystem retains no conversation history across requests and executes no external tool calls.
 
 ## Network and Identity Boundaries
 
