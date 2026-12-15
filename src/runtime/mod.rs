@@ -1,4 +1,7 @@
-use crate::config::{BrainModulesConfig, EngineConfig, ModelProfile};
+use crate::config::{
+    BrainModulesConfig, EngineConfig, ExternalProviderConfig, ExternalProviderKind, ModelProfile,
+    SecretStore,
+};
 use crate::hardware::{
     GamingStatus, HardwareProfile, check_gaming_and_power_with_vram, current_free_vram_mib,
     query_gpu_compute_vram_by_pid, query_live_gpu_telemetry,
@@ -20,6 +23,7 @@ use tokio::sync::broadcast;
 
 mod brain;
 mod enums;
+mod external;
 mod lifecycle;
 mod manifest;
 mod media;
@@ -31,6 +35,7 @@ use brain::{
     inject_internal_brain_system_prompt, model_delegation_param_spec, split_data_url,
 };
 pub use enums::{OpenAiChatResponse, PlacementTarget};
+pub use external::{ExternalEndpointSpec, ExternalProviderClient};
 pub use lifecycle::{EphemeralServerHandle, OwnedChatLease, OwnedInferenceGuard};
 use lifecycle::ManagedChild;
 pub use manifest::{DEFAULT_IDLE_UNLOAD_SECS, ManifestFile, ManifestModel};
@@ -44,6 +49,8 @@ pub struct ModelSupervisor {
     pub hardware: HardwareProfile,
     pub single_model_mode: bool,
     brain_config: std::sync::RwLock<BrainModulesConfig>,
+    secrets_file: PathBuf,
+    external_providers: std::sync::RwLock<std::collections::BTreeMap<String, ExternalProviderConfig>>,
     pub always_load_when_idle: bool,
     pub idle_unload_secs: u64,
     pub disable_thinking: bool,
@@ -103,6 +110,22 @@ pub fn load_effective_manifest(
             if let Some(ref backend) = override_cfg.backend {
                 model.backend = Some(backend.clone());
             }
+            if let Some(ref provider) = override_cfg.provider {
+                model.provider = (!provider.trim().is_empty()).then(|| provider.clone());
+            }
+            if let Some(ref remote_model) = override_cfg.remote_model {
+                model.remote_model =
+                    (!remote_model.trim().is_empty()).then(|| remote_model.clone());
+            }
+            if let Some(ref base_url) = override_cfg.base_url {
+                model.base_url = (!base_url.trim().is_empty()).then(|| base_url.clone());
+            }
+            if let Some(ref api_key_env) = override_cfg.api_key_env {
+                model.api_key_env = (!api_key_env.trim().is_empty()).then(|| api_key_env.clone());
+            }
+            if let Some(ref secret_ref) = override_cfg.secret_ref {
+                model.secret_ref = (!secret_ref.trim().is_empty()).then(|| secret_ref.clone());
+            }
             if let Some(ref path) = override_cfg.path {
                 model.path = path.clone();
             }
@@ -147,12 +170,42 @@ pub fn load_effective_manifest(
                 model.kv_cache_type =
                     (!kv_cache_type.trim().is_empty()).then(|| kv_cache_type.clone());
             }
-        } else if let Some(ref path) = override_cfg.path {
+        } else if override_cfg.path.is_some() || override_cfg.backend.as_deref() == Some("external") {
+            let synthetic_path = override_cfg.path.clone().unwrap_or_else(|| {
+                let prov = override_cfg.provider.as_deref().unwrap_or("openai");
+                let remote = override_cfg.remote_model.as_deref().unwrap_or(id.as_str());
+                format!("external://{prov}/{remote}")
+            });
             manifest.models.push(ManifestModel {
                 id: id.clone(),
                 enabled: override_cfg.enabled.unwrap_or(true),
                 backend: override_cfg.backend.clone(),
-                path: path.clone(),
+                provider: override_cfg
+                    .provider
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string),
+                remote_model: override_cfg
+                    .remote_model
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string),
+                base_url: override_cfg
+                    .base_url
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string),
+                api_key_env: override_cfg
+                    .api_key_env
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string),
+                secret_ref: override_cfg
+                    .secret_ref
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string),
+                path: synthetic_path,
                 mmproj_path: override_cfg
                     .mmproj_path
                     .as_deref()
@@ -256,10 +309,10 @@ pub fn load_effective_manifest(
     }
     if !matches!(
         primary.backend.as_deref().unwrap_or("llama"),
-        "llama" | "llama_ocr2"
+        "llama" | "llama_ocr2" | "external"
     ) {
         bail!(
-            "Primary model '{primary_model_id}' must use a chat-capable llama backend"
+            "Primary model '{primary_model_id}' must use a chat-capable llama or external backend"
         );
     }
 
@@ -333,6 +386,8 @@ impl ModelSupervisor {
             hardware,
             single_model_mode,
             brain_config: std::sync::RwLock::new(config.brain.clone()),
+            secrets_file: config.secrets_file.clone(),
+            external_providers: std::sync::RwLock::new(config.external_providers.clone()),
             always_load_when_idle,
             idle_unload_secs,
             disable_thinking,
@@ -384,11 +439,11 @@ impl ModelSupervisor {
         let Some(model) = self.find_available_model(model_id) else {
             return;
         };
-        let is_chat_llama = matches!(
+        let is_chat_capable = matches!(
             model.backend.as_deref().unwrap_or("llama"),
-            "llama" | "llama_ocr2"
+            "llama" | "llama_ocr2" | "external"
         ) && model.supports("chat");
-        if !is_chat_llama {
+        if !is_chat_capable {
             return;
         }
         let next = (model.id != self.primary_model_id).then(|| model.id.clone());
@@ -417,6 +472,11 @@ impl ModelSupervisor {
             schema_version: 1,
             id: model.id.clone(),
             backend: model.backend.clone(),
+            provider: model.provider.clone(),
+            remote_model: model.remote_model.clone(),
+            base_url: model.base_url.clone(),
+            api_key_env: model.api_key_env.clone(),
+            secret_ref: None,
             path: model.path.clone(),
             mmproj_path: model.mmproj_path.clone(),
             vae_path: model.vae_path.clone(),
@@ -442,14 +502,103 @@ impl ModelSupervisor {
     pub fn reload_brain_config(&self, config_path: &Path) -> Result<BrainModulesConfig> {
         let cfg = EngineConfig::load_existing_or_default(config_path)?;
         *self.brain_config.write().unwrap() = cfg.brain.clone();
+        *self.external_providers.write().unwrap() = cfg.external_providers.clone();
         self.emit_live_event("CONFIG", None, "Reloaded brain module config from disk");
         Ok(cfg.brain)
+    }
+
+    pub fn resolve_external_kind(&self, model: &ManifestModel) -> ExternalProviderKind {
+        let prov_name = model.provider.as_deref().unwrap_or("openai");
+        if let Some(cfg) = self.external_providers.read().unwrap().get(prov_name) {
+            return cfg.kind;
+        }
+        ExternalProviderKind::from_str_name(prov_name).unwrap_or(ExternalProviderKind::CustomOpenAi)
+    }
+
+    pub fn resolve_external_spec(&self, model: &ManifestModel) -> Result<ExternalEndpointSpec> {
+        if !model.is_external() {
+            bail!("Model '{}' does not use backend='external'", model.id);
+        }
+        let prov_name = model
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .with_context(|| format!("External model '{}' has no 'provider' set", model.id))?;
+        let prov_map = self.external_providers.read().unwrap();
+        let prov_cfg = prov_map.get(prov_name);
+        let kind = prov_cfg
+            .map(|c| c.kind)
+            .or_else(|| ExternalProviderKind::from_str_name(prov_name))
+            .with_context(|| format!("Unknown external provider '{prov_name}' for '{}'", model.id))?;
+        let base_url = model
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| prov_cfg.and_then(|c| c.base_url.as_deref()).filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| kind.default_base_url())
+            .to_string();
+        let remote_model = model
+            .remote_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                model
+                    .path
+                    .strip_prefix("external://")
+                    .and_then(|rest| rest.split_once('/').map(|(_, rm)| rm))
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .with_context(|| format!("External model '{}' has no 'remote_model' set", model.id))?
+            .to_string();
+        let api_key_env = model
+            .api_key_env
+            .as_deref()
+            .or_else(|| prov_cfg.and_then(|c| c.api_key_env.as_deref()));
+        let secret_ref = model
+            .secret_ref
+            .as_deref()
+            .or_else(|| prov_cfg.and_then(|c| c.secret_ref.as_deref()));
+        let store = SecretStore::load(&self.secrets_file).unwrap_or_default();
+        let (api_key, _) = store
+            .resolve_api_key(
+                &model.id,
+                prov_name,
+                api_key_env,
+                secret_ref,
+                kind.default_env_var(),
+            )
+            .with_context(|| {
+                format!(
+                    "No API key configured for external model '{}' (set {} or register key into secrets.json)",
+                    model.id,
+                    api_key_env.unwrap_or_else(|| kind.default_env_var())
+                )
+            })?;
+        let headers = prov_cfg.map(|c| c.headers.clone()).unwrap_or_default();
+        let timeout_secs = prov_cfg.and_then(|c| c.timeout_secs).unwrap_or(120);
+        drop(prov_map);
+        Ok(ExternalEndpointSpec {
+            kind,
+            provider_name: prov_name.to_string(),
+            local_model_id: model.id.clone(),
+            remote_model,
+            base_url,
+            api_key,
+            headers,
+            timeout_secs,
+        })
     }
 
     /// Checks whether the modular Brain capability required by `model` is enabled in `config.json`.
     pub fn is_module_enabled_for(&self, model: &ManifestModel) -> bool {
         let brain_cfg = self.brain_config.read().unwrap();
         if !brain_cfg.enabled {
+            return false;
+        }
+        if model.is_external() && !brain_cfg.external {
             return false;
         }
         let backend = model.backend.as_deref().unwrap_or("llama");
@@ -489,6 +638,13 @@ impl ModelSupervisor {
     }
 
     pub fn model_assets_exist(&self, model: &ManifestModel) -> bool {
+        if model.is_external() {
+            return model
+                .remote_model
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || model.path.starts_with("external://");
+        }
         let main_path = self.resolve_rel_path(&model.path);
         if !main_path.is_file()
             || model
@@ -548,10 +704,24 @@ impl ModelSupervisor {
         if !model.enabled {
             return format!("Model '{id}' is disabled in configuration");
         }
+        if !self.is_module_enabled_for(model) {
+            return if model.is_external() {
+                format!("External model '{id}' is disabled via brain.external = false")
+            } else {
+                format!("Model '{id}' is disabled via brain module configuration")
+            };
+        }
         if !self.model_assets_exist(model) {
             return format!("Model '{id}' is unavailable because required model files are missing");
         }
         if !self.runtime_backend_ready(model) {
+            if model.is_external() {
+                return self
+                    .resolve_external_spec(model)
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| format!("External model '{id}' credentials are not ready"));
+            }
             return format!(
                 "Model '{id}' is unavailable because backend '{}' runtime is not ready",
                 model.backend.as_deref().unwrap_or("llama")
@@ -677,11 +847,15 @@ impl ModelSupervisor {
             "llama_ocr2" => self.llama_server_bin_for(model).is_file(),
             "stable_diffusion" => self.stable_diffusion_cli_bin().is_file(),
             "onnx" => self.onnxruntime_library().is_file(),
+            "external" => {
+                self.brain_config.read().unwrap().external && self.resolve_external_spec(model).is_ok()
+            }
             _ => false,
         }
     }
 
     /// Intelligent hardware placement decision for a model:
+    /// - `ExternalRemote`: External API provider model (0 MiB VRAM/RAM, non-blocking).
     /// - `FastRamSlot` (`cpu_port = 18082`): CPU/mini models or automatic RAM offload (0 MiB VRAM).
     /// - `PrimaryGpu` (`primary_port = 18081`): Primary model or when GPU primary slot is free.
     /// - `SecondaryGpu` (`secondary_gpu_port = 18083`): 2nd GPU VRAM partition when free VRAM suffices.
@@ -691,6 +865,11 @@ impl ModelSupervisor {
         live_free_vram_mib: Option<u64>,
         gaming_now: bool,
     ) -> PlacementTarget {
+        if model.is_external() {
+            return PlacementTarget::ExternalRemote {
+                provider: self.resolve_external_kind(model),
+            };
+        }
         if model.device.as_deref() == Some("cpu")
             || model.gpu_layers == Some(0)
             || model.supports("embeddings")
@@ -822,6 +1001,12 @@ impl ModelSupervisor {
         model_id: &str,
         force_cpu_only: bool,
     ) -> Result<()> {
+        if self
+            .find_available_model(model_id)
+            .is_some_and(ManifestModel::is_external)
+        {
+            return Ok(());
+        }
         *self.gaming_last_used_at.lock().unwrap() = Some(Instant::now());
         let mut gaming_now = *self.gaming_active.lock().unwrap();
         if gaming_now {
@@ -1441,10 +1626,53 @@ impl ModelSupervisor {
 
         let chosen_model = self
             .find_available_model(&chosen)
-            .with_context(|| self.explain_unavailable_model(&chosen))?;
+            .with_context(|| self.explain_unavailable_model(&chosen))?
+            .clone();
+        if chosen_model.is_external() {
+            let spec = self.resolve_external_spec(&chosen_model)?;
+            let lease = OwnedChatLease {
+                _gate: None,
+                _inference: None,
+                _ephemeral: None,
+            };
+            let ext_payload = json!({
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            });
+            return match ExternalProviderClient::chat_completion(
+                &self.http,
+                &spec,
+                ext_payload,
+                false,
+                lease,
+            )
+            .await?
+            {
+                OpenAiChatResponse::Json(body) => {
+                    let comp = body
+                        .pointer("/usage/completion_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    self.emit_live_event(
+                        "DONE",
+                        Some(&chosen),
+                        format!("external/{} {}ms tokens={comp}", spec.provider_name, started.elapsed().as_millis()),
+                    );
+                    self.set_live_op(None);
+                    Ok(body)
+                }
+                OpenAiChatResponse::UpstreamError { status, body } => {
+                    bail!("External provider error ({status}): {body}");
+                }
+                OpenAiChatResponse::Stream { .. } | OpenAiChatResponse::SseChannel { .. } => {
+                    bail!("Unexpected stream response from non-streaming external call");
+                }
+            };
+        }
         let gaming_now = *self.gaming_active.lock().unwrap();
         let placement = self.plan_model_placement_with_vram(
-            chosen_model,
+            &chosen_model,
             current_free_vram_mib(),
             gaming_now,
         );
@@ -1808,6 +2036,9 @@ impl ModelSupervisor {
                 Ok((self.secondary_gpu_port, None))
             }
             PlacementTarget::PrimaryGpu => self.ensure_model_ready_on_port(model_id).await,
+            PlacementTarget::ExternalRemote { .. } => {
+                bail!("ExternalRemote models do not bind a local server port")
+            }
         }
     }
 
@@ -1835,6 +2066,9 @@ impl ModelSupervisor {
                 self.wait_server_ready(self.primary_port, 90).await?;
                 self.primary_port
             }
+            PlacementTarget::ExternalRemote { .. } => {
+                bail!("ExternalRemote models do not use CPU offload retry")
+            }
         };
         let retry_url = format!("http://127.0.0.1:{retry_port}/v1/chat/completions");
         Ok(self.http.post(&retry_url).json(payload).send().await?)
@@ -1850,20 +2084,90 @@ impl ModelSupervisor {
             .and_then(|obj| obj.remove("_aieco_suppress_thinking"))
             .and_then(|v| v.as_bool())
             .unwrap_or(self.disable_thinking);
-        let (placement, _model_id_check) = {
+        let (placement, external_model_opt) = {
             let model = self
                 .find_available_model(model_id)
                 .with_context(|| self.explain_unavailable_model(model_id))?;
             let gaming_now = *self.gaming_active.lock().unwrap();
             let live_free = current_free_vram_mib();
-            (
-                self.plan_model_placement_with_vram(model, live_free, gaming_now),
-                (),
-            )
+            let placement = self.plan_model_placement_with_vram(model, live_free, gaming_now);
+            let ext_spec = if matches!(placement, PlacementTarget::ExternalRemote { .. }) {
+                Some(self.resolve_external_spec(model)?)
+            } else {
+                None
+            };
+            (placement, ext_spec)
         };
+        if let Some(spec) = external_model_opt {
+            let is_stream = payload
+                .get("stream")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let started = Instant::now();
+            self.set_live_op(Some(format!(
+                "ext/{}/{} -> {model_id}",
+                spec.provider_name,
+                if is_stream { "stream" } else { "chat" }
+            )));
+            self.emit_live_event(
+                "REQ",
+                Some(model_id),
+                format!(
+                    "external({}) {} stream={is_stream}",
+                    spec.provider_name, spec.remote_model
+                ),
+            );
+            let lease = OwnedChatLease {
+                _gate: None,
+                _inference: Some(OwnedInferenceGuard::new(Arc::clone(self))),
+                _ephemeral: None,
+            };
+            let ext_resp = ExternalProviderClient::chat_completion(
+                &self.http,
+                &spec,
+                payload.clone(),
+                is_stream,
+                lease,
+            )
+            .await?;
+            return match ext_resp {
+                OpenAiChatResponse::Json(mut body) => {
+                    clean_openai_chat_response(&mut body, suppress_thinking);
+                    let comp = body
+                        .pointer("/usage/completion_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    self.emit_live_event(
+                        "DONE",
+                        Some(model_id),
+                        format!(
+                            "external/{} {}ms tokens={comp}",
+                            spec.provider_name,
+                            started.elapsed().as_millis()
+                        ),
+                    );
+                    self.set_live_op(None);
+                    Ok(OpenAiChatResponse::Json(body))
+                }
+                OpenAiChatResponse::Stream { .. } | OpenAiChatResponse::SseChannel { .. } => {
+                    self.emit_live_event(
+                        "STREAM",
+                        Some(model_id),
+                        format!("external/{} SSE active", spec.provider_name),
+                    );
+                    self.set_live_op(None);
+                    Ok(ext_resp)
+                }
+                OpenAiChatResponse::UpstreamError { .. } => {
+                    self.set_live_op(None);
+                    Ok(ext_resp)
+                }
+            };
+        }
         let gate = match placement {
-            PlacementTarget::FastRamSlot => Arc::clone(&self.cpu_gate).lock_owned().await,
-            _ => Arc::clone(&self.operation_gate).lock_owned().await,
+            PlacementTarget::FastRamSlot => Some(Arc::clone(&self.cpu_gate).lock_owned().await),
+            PlacementTarget::ExternalRemote { .. } => None,
+            _ => Some(Arc::clone(&self.operation_gate).lock_owned().await),
         };
         let inference = OwnedInferenceGuard::new(Arc::clone(self));
         let (port, ephemeral) = self
@@ -1930,7 +2234,7 @@ impl ModelSupervisor {
 
         let lease = OwnedChatLease {
             _gate: gate,
-            _inference: inference,
+            _inference: Some(inference),
             _ephemeral: ephemeral,
         };
         if is_stream {
@@ -1975,12 +2279,37 @@ impl ModelSupervisor {
     }
 
     async fn embed_raw(&self, model_id: &str, inputs: &[String]) -> Result<Value> {
+        let model_snapshot = self
+            .find_available_model(model_id)
+            .with_context(|| self.explain_unavailable_model(model_id))?
+            .clone();
+        if model_snapshot.is_external() {
+            if !model_snapshot.supports("embeddings") {
+                bail!("External model '{model_id}' is not configured for embeddings");
+            }
+            let spec = self.resolve_external_spec(&model_snapshot)?;
+            self.active_inference_count.fetch_add(1, Ordering::SeqCst);
+            let _guard = InferenceGuard(self);
+            let started = Instant::now();
+            self.set_live_op(Some(format!("embed(ext/{}) -> {model_id}", spec.provider_name)));
+            self.emit_live_event(
+                "EMBED",
+                Some(model_id),
+                format!("{} input(s) via external({})", inputs.len(), spec.provider_name),
+            );
+            let res = ExternalProviderClient::embeddings(&self.http, &spec, inputs).await;
+            self.emit_live_event(
+                "DONE",
+                Some(model_id),
+                format!("embed external/{} {}ms", spec.provider_name, started.elapsed().as_millis()),
+            );
+            self.set_live_op(None);
+            return res;
+        }
         let _cpu_lock = self.cpu_gate.lock().await;
         self.active_inference_count.fetch_add(1, Ordering::SeqCst);
         let _guard = InferenceGuard(self);
-        let model = self
-            .find_available_model(model_id)
-            .with_context(|| self.explain_unavailable_model(model_id))?;
+        let model = &model_snapshot;
         if model.backend.as_deref().unwrap_or("llama") != "llama"
             || !model.supports("embeddings")
         {
@@ -2485,6 +2814,8 @@ impl ModelSupervisor {
                     "id": m.id,
                     "is_primary": m.id == self.primary_model_id(),
                     "backend": backend,
+                    "provider": m.provider,
+                    "remote_model": m.remote_model,
                     "architecture": m.architecture,
                     "purpose": m.purpose,
                     "capabilities": caps,
@@ -2617,7 +2948,7 @@ impl ModelSupervisor {
             .clone();
         let backend = model.backend.as_deref().unwrap_or("llama");
 
-        if matches!(backend, "llama" | "llama_ocr2")
+        if matches!(backend, "llama" | "llama_ocr2" | "external")
             && (model.supports("chat") || model.supports("ocr"))
         {
             let prompt_text = req
@@ -2674,7 +3005,7 @@ impl ModelSupervisor {
                 OpenAiChatResponse::UpstreamError { status, body } => {
                     bail!("Target model '{}' returned {status}: {body}", model.id);
                 }
-                OpenAiChatResponse::Stream { .. } => {
+                OpenAiChatResponse::Stream { .. } | OpenAiChatResponse::SseChannel { .. } => {
                     bail!("Unexpected stream response in internal delegation");
                 }
             };
@@ -3623,5 +3954,116 @@ capabilities = ["embeddings"]
         assert!(sup_disabled.find_available_model("primary").is_none());
         assert!(sup_disabled.find_available_model("embed").is_none());
         assert_eq!(sup_disabled.brain_topology_json()["brain_enabled"], false);
+    }
+
+    #[tokio::test]
+    async fn external_provider_component_gates_placement_and_runs_through_brain() {
+        use axum::{Json, Router, http::StatusCode, routing::post};
+        use tokio::net::TcpListener;
+
+        async fn mock_openai(Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
+            let prompt = body["messages"]
+                .as_array()
+                .and_then(|a| a.last())
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or("");
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "id": "ext-test-1",
+                    "object": "chat.completion",
+                    "created": 0,
+                    "model": body["model"],
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": format!("remote_reply:{prompt}")},
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 4, "total_tokens": 9}
+                })),
+            )
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let app = Router::new().route("/v1/chat/completions", post(mock_openai));
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let root = TempRoot::new("ext-brain-runtime");
+        root.touch("runtimes/llama.cpp/llama-b13171/llama-server");
+        root.touch("models/primary.gguf");
+        root.write(
+            "models/manifest.toml",
+            "[[models]]\nid = \"primary\"\npath = \"models/primary.gguf\"\ncapabilities = [\"chat\"]\n",
+        );
+
+        let mut cfg = EngineConfig::default();
+        cfg.resolve_paths(&root.path);
+        cfg.ensure_dirs().unwrap();
+        let mut secrets = SecretStore::default();
+        secrets.set("provider:nvidia", "nvapi-mock-token");
+        secrets.save(&cfg.secrets_file).unwrap();
+
+        cfg.models.insert(
+            "nvidia_nemotron".to_string(),
+            crate::config::ModelConfigOverride {
+                enabled: Some(true),
+                backend: Some("external".to_string()),
+                provider: Some("nvidia".to_string()),
+                remote_model: Some("nvidia/llama-3.1-nemotron-70b-instruct".to_string()),
+                base_url: Some(format!("http://{addr}/v1")),
+                secret_ref: Some("provider:nvidia".to_string()),
+                purpose: Some("Cloud large reasoning".to_string()),
+                capabilities: Some(vec!["chat".to_string()]),
+                recommended_ctx: Some(32768),
+                ..Default::default()
+            },
+        );
+
+        let sup = ModelSupervisor::load(root.path.clone(), &cfg, dummy_hardware()).unwrap();
+        let ext_model = sup.find_available_model("nvidia_nemotron").unwrap().clone();
+        assert_eq!(
+            sup.plan_model_placement_with_vram(&ext_model, None, false),
+            PlacementTarget::ExternalRemote {
+                provider: ExternalProviderKind::Nvidia
+            }
+        );
+
+        // Catalog shown to internal brain models must include the external component.
+        let brain_prompt = sup.build_internal_brain_prompt("primary");
+        assert!(brain_prompt.contains("nvidia_nemotron"));
+        assert!(brain_prompt.contains("external(nvidia)"));
+
+        // Direct completion routes to the external HTTP endpoint without local GPU spawn.
+        let resp = sup
+            .openai_chat_completions(
+                "nvidia_nemotron",
+                json!({
+                    "model": "nvidia_nemotron",
+                    "messages": [{"role": "user", "content": "ping"}],
+                    "internal_brain": false
+                }),
+            )
+            .await
+            .unwrap();
+        match resp {
+            OpenAiChatResponse::Json(body) => {
+                assert_eq!(
+                    body["choices"][0]["message"]["content"],
+                    "remote_reply:ping"
+                );
+            }
+            _ => panic!("expected Json response"),
+        }
+
+        // Flipping brain.external = false cleanly disables external components.
+        let mut off_cfg = cfg.clone();
+        off_cfg.brain.external = false;
+        let off_path = root.path.join("config/off.json");
+        off_cfg.save(&off_path).unwrap();
+        sup.reload_brain_config(&off_path).unwrap();
+        assert!(sup.find_available_model("nvidia_nemotron").is_none());
     }
 }
