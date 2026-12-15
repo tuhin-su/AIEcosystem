@@ -118,6 +118,7 @@ When `aieco serve` starts, it reads `config/config.json`:
 | `PrimaryGpu` | `18081` | `operation_gate` | Configured/active primary model, or when `gpu_proc` is empty |
 | `SecondaryGpu` | `18083` | `operation_gate` | Non-primary GPU model when `live_free_vram - 512 MiB >= 1024 MiB` (scales `-ngl` to remaining budget) |
 | `FastRamSlot` | `18082` | `cpu_gate` | `device = "cpu"`, `gpu_layers = 0`, `embeddings`, Gaming Mode, or automatic fallback when remaining VRAM `< 1024 MiB` |
+| `ExternalRemote` | HTTPS (`rustls`) | *(none — concurrent)* | External provider models (`backend = "external"`): `0 MiB` local VRAM/RAM; never evicts loaded GPU/RAM models |
 
 ### Lifecycle & Gaming Safety
 - **Idle unload:** `poll_lifecycle_tick` (every `3s`) checks `should_idle_unload_now()`, acquires both `operation_gate.try_lock()` and `cpu_gate.try_lock()`, and unloads idle processes after `idle_unload_secs` (`180s` default).
@@ -148,6 +149,7 @@ Inside `ModelSupervisor::openai_chat_completions`:
   "brain": {
     "enabled": true,
     "internal_brain": true,
+    "external": true,
     "chat": true,
     "vision": true,
     "ocr": true,
@@ -191,6 +193,12 @@ Inside `ModelSupervisor::openai_chat_completions`:
 - `aieco export-model <id> [--output <file.xz>] [--set-primary]` stages weights + `profile.json` under `data/.tmp/` and compresses with multi-threaded `tar -cJf` (`XZ_OPT=-T0`).
 - `aieco import-model <bundle.xz> [--id <id>] [--primary]` accepts **only `.xz` archives**, validates all bundle paths against absolute/parent-directory traversal (`safe_bundle_join`), extracts weights into `models/imported/<id>/`, and registers `models.<id>` in `config/config.json`.
 
+### External Model Providers (`aieco external` / `--register <provider>`)
+- Supported presets ([src/config/enums/external_provider_kind.rs](file:///home/nic/AIEcosystem/src/config/enums/external_provider_kind.rs)): `nvidia` (NIM), `openrouter`, `anthropic` (Messages API), `google` (Gemini `v1beta`), `openai`, `groq`, `together`, `deepseek`, `mistral`, and `custom_openai`.
+- Protocol adapters ([src/runtime/external/](file:///home/nic/AIEcosystem/src/runtime/external/)) normalize Anthropic and Gemini requests/responses (including SSE streaming) back into standard OpenAI JSON/SSE so Brain delegation works identically across local and remote models.
+- Credentials resolve with precedence: custom `api_key_env` -> provider env var (`NVIDIA_API_KEY`, `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`) -> `config/secrets.json` (`0600`, managed by `SecretStore` and stripped from `.xz` exports).
+- Management commands: `aieco --register external` (or `aieco external add <provider>`), `aieco external list`, `aieco external models <provider>`, `aieco external test <id>`, and `aieco external remove <id>`. Toggle globally via `aieco disable brain.external`.
+
 ---
 
 ## 8. Unix Socket IPC Protocol (`data/brain.sock`)
@@ -215,7 +223,7 @@ When `api.enabled = false` (`aieco-brain`), clients connect over `AF_UNIX` (`060
 
 ### Identity & Sandbox Boundaries
 - [src/security.rs](file:///home/nic/AIEcosystem/src/security.rs) requires real, effective, and saved UID/GID to be `1000:1000` and enables Linux `PR_SET_NO_NEW_PRIVS`.
-- `data/api-token` and `data/brain.sock` are created with mode `0600`.
+- `data/api-token`, `data/brain.sock`, and `config/secrets.json` are created with mode `0600`.
 - All supervised `llama-server` child processes bind strictly to `127.0.0.1`.
 
 ### Build & Test Commands
