@@ -4,9 +4,25 @@ version = "0.1.0"
 edition = "2024"
 description = "Local model inference engine exposing one MCP brain tool for OpenClaw"
 
+[lib]
+name = "aiecosystem"
+path = "src/lib.rs"
+
 [[bin]]
 name = "aieco"
 path = "src/main.rs"
+
+[[bin]]
+name = "aieco-brain"
+path = "src/bin/aieco_brain.rs"
+
+[[bin]]
+name = "aieco-api"
+path = "src/bin/aieco_api.rs"
+
+[[bin]]
+name = "aieco-setup"
+path = "src/bin/aieco_setup.rs"
 
 [dependencies]
 anyhow = "1.0"
