@@ -210,8 +210,12 @@ Programmatic equivalent of `aieco --register`, `aieco --export`, and `aieco --im
 | `set_primary` | `set_primary(model_id: str)` | Promotes `model_id` as the default primary brain model. |
 | `set_params` | `set_params(model_id, *, enabled=None, ctx=None, gpu_layers=None, kv_in_ram=None, kv_cache_type=None, capabilities=None, purpose=None, backend=None, reload_live=False)` | Updates full config and hardware offloading settings for any registered model. |
 | `scan` | `scan(path)` | Inspects a file or directory to detect weights format (GGUF, ONNX, Safetensors, Diffusers) without registering it yet. |
-| `register_model` | `register_model(path, *, model_id=None, purpose=None, backend=None, capabilities=None, ctx=None, gpu_layers=None, kv_in_ram=None, kv_cache_type=None, set_primary=False)` | Scans and registers a local model into `config.toml` and the coupled topology. |
-| `export_xz` | `export_xz(...)` | Packages a registered model and its metadata into a compressed `.xz` archive. |
+| `register_model` | `register_model(path, *, model_id=None, purpose=None, backend=None, capabilities=None, ctx=None, gpu_layers=None, kv_in_ram=None, kv_cache_type=None, set_primary=False)` | Scans and registers a local model into `config.json` and the coupled topology. |
+| `external_presets` | `external_presets() -> dict` | Returns built-in external provider presets (`nvidia`, `openrouter`, `anthropic`, `google`, `openai`, `groq`, `together`, `deepseek`, `mistral`, `custom_openai`). |
+| `register_external` | `register_external(provider, remote_model, *, model_id=None, api_key=None, api_key_env=None, base_url=None, purpose=None, capabilities=None, recommended_ctx=None, set_primary=False, reload_live=False)` | Registers an external provider model as a Brain component, saving any pasted `api_key` cleanly into `0600` `config/secrets.json`. |
+| `list_external` | `list_external(include_disabled=False)` | Lists registered `backend="external"` `ModelInfo` entries. |
+| `remove_external` | `remove_external(model_id, reload_live=False)` | Removes an external model registration from `config.json`. |
+| `export_xz` | `export_xz(...)` | Packages a registered model and its metadata into a compressed `.xz` archive (strips `secret_ref`). |
 | `import_xz` | `import_xz(bundle_xz, *, model_id=None, primary: bool = False)` | Imports a `.xz` bundle into the local ecosystem. |
 
 ---
@@ -305,6 +309,45 @@ client = APIClient(base_url="http://127.0.0.1:18100")
 for chunk in client.stream("Summarize zero-copy IPC in 2 sentences.", temperature=0.3):
     print(chunk, end="", flush=True)
 print()
+```
+
+### Recipe E: External Model Providers as Brain Components
+
+Register **NVIDIA NIM**, **OpenRouter**, **Anthropic**, **Google Gemini**, or any custom OpenAI-compatible API so local Brain models can call them via internal delegation (or call them directly with `brain.model(...)`):
+
+```python
+import os
+from aiecosystem import Brain
+
+with Brain(auto_start=True) as brain:
+    brain.models.register_external(
+        "nvidia",
+        "nvidia/llama-3.1-nemotron-70b-instruct",
+        model_id="nvidia_nemotron",
+        api_key=os.environ.get("NVIDIA_API_KEY"),
+        capabilities=["chat"],
+        reload_live=True,
+    )
+    brain.models.register_external(
+        "anthropic",
+        "claude-3-7-sonnet-latest",
+        model_id="claude_sonnet",
+        api_key=os.environ.get("ANTHROPIC_API_KEY"),
+        capabilities=["chat", "vision"],
+        recommended_ctx=200000,
+        reload_live=True,
+    )
+
+    # Local model can delegate to registered external Brain components seamlessly
+    pool = brain.use(["fast_chat", "nvidia_nemotron", "claude_sonnet"])
+    out = pool.chat_coupled(
+        "Draft an architecture memo and refine edge-case failure modes.",
+        primary="fast_chat",
+    )
+    print(out.text)
+
+    # Instant offline / air-gap kill switch
+    brain.config.disable("brain.external", reload_live=True)
 ```
 
 ---
