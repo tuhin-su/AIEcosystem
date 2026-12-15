@@ -623,7 +623,13 @@ pub fn import_model_xz(
     let dest_dir = home.join("models/imported").join(&profile.id);
     fs::create_dir_all(&dest_dir)?;
 
-    let src_main = extract_dir.join(&profile.path);
+    let src_main = match safe_bundle_join(&extract_dir, &profile.path) {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&extract_dir);
+            return Err(err);
+        }
+    };
     if !src_main.exists() {
         let _ = fs::remove_dir_all(&extract_dir);
         bail!("Bundle missing model weight at '{}'", profile.path);
@@ -637,7 +643,9 @@ pub fn import_model_xz(
     profile.path = format!("models/imported/{}/{main_name}", profile.id);
 
     if let Some(ref mm_rel) = profile.mmproj_path.clone() {
-        let src_mm = extract_dir.join(mm_rel);
+        let src_mm = safe_bundle_join(&extract_dir, mm_rel).inspect_err(|_| {
+            let _ = fs::remove_dir_all(&extract_dir);
+        })?;
         if src_mm.is_file() {
             let mm_name = src_mm
                 .file_name()
@@ -648,7 +656,9 @@ pub fn import_model_xz(
         }
     }
     if let Some(ref vae_rel) = profile.vae_path.clone() {
-        let src_vae = extract_dir.join(vae_rel);
+        let src_vae = safe_bundle_join(&extract_dir, vae_rel).inspect_err(|_| {
+            let _ = fs::remove_dir_all(&extract_dir);
+        })?;
         if src_vae.is_file() {
             let vae_name = src_vae
                 .file_name()
@@ -664,6 +674,31 @@ pub fn import_model_xz(
     let make_primary = make_primary_flag || profile.set_as_primary.unwrap_or(false);
     save_registered_profile(home, config_path, &profile, make_primary)?;
     Ok(profile)
+}
+
+fn safe_bundle_join(bundle_root: &Path, rel: &str) -> Result<PathBuf> {
+    let p = Path::new(rel);
+    if p.is_absolute()
+        || p.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        bail!("Unsafe bundle path '{rel}' rejected (must be relative inside bundle)");
+    }
+    let joined = bundle_root.join(p);
+    if joined.exists() {
+        let root_canon = fs::canonicalize(bundle_root)?;
+        let joined_canon = fs::canonicalize(&joined)?;
+        if !joined_canon.starts_with(&root_canon) {
+            bail!("Bundle path '{rel}' escapes archive root");
+        }
+    }
+    Ok(joined)
 }
 
 fn copy_path_recursive(src: &Path, dst: &Path) -> Result<()> {
@@ -784,6 +819,11 @@ capabilities = ["chat"]
                 .unwrap();
         assert_eq!(imported.id, "my_imported");
         assert!(dst_home.join(&imported.path).is_file());
+
+        // Path traversal guard rejects absolute or parent-dir paths.
+        assert!(safe_bundle_join(&base, "../../etc/passwd").is_err());
+        assert!(safe_bundle_join(&base, "/etc/passwd").is_err());
+        assert!(safe_bundle_join(&base, "weights/ok.gguf").is_ok());
 
         let _ = fs::remove_dir_all(&base);
     }
