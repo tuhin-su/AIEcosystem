@@ -864,8 +864,8 @@ impl ModelSupervisor {
             .with_context(|| self.explain_unavailable_model(&target_id))?
             .clone();
 
-        // Evict previous GPU model before measuring live free VRAM so swapped models don't collide on CUDA memory.
-        self.unload_gpu_model();
+        // Evict previous GPU models before measuring live free VRAM so swapped models don't collide on CUDA memory.
+        self.unload_gpu_slots();
         std::thread::sleep(Duration::from_millis(120));
         let live_free = if force_cpu_only {
             Some(0)
@@ -1381,8 +1381,17 @@ impl ModelSupervisor {
         let url = format!("http://127.0.0.1:{port}/health");
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
         while Instant::now() < deadline {
-            if port == self.primary_port {
-                let mut guard = self.gpu_proc.lock().unwrap();
+            let slot_opt = if port == self.primary_port {
+                Some(&self.gpu_proc)
+            } else if port == self.secondary_gpu_port {
+                Some(&self.secondary_gpu_proc)
+            } else if port == self.cpu_port {
+                Some(&self.cpu_proc)
+            } else {
+                None
+            };
+            if let Some(slot) = slot_opt {
+                let mut guard = slot.lock().unwrap();
                 if let Some(ref mut proc) = *guard
                     && let Ok(Some(status)) = proc.child.try_wait()
                 {
@@ -1418,30 +1427,22 @@ impl ModelSupervisor {
         self.set_live_op(Some(format!("api:chat -> {chosen}")));
         self.emit_live_event("REQ", Some(&chosen), format!("api/chat max_tokens={max_tokens}"));
 
-        // If background `aieco serve` owns primary_port and caller asked for a specialist model
-        // (e.g. `qwen3_vl_8b_thinking` or `qwen3_14b_heavy`), run ephemerally on primary_port + 10.
-        if chosen != self.primary_model_id()
-            && !self.single_model_mode
-            && self.gpu_proc.lock().unwrap().is_none()
-            && is_local_port_alive(self.primary_port)
-        {
-            return self
-                .run_ephemeral_chat_completion(&chosen, messages, temperature, max_tokens)
-                .await;
-        }
-
-        self.ensure_gpu_model(&chosen)?;
-        if let Err(first_err) = self.wait_server_ready(self.primary_port, 60).await {
-            tracing::warn!(
-                "GPU model '{chosen}' startup failed ({first_err}); retrying CPU/RAM offload (-dev none -ngl 0)"
-            );
-            self.ensure_gpu_model_with_offload(&chosen, true)?;
-            self.wait_server_ready(self.primary_port, 90).await?;
-        }
+        let chosen_model = self
+            .find_available_model(&chosen)
+            .with_context(|| self.explain_unavailable_model(&chosen))?;
+        let gaming_now = *self.gaming_active.lock().unwrap();
+        let placement = self.plan_model_placement_with_vram(
+            chosen_model,
+            current_free_vram_mib(),
+            gaming_now,
+        );
+        let (target_port, _ephemeral) = self
+            .ensure_model_ready_for_placement(&chosen, &placement)
+            .await?;
 
         match self
             .post_chat_completions(
-                self.primary_port,
+                target_port,
                 &chosen,
                 messages.clone(),
                 temperature,
@@ -1466,11 +1467,11 @@ impl ModelSupervisor {
                 tracing::warn!(
                     "Inference request on '{chosen}' failed ({post_err}); recovering with CPU/RAM offload or primary fallback"
                 );
-                if self.ensure_gpu_model_with_offload(&chosen, true).is_ok()
-                    && self.wait_server_ready(self.primary_port, 90).await.is_ok()
+                if self.ensure_cpu_model(&chosen).is_ok()
+                    && self.wait_server_ready(self.cpu_port, 90).await.is_ok()
                     && let Ok(v) = self
                         .post_chat_completions(
-                            self.primary_port,
+                            self.cpu_port,
                             &chosen,
                             messages.clone(),
                             temperature,
@@ -1520,32 +1521,6 @@ impl ModelSupervisor {
             self.wait_server_ready(ephemeral_port, 120).await?;
         }
         Ok((ephemeral_port, handle))
-    }
-
-    async fn run_ephemeral_chat_completion(
-        &self,
-        model_id: &str,
-        messages: Vec<Value>,
-        temperature: f32,
-        max_tokens: u32,
-    ) -> Result<Value> {
-        let (ephemeral_port, handle) = self.spawn_ephemeral_server(model_id).await?;
-        let started = Instant::now();
-        self.emit_live_event(
-            "EPHEMERAL",
-            Some(model_id),
-            format!("Consult on port {ephemeral_port}"),
-        );
-        let res = self
-            .post_chat_completions(ephemeral_port, model_id, messages, temperature, max_tokens)
-            .await;
-        self.emit_live_event(
-            "DONE",
-            Some(model_id),
-            format!("ephemeral {}ms", started.elapsed().as_millis()),
-        );
-        drop(handle);
-        res
     }
 
     async fn post_chat_completions(
@@ -2142,7 +2117,7 @@ impl ModelSupervisor {
         let external_primary =
             self.gpu_proc.lock().unwrap().is_none() && is_local_port_alive(self.primary_port);
 
-        self.unload_gpu_model();
+        self.unload_gpu_slots();
         let command_result = tokio::task::spawn_blocking(move || {
             let mut command = Command::new(&bin);
             command
@@ -2298,7 +2273,7 @@ impl ModelSupervisor {
         let external_primary =
             self.gpu_proc.lock().unwrap().is_none() && is_local_port_alive(self.primary_port);
 
-        self.unload_gpu_model();
+        self.unload_gpu_slots();
         let command_result = tokio::task::spawn_blocking(move || {
             let mut command = Command::new(&bin);
             command
