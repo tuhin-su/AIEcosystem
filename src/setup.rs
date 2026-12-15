@@ -68,9 +68,13 @@ pub fn prepare_install(source: &Path, install_home: &Path) -> Result<()> {
 pub fn write_service_unit(install_home: &Path, unit_path: &Path) -> Result<()> {
     let install_home = absolute_path(install_home)?;
     let unit_path = absolute_path(unit_path)?;
-    let binary = install_home.join("target/release/aieco");
-    if !binary.is_file() {
-        bail!("Installed brain binary is missing: {}", binary.display());
+    let release_dir = install_home.join("target/release");
+    let binary = release_dir.join("aieco");
+    for name in ["aieco", "aieco-brain", "aieco-api", "aieco-setup"] {
+        let bin = release_dir.join(name);
+        if !bin.is_file() {
+            bail!("Installed binary '{name}' is missing: {}", bin.display());
+        }
     }
     let quote_arg = |path: &Path| {
         let value = path
