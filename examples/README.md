@@ -15,8 +15,10 @@ Zero-dependency Python 3 test suite covering every local inference capability an
 | [07_ocr.py](07_ocr.py) | Document OCR (`/v1/chat/completions`) | `unlimited_ocr_2` | `Unlimited-OCR-2-BF16.gguf` + `mmproj-Unlimited-OCR-2-F16.gguf` |
 | [08_image_generate.py](08_image_generate.py) | FLUX image generation (`/v1/images/generations`) | `flux_3_klein` | `FLUX-3-Image-Klein-AD-Q4_K.gguf` + `ae.safetensors` |
 | [09_segment_and_features.py](09_segment_and_features.py) | ONNX segmentation & DINOv2 features | `cpsam_segmentation`, `dinov2_features` | `cpsam_fp16.onnx`, `DINOv2.onnx` |
-| [10_profile_import_export.py](10_profile_import_export.py) | Portable `ModelProfile` export/import/primary | Any model | `*.profile.json` + `config.json` |
+| [10_profile_import_export.py](10_profile_import_export.py) | Portable `.xz` bundle export/import/primary | Any model | `*.aieco.tar.xz` + `config.json` |
 | [11_upscale_8k.py](11_upscale_8k.py) | 4x-UltraSharp image upscaling (up to 8K) | `ultrasharp_upscale` | `4x-UltraSharp.pth` |
+| [12_python_sdk_brain.py](12_python_sdk_brain.py) | Non-API Python SDK (`Brain`, `ChatModel`, `ModelSet`) via `data/brain.sock` | Single or many | Direct Unix IPC (zero HTTP) |
+| [13_python_sdk_api_client.py](13_python_sdk_api_client.py) | Explicit HTTP `APIClient` SDK usage (`127.0.0.1:7878`) | Any model | HTTP REST + Bearer token |
 
 ## Running
 
