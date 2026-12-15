@@ -1,0 +1,140 @@
+use crate::runtime::ManifestModel;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct InternalDelegationRequest {
+    pub model: String,
+    pub prompt: Option<String>,
+    pub system: Option<String>,
+    pub temperature: Option<f32>,
+    pub max_tokens: Option<u32>,
+    pub disable_thinking: Option<bool>,
+    pub inputs: Option<Vec<String>>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub enhance_prompt: Option<bool>,
+    pub scale: Option<u32>,
+    pub tile_size: Option<u32>,
+    pub image_base64: Option<String>,
+    pub image_path: Option<String>,
+    pub point: Option<[f32; 2]>,
+}
+
+pub(crate) fn model_delegation_param_spec(backend: &str, caps: &[String]) -> String {
+    let has = |c: &str| caps.iter().any(|x| x == c);
+    if has("embeddings") {
+        return "inputs:string[] | prompt:string".to_string();
+    }
+    if has("image_generation") {
+        return "prompt:string, width?:u32, height?:u32, enhance_prompt?:bool".to_string();
+    }
+    if has("image_upscale") || has("upscale") {
+        return "image_base64|image_path, scale?:4|8, tile_size?:u32".to_string();
+    }
+    if backend == "onnx" {
+        if has("segmentation") {
+            return "image_base64|image_path, point?:[x,y]".to_string();
+        }
+        return "image_base64|image_path".to_string();
+    }
+    if has("vision") || has("ocr") {
+        return "prompt:string, system?:string, temperature?:f32, max_tokens?:u32, disable_thinking?:bool, image_base64?|image_path?".to_string();
+    }
+    "prompt:string, system?:string, temperature?:f32, max_tokens?:u32, disable_thinking?:bool".to_string()
+}
+
+pub(crate) fn format_model_brain_line(m: &ManifestModel) -> String {
+    let caps = m.capabilities.as_deref().unwrap_or(&[]);
+    let caps_str = if caps.is_empty() {
+        "general".to_string()
+    } else {
+        caps.join(", ")
+    };
+    let backend = m.backend.as_deref().unwrap_or("llama");
+    let dev = m.device.as_deref().unwrap_or("auto");
+    let vram = m
+        .estimated_vram_mib
+        .map(|v| format!("{v}MiB_VRAM"))
+        .unwrap_or_else(|| "0MiB_VRAM".to_string());
+    let ram = m
+        .estimated_ram_mib
+        .map(|r| format!("{r}MiB_RAM"))
+        .unwrap_or_else(|| format!("{:.0}MiB_disk", m.size_mib));
+    let ctx = m
+        .recommended_ctx
+        .or(m.context_limit)
+        .map(|c| format!("ctx={c}"))
+        .unwrap_or_else(|| "ctx=n/a".to_string());
+    let params = model_delegation_param_spec(backend, caps);
+    let purpose = m.purpose.as_deref().unwrap_or("Specialist");
+    format!(
+        "- {} [caps: {} | power: {}, {}, {}, {} | params: {}] — {}",
+        m.id, caps_str, dev, vram, ram, ctx, params, purpose
+    )
+}
+
+/// Parses either a single `<aieco_delegate>{...}</aieco_delegate>` object or a JSON array `[{...}, ...]`
+/// from model output.
+pub fn parse_internal_delegations(content: &str) -> Option<Vec<InternalDelegationRequest>> {
+    let start_tag = "<aieco_delegate>";
+    let end_tag = "</aieco_delegate>";
+    let start = content.find(start_tag)? + start_tag.len();
+    let rest = &content[start..];
+    let end = rest.find(end_tag)?;
+    let json_str = rest[..end].trim();
+    if json_str.starts_with('[') {
+        serde_json::from_str::<Vec<InternalDelegationRequest>>(json_str)
+            .ok()
+            .filter(|v| !v.is_empty())
+    } else {
+        serde_json::from_str::<InternalDelegationRequest>(json_str)
+            .ok()
+            .map(|r| vec![r])
+    }
+}
+
+/// Parses a single `<aieco_delegate>{...}</aieco_delegate>` directive from model output.
+pub fn parse_internal_delegation(content: &str) -> Option<InternalDelegationRequest> {
+    parse_internal_delegations(content).and_then(|mut v| v.drain(..).next())
+}
+
+pub(crate) fn inject_internal_brain_system_prompt(
+    mut messages: Vec<Value>,
+    brain_prompt: &str,
+) -> Vec<Value> {
+    if let Some(first_sys) = messages
+        .iter_mut()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+        && let Some(existing) = first_sys.get("content").and_then(Value::as_str)
+    {
+        if !existing.contains("[AIECO_INTERNAL_BRAIN]") {
+            first_sys["content"] = json!(format!("{existing}\n\n{brain_prompt}"));
+        }
+        return messages;
+    }
+    messages.insert(0, json!({"role": "system", "content": brain_prompt}));
+    messages
+}
+
+pub(crate) fn split_data_url(url: &str) -> Option<(&str, &str)> {
+    let rest = url.strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(',')?;
+    let mime = meta.split(';').next().unwrap_or("image/png");
+    Some((mime, data))
+}
+
+pub(crate) fn extract_latest_image_from_messages(messages: &[Value]) -> Option<(&str, &str)> {
+    for msg in messages.iter().rev() {
+        if let Some(parts) = msg.get("content").and_then(Value::as_array) {
+            for part in parts.iter().rev() {
+                if let Some(url) = part.pointer("/image_url/url").and_then(Value::as_str)
+                    && let Some(parsed) = split_data_url(url)
+                {
+                    return Some(parsed);
+                }
+            }
+        }
+    }
+    None
+}
