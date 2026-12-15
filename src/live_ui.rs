@@ -311,7 +311,11 @@ fn render_ps_text(ps: &Value, width: usize) -> String {
                 .map(|v| format!("{v} MiB"))
                 .unwrap_or_else(|| "-".into());
             let pcpu = p["cpu_pct"].as_f64().unwrap_or(0.0);
-            let role_col = if role == "daemon" { CYAN } else { GREEN };
+            let role_col = match role {
+                "daemon" => CYAN,
+                "ram-fast-slot" => YELLOW,
+                _ => GREEN,
+            };
             out.push_str(&format!(
                 "{:<8} {:<16} {role_col}{:<14}{RESET} {:<22} {:>6} {:>9} {:>9} {:>5.1}%\n",
                 pid,
@@ -523,7 +527,7 @@ fn poll_keys(buf: &mut [u8; 32]) -> Vec<KeyAction> {
     actions
 }
 
-fn terminal_size() -> (usize, usize) {
+pub(crate) fn terminal_size() -> (usize, usize) {
     unsafe {
         let mut ws: libc::winsize = std::mem::zeroed();
         if libc::ioctl(io::stdout().as_raw_fd(), libc::TIOCGWINSZ, &mut ws) == 0
@@ -536,14 +540,14 @@ fn terminal_size() -> (usize, usize) {
     (100, 30)
 }
 
-struct TerminalGuard {
+pub(crate) struct TerminalGuard {
     orig_termios: libc::termios,
     orig_flags: libc::c_int,
     stdin_fd: libc::c_int,
 }
 
 impl TerminalGuard {
-    fn enter() -> Result<Self> {
+    pub(crate) fn enter() -> Result<Self> {
         let stdin_fd = io::stdin().as_raw_fd();
         let mut orig_termios: libc::termios = unsafe { std::mem::zeroed() };
         if unsafe { libc::tcgetattr(stdin_fd, &mut orig_termios) } != 0 {
