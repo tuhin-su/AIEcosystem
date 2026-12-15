@@ -695,7 +695,7 @@ fn draw_debug_tui(
     out.flush()
 }
 
-async fn run_debug_unix_sock(sock_path: &Path) -> Result<()> {
+async fn run_debug_unix_sock(sock_path: &Path, no_tui: bool) -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
     let stream = UnixStream::connect(sock_path)
@@ -703,30 +703,153 @@ async fn run_debug_unix_sock(sock_path: &Path) -> Result<()> {
         .with_context(|| format!("Failed to connect to {}", sock_path.display()))?;
     let (reader, mut writer) = stream.into_split();
     writer.write_all(b"{\"action\":\"debug_stream\"}\n").await?;
-    println!(
-        "Connected to live stream {} (no past history, no disk store). Press Ctrl-C to stop.",
-        sock_path.display()
-    );
+
+    let interactive = io::stdout().is_terminal() && !no_tui;
+    let _guard = if interactive {
+        Some(TerminalGuard::enter()?)
+    } else {
+        None
+    };
+    let mut events: VecDeque<LiveLine> = VecDeque::new();
+    let mut latest_ps: Option<Value> = None;
+    let mut scroll_offset = 0usize;
+    let mut auto_follow = true;
+    let mut key_buf = [0u8; 32];
+    let mut dirty = true;
+
+    if !interactive {
+        println!(
+            "Connected to live stream {} (no past history, no disk store). Press Ctrl-C to stop.",
+            sock_path.display()
+        );
+    }
+
     let mut lines = BufReader::new(reader).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        if let Ok(ev) = serde_json::from_str::<Value>(&line)
-            && ev.get("event").and_then(Value::as_str) == Some("trace")
-            && let Some(data) = ev.get("data")
-        {
-            let ts = data["ts"].as_str().unwrap_or("--:--:--");
-            let kind = data["kind"].as_str().unwrap_or("LOG");
-            let model = data["model"].as_str().unwrap_or("-");
-            let detail = data["detail"].as_str().unwrap_or("");
-            println!("[{ts}] {kind:<8} ({model}) {detail}");
+    loop {
+        if interactive {
+            let (cols, rows) = terminal_size();
+            let header_est = latest_ps
+                .as_ref()
+                .map_or(2, |ps| render_ps_text(ps, cols).lines().count());
+            let body_rows = rows.saturating_sub(header_est + 3).max(4);
+            let max_scroll = events.len().saturating_sub(body_rows);
+            for act in poll_keys(&mut key_buf) {
+                dirty = true;
+                if apply_debug_key_action(
+                    act,
+                    &mut events,
+                    &mut scroll_offset,
+                    &mut auto_follow,
+                    max_scroll,
+                    body_rows,
+                ) {
+                    return Ok(());
+                }
+            }
+            if dirty {
+                draw_debug_tui(latest_ps.as_ref(), &events, scroll_offset, auto_follow)?;
+                dirty = false;
+            }
+        }
+        tokio::select! {
+            line_res = lines.next_line() => {
+                match line_res? {
+                    Some(line) => {
+                        if let Ok(ev) = serde_json::from_str::<Value>(&line) {
+                            let kind = ev.get("event").and_then(Value::as_str).unwrap_or("");
+                            if let Some(data) = ev.get("data") {
+                                if kind == "tick" {
+                                    latest_ps = Some(data.clone());
+                                    dirty = true;
+                                } else if kind == "trace" {
+                                    let line_ev = LiveLine::from_value(data);
+                                    if !interactive {
+                                        println!("{}", line_ev.render(140));
+                                    }
+                                    if events.len() >= MAX_LIVE_EVENTS {
+                                        events.pop_front();
+                                        scroll_offset = scroll_offset.saturating_sub(1);
+                                    }
+                                    events.push_back(line_ev);
+                                    dirty = true;
+                                }
+                            }
+                        }
+                    }
+                    None => break,
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(40)) => {}
         }
     }
     Ok(())
 }
 
+fn apply_debug_key_action(
+    act: KeyAction,
+    events: &mut VecDeque<LiveLine>,
+    scroll_offset: &mut usize,
+    auto_follow: &mut bool,
+    max_scroll: usize,
+    body_rows: usize,
+) -> bool {
+    match act {
+        KeyAction::Quit => return true,
+        KeyAction::Up => {
+            if *auto_follow {
+                *scroll_offset = max_scroll;
+                *auto_follow = false;
+            }
+            *scroll_offset = scroll_offset.saturating_sub(1);
+        }
+        KeyAction::Down => {
+            if !*auto_follow {
+                *scroll_offset = (*scroll_offset + 1).min(max_scroll);
+                if *scroll_offset >= max_scroll {
+                    *auto_follow = true;
+                }
+            }
+        }
+        KeyAction::PageUp => {
+            if *auto_follow {
+                *scroll_offset = max_scroll;
+                *auto_follow = false;
+            }
+            *scroll_offset = scroll_offset.saturating_sub((body_rows / 2).max(1));
+        }
+        KeyAction::PageDown => {
+            if !*auto_follow {
+                *scroll_offset = (*scroll_offset + (body_rows / 2).max(1)).min(max_scroll);
+                if *scroll_offset >= max_scroll {
+                    *auto_follow = true;
+                }
+            }
+        }
+        KeyAction::Top => {
+            *auto_follow = false;
+            *scroll_offset = 0;
+        }
+        KeyAction::Bottom => {
+            *auto_follow = true;
+            *scroll_offset = max_scroll;
+        }
+        KeyAction::ToggleFollow => {
+            *auto_follow = !*auto_follow;
+            *scroll_offset = max_scroll;
+        }
+        KeyAction::Clear => {
+            events.clear();
+            *scroll_offset = 0;
+            *auto_follow = true;
+        }
+    }
+    false
+}
+
 pub async fn run_debug(config: &EngineConfig, no_tui: bool) -> Result<()> {
     let sock_path = config.data_dir.join("brain.sock");
     if !config.api.enabled && sock_path.exists() {
-        return run_debug_unix_sock(&sock_path).await;
+        return run_debug_unix_sock(&sock_path, no_tui).await;
     }
     let token = read_existing_token(config)
         .context("Missing API token; ensure the AIEcosystem daemon has been initialized.")?;
@@ -742,7 +865,7 @@ pub async fn run_debug(config: &EngineConfig, no_tui: bool) -> Result<()> {
         Ok(r) => r,
         Err(http_err) => {
             if sock_path.exists() {
-                return run_debug_unix_sock(&sock_path).await;
+                return run_debug_unix_sock(&sock_path, no_tui).await;
             }
             return Err(http_err).with_context(|| format!("Daemon not reachable at {}", config.api.http_bind));
         }
@@ -782,56 +905,15 @@ pub async fn run_debug(config: &EngineConfig, no_tui: bool) -> Result<()> {
             let max_scroll = events.len().saturating_sub(body_rows);
             for act in poll_keys(&mut key_buf) {
                 dirty = true;
-                match act {
-                    KeyAction::Quit => return Ok(()),
-                    KeyAction::Up => {
-                        if auto_follow {
-                            scroll_offset = max_scroll;
-                            auto_follow = false;
-                        }
-                        scroll_offset = scroll_offset.saturating_sub(1);
-                    }
-                    KeyAction::Down => {
-                        if !auto_follow {
-                            scroll_offset = (scroll_offset + 1).min(max_scroll);
-                            if scroll_offset >= max_scroll {
-                                auto_follow = true;
-                            }
-                        }
-                    }
-                    KeyAction::PageUp => {
-                        if auto_follow {
-                            scroll_offset = max_scroll;
-                            auto_follow = false;
-                        }
-                        scroll_offset = scroll_offset.saturating_sub((body_rows / 2).max(1));
-                    }
-                    KeyAction::PageDown => {
-                        if !auto_follow {
-                            scroll_offset =
-                                (scroll_offset + (body_rows / 2).max(1)).min(max_scroll);
-                            if scroll_offset >= max_scroll {
-                                auto_follow = true;
-                            }
-                        }
-                    }
-                    KeyAction::Top => {
-                        auto_follow = false;
-                        scroll_offset = 0;
-                    }
-                    KeyAction::Bottom => {
-                        auto_follow = true;
-                        scroll_offset = max_scroll;
-                    }
-                    KeyAction::ToggleFollow => {
-                        auto_follow = !auto_follow;
-                        scroll_offset = max_scroll;
-                    }
-                    KeyAction::Clear => {
-                        events.clear();
-                        scroll_offset = 0;
-                        auto_follow = true;
-                    }
+                if apply_debug_key_action(
+                    act,
+                    &mut events,
+                    &mut scroll_offset,
+                    &mut auto_follow,
+                    max_scroll,
+                    body_rows,
+                ) {
+                    return Ok(());
                 }
             }
             if dirty {
