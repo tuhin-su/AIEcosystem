@@ -84,6 +84,31 @@ async fn main() -> Result<()> {
                 let (reader, mut writer) = stream.into_split();
                 let mut lines = BufReader::new(reader).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
+                    if let Ok(req) = serde_json::from_str::<Value>(&line)
+                        && req.get("action").and_then(Value::as_str) == Some("debug_stream")
+                    {
+                        let mut rx = sup.subscribe_debug();
+                        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+                        loop {
+                            tokio::select! {
+                                _ = ticker.tick() => {
+                                    let msg = json!({"event": "tick", "data": sup.live_ps_snapshot()});
+                                    if writer.write_all(format!("{msg}\n").as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                ev = rx.recv() => {
+                                    if let Ok(ev) = ev {
+                                        let msg = json!({"event": "trace", "data": ev});
+                                        if writer.write_all(format!("{msg}\n").as_bytes()).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
                     let resp = handle_ipc_line(&sup, &cfg_p, &line).await;
                     let _ = writer.write_all(format!("{resp}\n").as_bytes()).await;
                 }
