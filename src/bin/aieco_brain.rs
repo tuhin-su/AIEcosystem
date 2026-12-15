@@ -153,12 +153,28 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
             Err(err) => json!({"ok": false, "error": err.to_string()}),
         },
         "chat" => {
-            let model_id = req
+            let mut payload = req.get("payload").cloned().unwrap_or_else(|| req.clone());
+            let requested = req
                 .get("model")
+                .or_else(|| payload.get("model"))
                 .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| sup.primary_model_id());
-            let payload = req.get("payload").cloned().unwrap_or_else(|| req.clone());
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let explicit_named = requested.is_some_and(|m| !matches!(m, "default" | "primary"));
+            let model_id = match requested {
+                None | Some("default") | Some("primary") => sup.primary_model_id(),
+                Some(id) => id.to_string(),
+            };
+            if sup.find_available_model(&model_id).is_none() {
+                return json!({"ok": false, "error": sup.explain_unavailable_model(&model_id)});
+            }
+            if explicit_named {
+                sup.activate_request_primary(&model_id);
+            }
+            if let Some(obj) = payload.as_object_mut() {
+                obj.remove("action");
+                obj.insert("model".to_string(), json!(model_id));
+            }
             match sup.openai_chat_completions(&model_id, payload).await {
                 Ok(OpenAiChatResponse::Json(body)) => json!({"ok": true, "response": body}),
                 Ok(OpenAiChatResponse::UpstreamError { status, body }) => {
@@ -167,6 +183,134 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
                 Ok(OpenAiChatResponse::Stream { .. }) => {
                     json!({"ok": false, "error": "streaming_not_supported_over_line_ipc"})
                 }
+                Err(err) => json!({"ok": false, "error": err.to_string()}),
+            }
+        }
+        "embed" => {
+            let model_id = match req.get("model").and_then(Value::as_str) {
+                Some(id) => id.to_string(),
+                None => match sup.default_model_for_capability("embeddings") {
+                    Ok(id) => id,
+                    Err(err) => return json!({"ok": false, "error": err.to_string()}),
+                },
+            };
+            let inputs: Vec<String> = req
+                .get("inputs")
+                .or_else(|| req.get("input"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .or_else(|| {
+                    req.get("input")
+                        .and_then(Value::as_str)
+                        .map(|s| vec![s.to_string()])
+                })
+                .unwrap_or_default();
+            if inputs.is_empty() {
+                return json!({"ok": false, "error": "embed requires 'input' or 'inputs'"});
+            }
+            match sup.embed_texts(&model_id, &inputs).await {
+                Ok(res) => json!({"ok": true, "response": res}),
+                Err(err) => json!({"ok": false, "error": err.to_string()}),
+            }
+        }
+        "generate_image" => {
+            let model_id = match req.get("model").and_then(Value::as_str) {
+                Some(id) => id.to_string(),
+                None => match sup.default_model_for_capability("image_generation") {
+                    Ok(id) => id,
+                    Err(err) => return json!({"ok": false, "error": err.to_string()}),
+                },
+            };
+            let Some(prompt) = req
+                .get("prompt")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return json!({"ok": false, "error": "generate_image requires 'prompt'"});
+            };
+            let width = req.get("width").and_then(Value::as_u64).unwrap_or(512) as u32;
+            let height = req.get("height").and_then(Value::as_u64).unwrap_or(512) as u32;
+            let enhance = req
+                .get("enhance_prompt")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let out_dir = sup.root_dir.join("data/generated");
+            match sup
+                .generate_image(&model_id, prompt, enhance, width, height, &out_dir)
+                .await
+            {
+                Ok(res) => json!({
+                    "ok": true,
+                    "output_path": res.output_path,
+                    "bytes": res.bytes.len(),
+                    "model_chain": res.model_chain,
+                }),
+                Err(err) => json!({"ok": false, "error": err.to_string()}),
+            }
+        }
+        "upscale" => {
+            let model_id = match req.get("model").and_then(Value::as_str) {
+                Some(id) => id.to_string(),
+                None => match sup.default_model_for_capability("upscale") {
+                    Ok(id) => id,
+                    Err(err) => return json!({"ok": false, "error": err.to_string()}),
+                },
+            };
+            let Some(image_b64) = req.get("image").and_then(Value::as_str) else {
+                return json!({"ok": false, "error": "upscale requires base64 'image'"});
+            };
+            let target_8k = req.get("target_8k").and_then(Value::as_bool).unwrap_or(false);
+            let repeats = req.get("repeats").and_then(Value::as_u64).unwrap_or(1) as u32;
+            let tile_size = req.get("tile_size").and_then(Value::as_u64).unwrap_or(256) as u32;
+            let out_dir = sup.root_dir.join("data/upscaled");
+            match sup
+                .upscale_image(&model_id, image_b64, target_8k, repeats, tile_size, &out_dir)
+                .await
+            {
+                Ok(res) => json!({
+                    "ok": true,
+                    "output_path": res.output_path,
+                    "input_size": [res.input_width, res.input_height],
+                    "output_size": [res.output_width, res.output_height],
+                }),
+                Err(err) => json!({"ok": false, "error": err.to_string()}),
+            }
+        }
+        "segment" | "features" => {
+            let act = req.get("action").and_then(Value::as_str).unwrap_or("");
+            let (cap, task) = if act == "segment" {
+                ("segmentation", "segment")
+            } else {
+                ("visual_features", "features")
+            };
+            let model_id = match req.get("model").and_then(Value::as_str) {
+                Some(id) => id.to_string(),
+                None => match sup.default_model_for_capability(cap) {
+                    Ok(id) => id,
+                    Err(err) => return json!({"ok": false, "error": err.to_string()}),
+                },
+            };
+            let Some(image_b64) = req.get("image").and_then(Value::as_str) else {
+                return json!({"ok": false, "error": "ONNX task requires base64 'image'"});
+            };
+            let point = req.get("point").and_then(Value::as_array).and_then(|a| {
+                if a.len() == 2 {
+                    Some((a[0].as_f64()? as f32, a[1].as_f64()? as f32))
+                } else {
+                    None
+                }
+            });
+            match sup
+                .run_onnx_task(&model_id, task, "image/png", image_b64, point)
+                .await
+            {
+                Ok(res) => json!({"ok": true, "response": res}),
                 Err(err) => json!({"ok": false, "error": err.to_string()}),
             }
         }
