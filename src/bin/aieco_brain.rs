@@ -1,11 +1,15 @@
 use aiecosystem::config::{EngineConfig, resolve_engine_home};
 use aiecosystem::hardware::HardwareProfile;
-use aiecosystem::runtime::ModelSupervisor;
+use aiecosystem::runtime::{ModelSupervisor, OpenAiChatResponse};
 use aiecosystem::security;
 use anyhow::Result;
 use clap::Parser;
+use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixListener;
 
 #[derive(Parser)]
 #[command(name = "aieco-brain", version, about = "AIEcosystem standalone Brain core runtime")]
@@ -56,6 +60,37 @@ async fn main() -> Result<()> {
         }
     }
 
+    let sock_path = config.data_dir.join("brain.sock");
+    if sock_path.exists() {
+        let _ = std::fs::remove_file(&sock_path);
+    }
+    let listener = UnixListener::bind(&sock_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+    }
+
+    let ipc_sup = Arc::clone(&supervisor);
+    let ipc_cfg_path = config_path.clone();
+    let ipc_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let sup = Arc::clone(&ipc_sup);
+            let cfg_p = ipc_cfg_path.clone();
+            tokio::spawn(async move {
+                let (reader, mut writer) = stream.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let resp = handle_ipc_line(&sup, &cfg_p, &line).await;
+                    let _ = writer.write_all(format!("{resp}\n").as_bytes()).await;
+                }
+            });
+        }
+    });
+
     let poll_secs = supervisor
         .manifest
         .lifecycle
@@ -64,7 +99,10 @@ async fn main() -> Result<()> {
         .unwrap_or(3)
         .max(1);
     let mut tick = tokio::time::interval(Duration::from_secs(poll_secs));
-    tracing::info!("aieco-brain started (standalone mode, HTTP API not loaded).");
+    tracing::info!(
+        "aieco-brain started (standalone mode, Unix IPC at {}, HTTP API not loaded).",
+        sock_path.display()
+    );
 
     loop {
         tokio::select! {
@@ -72,8 +110,43 @@ async fn main() -> Result<()> {
             _ = tick.tick() => { supervisor.poll_lifecycle_tick(); }
         }
     }
+    ipc_task.abort();
+    let _ = std::fs::remove_file(&sock_path);
     supervisor.shutdown_all();
     Ok(())
+}
+
+async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &str) -> Value {
+    let Ok(req) = serde_json::from_str::<Value>(line) else {
+        return json!({"ok": false, "error": "invalid_json"});
+    };
+    match req.get("action").and_then(Value::as_str).unwrap_or("") {
+        "ps" => json!({"ok": true, "ps": sup.live_ps_snapshot()}),
+        "topology" => json!({"ok": true, "topology": sup.brain_topology_json()}),
+        "reload" => match sup.reload_brain_config(cfg_path) {
+            Ok(brain) => json!({"ok": true, "brain": brain}),
+            Err(err) => json!({"ok": false, "error": err.to_string()}),
+        },
+        "chat" => {
+            let model_id = req
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| sup.primary_model_id());
+            let payload = req.get("payload").cloned().unwrap_or_else(|| req.clone());
+            match sup.openai_chat_completions(&model_id, payload).await {
+                Ok(OpenAiChatResponse::Json(body)) => json!({"ok": true, "response": body}),
+                Ok(OpenAiChatResponse::UpstreamError { status, body }) => {
+                    json!({"ok": false, "status": status, "error": body})
+                }
+                Ok(OpenAiChatResponse::Stream { .. }) => {
+                    json!({"ok": false, "error": "streaming_not_supported_over_line_ipc"})
+                }
+                Err(err) => json!({"ok": false, "error": err.to_string()}),
+            }
+        }
+        other => json!({"ok": false, "error": format!("unknown action '{other}'")}),
+    }
 }
 
 async fn shutdown_signal() {
