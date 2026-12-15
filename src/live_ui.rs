@@ -695,18 +695,58 @@ fn draw_debug_tui(
     out.flush()
 }
 
+async fn run_debug_unix_sock(sock_path: &Path) -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+    let stream = UnixStream::connect(sock_path)
+        .await
+        .with_context(|| format!("Failed to connect to {}", sock_path.display()))?;
+    let (reader, mut writer) = stream.into_split();
+    writer.write_all(b"{\"action\":\"debug_stream\"}\n").await?;
+    println!(
+        "Connected to live stream {} (no past history, no disk store). Press Ctrl-C to stop.",
+        sock_path.display()
+    );
+    let mut lines = BufReader::new(reader).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if let Ok(ev) = serde_json::from_str::<Value>(&line)
+            && ev.get("event").and_then(Value::as_str) == Some("trace")
+            && let Some(data) = ev.get("data")
+        {
+            let ts = data["ts"].as_str().unwrap_or("--:--:--");
+            let kind = data["kind"].as_str().unwrap_or("LOG");
+            let model = data["model"].as_str().unwrap_or("-");
+            let detail = data["detail"].as_str().unwrap_or("");
+            println!("[{ts}] {kind:<8} ({model}) {detail}");
+        }
+    }
+    Ok(())
+}
+
 pub async fn run_debug(config: &EngineConfig, no_tui: bool) -> Result<()> {
+    let sock_path = config.data_dir.join("brain.sock");
+    if !config.api.enabled && sock_path.exists() {
+        return run_debug_unix_sock(&sock_path).await;
+    }
     let token = read_existing_token(config)
         .context("Missing API token; ensure the AIEcosystem daemon has been initialized.")?;
     let url = format!("{}/v1/debug/stream", base_url(config));
     let client = Client::new();
-    let mut resp = client
+    let mut resp = match client
         .get(&url)
         .bearer_auth(&token)
         .header("Accept", "text/event-stream")
         .send()
         .await
-        .with_context(|| format!("Daemon not reachable at {}", config.api.http_bind))?;
+    {
+        Ok(r) => r,
+        Err(http_err) => {
+            if sock_path.exists() {
+                return run_debug_unix_sock(&sock_path).await;
+            }
+            return Err(http_err).with_context(|| format!("Daemon not reachable at {}", config.api.http_bind));
+        }
+    };
     if !resp.status().is_success() {
         bail!("GET /v1/debug/stream returned {}", resp.status());
     }
