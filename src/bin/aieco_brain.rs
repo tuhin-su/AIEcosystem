@@ -181,7 +181,7 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
                 Ok(OpenAiChatResponse::UpstreamError { status, body }) => {
                     json!({"ok": false, "status": status, "error": body})
                 }
-                Ok(OpenAiChatResponse::Stream { .. }) => {
+                Ok(OpenAiChatResponse::Stream { .. } | OpenAiChatResponse::SseChannel { .. }) => {
                     json!({"ok": false, "error": "streaming_not_supported_over_line_ipc"})
                 }
                 Err(err) => json!({"ok": false, "error": err.to_string()}),
