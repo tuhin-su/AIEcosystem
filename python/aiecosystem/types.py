@@ -33,6 +33,9 @@ class ModelInfo:
     device: str | None = None
     estimated_vram_mib: int | None = None
     estimated_ram_mib: int | None = None
+    provider: str | None = None
+    remote_model: str | None = None
+    base_url: str | None = None
 
 
 @dataclass
