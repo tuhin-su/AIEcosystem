@@ -82,6 +82,23 @@ class EmbeddingResult:
         return dot / (na * nb) if na > 0.0 and nb > 0.0 else 0.0
 
 
+def _resolve_result_bytes(bytes_data: bytes, output_path: Path | None, label: str) -> bytes:
+    if bytes_data:
+        return bytes_data
+    if output_path and output_path.is_file():
+        return output_path.read_bytes()
+    raise AIEcosystemError(f"{label} has no image bytes or output_path on disk")
+
+
+def _save_result_bytes(
+    bytes_data: bytes, output_path: Path | None, dest: str | Path, label: str
+) -> Path:
+    target = Path(dest)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(_resolve_result_bytes(bytes_data, output_path, label))
+    return target
+
+
 @dataclass
 class ImageResult:
     model: str
@@ -92,16 +109,14 @@ class ImageResult:
     model_chain: list[str] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
 
+    def to_bytes(self) -> bytes:
+        return _resolve_result_bytes(self.bytes_data, self.output_path, "ImageResult")
+
+    def __bytes__(self) -> bytes:
+        return self.to_bytes()
+
     def save(self, dest: str | Path) -> Path:
-        target = Path(dest)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if self.bytes_data:
-            target.write_bytes(self.bytes_data)
-        elif self.output_path and self.output_path.is_file():
-            target.write_bytes(self.output_path.read_bytes())
-        else:
-            raise AIEcosystemError("ImageResult has no image bytes or output_path on disk")
-        return target
+        return _save_result_bytes(self.bytes_data, self.output_path, dest, "ImageResult")
 
 
 @dataclass
@@ -113,16 +128,17 @@ class UpscaleResult:
     bytes_data: bytes = b""
     raw: dict[str, Any] = field(default_factory=dict)
 
+    def to_bytes(self) -> bytes:
+        return _resolve_result_bytes(self.bytes_data, self.output_path, "UpscaleResult")
+
+    def __bytes__(self) -> bytes:
+        return self.to_bytes()
+
     def save(self, dest: str | Path) -> Path:
-        target = Path(dest)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if self.bytes_data:
-            target.write_bytes(self.bytes_data)
-        elif self.output_path and self.output_path.is_file():
-            target.write_bytes(self.output_path.read_bytes())
-        else:
-            raise AIEcosystemError("UpscaleResult has no image bytes or output_path on disk")
-        return target
+        return _save_result_bytes(self.bytes_data, self.output_path, dest, "UpscaleResult")
+
+
+ImageInput = str | Path | bytes | bytearray | memoryview | ImageResult | UpscaleResult
 
 
 @dataclass
@@ -135,25 +151,44 @@ class DebugEvent:
     raw: dict[str, Any] = field(default_factory=dict)
 
 
-def encode_image_input(image: str | Path | bytes, mime_type: str = "image/png") -> tuple[str, str]:
-    """Convert a file path, bytes, raw base64, or data URL into (mime_type, base64_str)."""
-    if isinstance(image, bytes):
-        return mime_type, base64.b64encode(image).decode("ascii")
+def _mime_from_path(path: Path | None, default: str = "image/png") -> str:
+    if path is None:
+        return default
+    suf = path.suffix.lower()
+    if suf in (".jpg", ".jpeg"):
+        return "image/jpeg"
+    if suf == ".webp":
+        return "image/webp"
+    return default
+
+
+def encode_image_input(image: Any, mime_type: str = "image/png") -> tuple[str, str]:
+    """Convert a path, bytes, ImageResult, UpscaleResult, PIL image, or data URL into (mime_type, base64_str)."""
+    if isinstance(image, (ImageResult, UpscaleResult)):
+        detected = _mime_from_path(image.output_path, mime_type)
+        return detected, base64.b64encode(image.to_bytes()).decode("ascii")
+    if isinstance(image, (bytes, bytearray, memoryview)):
+        return mime_type, base64.b64encode(bytes(image)).decode("ascii")
     if isinstance(image, Path) or (isinstance(image, str) and not image.startswith("data:") and len(image) < 512 and Path(image).is_file()):
         path = Path(image)
-        suf = path.suffix.lower()
-        detected = "image/jpeg" if suf in (".jpg", ".jpeg") else "image/webp" if suf == ".webp" else "image/png"
-        return detected, base64.b64encode(path.read_bytes()).decode("ascii")
+        return _mime_from_path(path, mime_type), base64.b64encode(path.read_bytes()).decode("ascii")
     if isinstance(image, str) and image.startswith("data:"):
         head, _, b64 = image.partition(",")
         mime = head[5:].split(";")[0] or mime_type
         return mime, b64
     if isinstance(image, str):
         return mime_type, image
+    # Support PIL.Image.Image (or compatible objects) without requiring a Pillow dependency
+    if hasattr(image, "save") and hasattr(image, "mode"):
+        import io
+
+        buf = io.BytesIO()
+        image.save(buf, format="PNG")
+        return "image/png", base64.b64encode(buf.getvalue()).decode("ascii")
     raise AIEcosystemError(f"Unsupported image input type: {type(image)!r}")
 
 
-def image_to_data_url(image: str | Path | bytes, mime_type: str = "image/png") -> str:
+def image_to_data_url(image: Any, mime_type: str = "image/png") -> str:
     if isinstance(image, str) and (image.startswith("data:") or image.startswith("http://") or image.startswith("https://")):
         return image
     mime, b64 = encode_image_input(image, mime_type=mime_type)

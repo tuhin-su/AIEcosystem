@@ -21,6 +21,7 @@ from .types import (
     ChatResult,
     DebugEvent,
     EmbeddingResult,
+    ImageInput,
     ImageResult,
     UpscaleResult,
     encode_image_input,
@@ -34,7 +35,7 @@ def _build_chat_payload(
     *,
     model: str | None = None,
     system: str | None = None,
-    images: list[str | Path | bytes] | None = None,
+    images: list[ImageInput] | None = None,
     temperature: float | None = None,
     max_tokens: int | None = None,
     top_p: float | None = None,
@@ -181,7 +182,7 @@ class Brain:
         *,
         model: str | None = None,
         system: str | None = None,
-        images: list[str | Path | bytes] | None = None,
+        images: list[ImageInput] | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
         top_p: float | None = None,
@@ -233,7 +234,7 @@ class Brain:
 
     def ocr(
         self,
-        image: str | Path | bytes,
+        image: ImageInput,
         prompt: str = "Extract all text accurately as markdown.",
         *,
         model: str = "unlimited_ocr_2",
@@ -291,7 +292,7 @@ class Brain:
 
     def upscale(
         self,
-        image: str | Path | bytes,
+        image: ImageInput,
         *,
         target_8k: bool = False,
         repeats: int = 1,
@@ -323,7 +324,7 @@ class Brain:
 
     def segment(
         self,
-        image: str | Path | bytes,
+        image: ImageInput,
         *,
         point: tuple[float, float] | list[float] | None = None,
         model: str | None = None,
@@ -338,7 +339,7 @@ class Brain:
 
     def features(
         self,
-        image: str | Path | bytes,
+        image: ImageInput,
         *,
         model: str | None = None,
     ) -> dict[str, Any]:

@@ -27,6 +27,7 @@ from .types import (
     ChatResult,
     DebugEvent,
     EmbeddingResult,
+    ImageInput,
     ImageResult,
     UpscaleResult,
     encode_image_input,
@@ -155,7 +156,7 @@ class APIClient:
         *,
         model: str | None = None,
         system: str | None = None,
-        images: list[str | Path | bytes] | None = None,
+        images: list[ImageInput] | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
         top_p: float | None = None,
@@ -234,7 +235,7 @@ class APIClient:
 
     def ocr(
         self,
-        image: str | Path | bytes,
+        image: ImageInput,
         prompt: str = "Extract all text accurately as markdown.",
         *,
         model: str = "unlimited_ocr_2",
@@ -284,7 +285,7 @@ class APIClient:
 
     def upscale(
         self,
-        image: str | Path | bytes,
+        image: ImageInput,
         *,
         target_8k: bool = False,
         repeats: int = 1,
@@ -315,7 +316,7 @@ class APIClient:
 
     def segment(
         self,
-        image: str | Path | bytes,
+        image: ImageInput,
         *,
         point: tuple[float, float] | list[float] | None = None,
         model: str | None = None,
@@ -328,7 +329,7 @@ class APIClient:
             payload["model"] = model
         return self.post_json("/v1/images/segment", payload)
 
-    def features(self, image: str | Path | bytes, *, model: str | None = None) -> dict[str, Any]:
+    def features(self, image: ImageInput, *, model: str | None = None) -> dict[str, Any]:
         mime, b64 = encode_image_input(image)
         payload: dict[str, Any] = {"image": {"mime_type": mime, "data": b64}}
         if model:

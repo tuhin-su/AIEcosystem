@@ -168,6 +168,145 @@ Specialized subclasses provided by `aiecosystem`:
 | `export_xz` | `export_xz(output=None, *, set_primary: bool = False)` | Exports the model weights and metadata into a portable `.xz` bundle. |
 | `run` | `run(input_data, **params)` | Executes the handle's primary capability on `input_data`. |
 
+#### Examples for Every Model Handle Type
+
+Every handle class accepts `backend` as an instantiated **`Brain`** or **`APIClient`** object (not a string), or can be created directly via `brain.model(model_id, **default_params)` / `client.model(...)`:
+
+1. **`ChatModel` (chat, vision, thinking)**
+
+```python
+from aiecosystem import Brain, ChatModel
+
+with Brain(auto_start=True) as brain:
+    # Single-turn & multi-turn chat (defaults to primary model if model_id is omitted)
+    chat = ChatModel(backend=brain, model_id="qwen3_vl_4b_primary", temperature=0.2, max_tokens=512)
+    reply = chat.ask("Explain zero-copy IPC in 2 sentences.", concise=True)
+    print(reply.text)
+
+    # Multi-turn OpenAI-style messages
+    followup = chat.chat([
+        {"role": "system", "content": "You are a systems engineer."},
+        {"role": "user", "content": "Compare AF_UNIX sockets vs HTTP for local IPC."},
+    ])
+    print(followup.text)
+
+    # Vision + thinking model with per-call parameter overrides
+    vision = brain.model("qwen3_vl_8b_thinking").with_params(disable_thinking=False, max_tokens=1024)
+    described = vision.ask("What is shown in this diagram?", images=["diagram.png"])
+    print(described.text)
+    if described.thinking:
+        print("Thinking:", described.thinking)
+```
+
+2. **`OcrModel` (document & image OCR)**
+
+```python
+from aiecosystem import Brain, OcrModel
+
+with Brain(auto_start=True) as brain:
+    ocr = OcrModel(backend=brain, model_id="unlimited_ocr_2")
+    # Or: ocr = brain.model("unlimited_ocr_2")
+    doc = ocr.read("invoice.png", prompt="Extract all text and tables as markdown.")
+    print(doc.text)
+```
+
+3. **`EmbeddingModel` (dense embeddings & similarity)**
+
+```python
+from aiecosystem import Brain, EmbeddingModel
+
+with Brain(auto_start=True) as brain:
+    embedder = EmbeddingModel(backend=brain, model_id="nomic_embed")
+    # Or: embedder = brain.model("nomic_embed")
+    res = embedder.embed([
+        "Unix domain socket local IPC",
+        "AF_UNIX stream socket communication",
+        "Strawberry cheesecake recipe",
+    ])
+    print("Dims:", res.dimensions)
+    print("Sim(0, 1):", round(res.cosine(0, 1), 4))
+    print("Sim(0, 2):", round(res.cosine(0, 2), 4))
+```
+
+4. **`ImageGenModel` (FLUX image generation & passing `image` directly to other models)**
+
+```python
+from aiecosystem import Brain, ImageGenModel
+
+with Brain(auto_start=True) as brain:
+    gen = ImageGenModel(backend=brain, model_id="flux_3_klein")
+    # Or: gen = brain.model("flux_3_klein")
+    image = gen.generate(
+        "A futuristic cityscape at sunset, with flying cars and neon lights.",
+        width=512,
+        height=512,
+        enhance_prompt=True,
+    )
+
+    # Pass `image` (ImageResult) directly to any other model — no .save() needed:
+    upscaled = brain.model("ultrasharp_upscale").upscale(image)
+    described = brain.model("qwen3_vl_4b_primary").ask("Describe this scene.", images=[upscaled])
+    print(described.text)
+
+    # Access raw bytes anytime or save only if you want a copy on disk:
+    raw_png = bytes(image)  # or image.to_bytes()
+    print("PNG bytes:", len(raw_png), "chain:", image.model_chain)
+```
+
+5. **`UpscaleModel` (4x ESRGAN / 8K upscaling)**
+
+```python
+from aiecosystem import Brain, UpscaleModel
+
+with Brain(auto_start=True) as brain:
+    up = UpscaleModel(backend=brain, model_id="ultrasharp_upscale")
+    # Or: up = brain.model("ultrasharp_upscale")
+    res = up.upscale("futuristic_cityscape.png", target_8k=False, repeats=1, tile_size=256)
+    saved = res.save("futuristic_cityscape_upscaled.png")
+    print("Upscaled:", res.input_size, "->", res.output_size, "saved:", saved)
+```
+
+6. **`OnnxModel` (segmentation & visual features)**
+
+```python
+from aiecosystem import Brain, OnnxModel
+
+with Brain(auto_start=True) as brain:
+    seg_model = OnnxModel(backend=brain, model_id="cpsam_segmentation")
+    seg = seg_model.segment("photo.png", point=(128.0, 256.0))
+    print("Segmentation keys:", list(seg.keys()))
+
+    feat_model = OnnxModel(backend=brain, model_id="dinov2_features")
+    feats = feat_model.features("photo.png")
+    print("Feature keys:", list(feats.keys()))
+```
+
+7. **`ModelHandle` (generic capability dispatch & config)**
+
+```python
+from aiecosystem import Brain, ModelHandle
+
+with Brain(auto_start=True) as brain:
+    handle: ModelHandle = brain.model("qwen3_14b_heavy", temperature=0.1, max_tokens=1024)
+    print(handle.info())
+    handle.configure(gpu_layers=14, kv_in_ram=True, reload_live=True)
+    out = handle.run("Write a lock-free ring buffer in Rust.")
+    print(out.text)
+```
+
+8. **Using `APIClient` as `backend` (same handle API over HTTP)**
+
+```python
+from aiecosystem import APIClient, ChatModel, ImageGenModel
+
+client = APIClient(base_url="http://127.0.0.1:7878")
+chat = ChatModel(backend=client, model_id="qwen3_vl_4b_primary")
+print(chat.ask("Hello over HTTP!").text)
+
+gen = ImageGenModel(backend=client, model_id="flux_3_klein")
+gen.generate("Minimalist isometric mountain cabin at dawn").save("cabin.png")
+```
+
 ### `ModelSet`
 
 Created via `brain.use(model_ids=None)` to treat multiple models as a composable pool:
@@ -179,6 +318,26 @@ Created via `brain.use(model_ids=None)` to treat multiple models as a composable
 | `ask_all` | `ask_all(prompt, **params)` | Broadcasts the same prompt to every model in the set and collects responses. |
 | `chat_coupled` | `chat_coupled(prompt, *, primary=None, max_hops=4, **params)` | Runs hard-coupled brain execution where the `primary` model may internally delegate to sibling models in this set (capped at `max_hops`). |
 | `pipeline` | `pipeline(steps, initial_input=None)` | Executes a sequential multi-stage pipeline passing outputs from one model step to the next. |
+
+```python
+from aiecosystem import Brain
+
+with Brain(auto_start=True) as brain:
+    pool = brain.use(["qwen3_vl_4b_primary", "qwen3_vl_8b_thinking", "flux_3_klein"])
+
+    # Broadcast to all chat models in the set
+    all_replies = pool.ask_all("Give one tip for optimizing CUDA VRAM.", max_tokens=128)
+    for model_id, res in all_replies.items():
+        print(model_id, "->", res.text)
+
+    # Sequential multi-model pipeline (passes ChatResult.text and ImageResult/UpscaleResult automatically)
+    results = pool.pipeline([
+        {"model": "qwen3_vl_4b_primary", "prompt": "Write a 1-sentence image prompt for a cyberpunk alley."},
+        {"model": "flux_3_klein", "prompt": "{prev}", "width": 512, "height": 512},
+        {"model": "qwen3_vl_4b_primary", "prompt": "Describe the generated alley."},
+    ])
+    print(results[-1].text)
+```
 
 ---
 
@@ -229,8 +388,8 @@ All high-level SDK methods return structured dataclasses and raise `AIEcosystemE
 | `ModelInfo` | Normalized registry & capability metadata returned by `brain.models.list()` / `.get()` and `handle.info()`. |
 | `ChatResult` | Generated assistant `text`, finish/usage metadata, and delegation trace information. |
 | `EmbeddingResult` | Embedding vectors plus `.cosine(i: int = 0, j: int = 1)` similarity helper. |
-| `ImageResult` | Generated image payload plus `.save(dest)` helper to write output files directly. |
-| `UpscaleResult` | Super-resolution image payload plus `.save(dest)` helper. |
+| `ImageResult` | In-memory generated image (`bytes_data`, `.to_bytes()`, `bytes(res)`, optional `output_path`, `.save(dest)`). Pass directly to `upscale()`, `ocr()`, `segment()`, `features()`, or `images=[res]` without saving. |
+| `UpscaleResult` | In-memory upscaled image (`bytes_data`, `.to_bytes()`, `bytes(res)`, `input_size`, `output_size`, `.save(dest)`). Pass directly to any image-accepting model without saving. |
 | `DebugEvent` | Structured telemetry record emitted by `debug_stream()`. |
 | `AIEcosystemError` | Exception raised for daemon startup failures, IPC errors, missing models, or invalid `.xz` archives. |
 

@@ -14,9 +14,13 @@ from aiecosystem import (
     BrainConfigManager,
     ChatModel,
     EmbeddingModel,
+    ImageGenModel,
+    ImageResult,
     ModelSet,
+    OcrModel,
     OnnxModel,
     UpscaleModel,
+    UpscaleResult,
 )
 
 
@@ -51,6 +55,30 @@ id = "cpsam_segmentation"
 backend = "onnx"
 path = "models/primary.gguf"
 capabilities = ["segmentation"]
+
+[[models]]
+id = "dinov2_features"
+backend = "onnx"
+path = "models/primary.gguf"
+capabilities = ["visual_features"]
+
+[[models]]
+id = "flux_3_klein"
+backend = "stable_diffusion"
+path = "models/primary.gguf"
+capabilities = ["image_generation"]
+
+[[models]]
+id = "ultrasharp_upscale"
+backend = "stable_diffusion"
+path = "models/primary.gguf"
+capabilities = ["upscale"]
+
+[[models]]
+id = "unlimited_ocr_2"
+backend = "llama_ocr2"
+path = "models/primary.gguf"
+capabilities = ["ocr"]
 """,
         encoding="utf-8",
     )
@@ -108,7 +136,14 @@ class _UnixMockServer:
                 elif action == "chat":
                     p = req.get("payload") or {}
                     model = p.get("model") or req.get("model") or "primary_chat"
-                    prompt_txt = (p.get("messages") or [{}])[-1].get("content", "")
+                    raw_content = (p.get("messages") or [{}])[-1].get("content", "")
+                    if isinstance(raw_content, list):
+                        prompt_txt = " ".join(
+                            part.get("text", "") if part.get("type") == "text" else "[image]"
+                            for part in raw_content
+                        ).strip()
+                    else:
+                        prompt_txt = raw_content
                     resp = {
                         "ok": True,
                         "response": {
@@ -132,8 +167,27 @@ class _UnixMockServer:
                             "embeddings": [[1.0, 0.0], [0.0, 1.0]],
                         },
                     }
+                elif action == "generate_image":
+                    out_file = self.sock_path.parent / "generated.png"
+                    out_file.write_bytes(b"GEN_PNG_BYTES")
+                    resp = {
+                        "ok": True,
+                        "output_path": str(out_file),
+                        "model_chain": [req.get("model", "flux_3_klein")],
+                    }
+                elif action == "upscale":
+                    out_file = self.sock_path.parent / "upscaled.png"
+                    out_file.write_bytes(b"UP_PNG_BYTES:" + req.get("image", "").encode("ascii"))
+                    resp = {
+                        "ok": True,
+                        "output_path": str(out_file),
+                        "input_size": [512, 512],
+                        "output_size": [2048, 2048],
+                    }
                 elif action == "segment":
-                    resp = {"ok": True, "response": {"mask_area": 42}}
+                    resp = {"ok": True, "response": {"mask_area": 42, "image_b64": req.get("image")}}
+                elif action == "features":
+                    resp = {"ok": True, "response": {"dim": 768, "image_b64": req.get("image")}}
                 else:
                     resp = {"ok": False, "error": f"unexpected {action}"}
                 conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
@@ -354,6 +408,122 @@ class TestPythonSdk(unittest.TestCase):
                 )
                 self.assertEqual(custom_info.provider, "xai")
                 self.assertEqual(custom_info.base_url, "https://api.x.ai/v1")
+
+    def test_image_result_passed_directly_between_models_without_save(self) -> None:
+        import base64
+        from aiecosystem import APIClient
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _make_fake_home(home)
+            sock_path = home / "data/brain.sock"
+            srv = _UnixMockServer(sock_path)
+            try:
+                brain = Brain(home=home)
+                image = ImageGenModel(brain, "flux_3_klein").generate("neon city")
+                self.assertIsInstance(image, ImageResult)
+                self.assertEqual(bytes(image), b"GEN_PNG_BYTES")
+
+                # Simulate an in-memory-only ImageResult (no file on disk at all)
+                mem_only = ImageResult(model="flux_3_klein", bytes_data=b"MEM_ONLY_PNG")
+
+                upscaled = UpscaleModel(brain).upscale(mem_only)
+                self.assertIsInstance(upscaled, UpscaleResult)
+                expected_b64 = base64.b64encode(b"MEM_ONLY_PNG").decode("ascii")
+                self.assertIn(expected_b64.encode("ascii"), bytes(upscaled))
+
+                ocr_res = OcrModel(brain).read(upscaled, prompt="Extract text")
+                self.assertEqual(ocr_res.text, "[unlimited_ocr_2] Extract text [image]")
+
+                chat_res = ChatModel(brain, "primary_chat").ask("Describe this", images=[mem_only])
+                self.assertEqual(chat_res.text, "[primary_chat] Describe this [image]")
+
+                seg_res = OnnxModel(brain, "cpsam_segmentation").segment(mem_only)
+                self.assertEqual(seg_res["image_b64"], expected_b64)
+
+                feat_res = OnnxModel(brain, "dinov2_features").features(mem_only)
+                self.assertEqual(feat_res["image_b64"], expected_b64)
+
+                # ModelSet.pipeline passes ImageResult / UpscaleResult directly across steps
+                pool = brain.use(["flux_3_klein", "ultrasharp_upscale", "unlimited_ocr_2", "primary_chat"])
+                pipe = pool.pipeline([
+                    {"model": "flux_3_klein", "prompt": "cyberpunk skyline"},
+                    {"model": "ultrasharp_upscale"},
+                    {"model": "unlimited_ocr_2", "prompt": "Read signs"},
+                    {"model": "primary_chat", "prompt": "Summarize: {prev}"},
+                ])
+                self.assertIsInstance(pipe[0], ImageResult)
+                self.assertIsInstance(pipe[1], UpscaleResult)
+                self.assertEqual(pipe[2].text, "[unlimited_ocr_2] Read signs [image]")
+                self.assertIn("[unlimited_ocr_2] Read signs [image]", pipe[3].text)
+
+                # Pipeline feeding an ImageResult directly into a vision chat model
+                pipe_vision = pool.pipeline([
+                    {"model": "flux_3_klein", "prompt": "mountain"},
+                    {"model": "primary_chat", "prompt": "What is in this picture?"},
+                ])
+                self.assertEqual(pipe_vision[1].text, "[primary_chat] What is in this picture? [image]")
+            finally:
+                srv.close()
+
+        # Also verify APIClient accepts ImageResult directly without saving to disk
+        seen_paths: list[str] = []
+
+        class ApiHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_args) -> None:
+                return
+
+            def do_POST(self) -> None:
+                seen_paths.append(self.path)
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                if self.path == "/v1/images/generations":
+                    body = json.dumps({
+                        "model": "flux_3_klein",
+                        "data": [{"b64_json": base64.b64encode(b"HTTP_GEN_PNG").decode("ascii")}],
+                    }).encode("utf-8")
+                elif self.path == "/v1/images/upscale":
+                    raw_b64 = req["image"]["data"]
+                    body = json.dumps({
+                        "model": "ultrasharp_upscale",
+                        "data": [{"b64_json": raw_b64}],
+                        "input_width": 512,
+                        "input_height": 512,
+                        "output_width": 2048,
+                        "output_height": 2048,
+                    }).encode("utf-8")
+                else:
+                    body = json.dumps({
+                        "model": "primary_chat",
+                        "choices": [{"message": {"content": "http_vision_ok"}, "finish_reason": "stop"}],
+                    }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _make_fake_home(home)
+            httpd = HTTPServer(("127.0.0.1", 0), ApiHandler)
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                port = httpd.server_address[1]
+                client = APIClient(base_url=f"http://127.0.0.1:{port}", token="tok", home=home)
+                img = ImageGenModel(client, "flux_3_klein").generate("city")
+                self.assertIsNone(img.output_path)
+                up = UpscaleModel(client).upscale(img)
+                self.assertEqual(bytes(up), b"HTTP_GEN_PNG")
+                vis = ChatModel(client, "primary_chat").ask("Describe", images=[up])
+                self.assertEqual(vis.text, "http_vision_ok")
+                self.assertEqual(
+                    seen_paths,
+                    ["/v1/images/generations", "/v1/images/upscale", "/v1/chat/completions"],
+                )
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
 
 
 if __name__ == "__main__":

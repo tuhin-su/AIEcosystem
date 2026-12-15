@@ -9,6 +9,7 @@ from .types import (
     AIEcosystemError,
     ChatResult,
     EmbeddingResult,
+    ImageInput,
     ImageResult,
     ModelInfo,
     UpscaleResult,
@@ -104,7 +105,7 @@ class OcrModel(ModelHandle):
 
     def read(
         self,
-        image: str | Path | bytes,
+        image: ImageInput,
         prompt: str = "Extract all text accurately as markdown.",
         **params: Any,
     ) -> ChatResult:
@@ -133,7 +134,7 @@ class UpscaleModel(ModelHandle):
     def __init__(self, backend: Any, model_id: str = "ultrasharp_upscale", **default_params: Any) -> None:
         super().__init__(backend, model_id, **default_params)
 
-    def upscale(self, image: str | Path | bytes, **params: Any) -> UpscaleResult:
+    def upscale(self, image: ImageInput, **params: Any) -> UpscaleResult:
         merged = {**self.defaults, **params}
         return self._backend.upscale(image, model=self.model_id, **merged)
 
@@ -144,12 +145,12 @@ class OnnxModel(ModelHandle):
 
     def segment(
         self,
-        image: str | Path | bytes,
+        image: ImageInput,
         point: tuple[float, float] | list[float] | None = None,
     ) -> dict[str, Any]:
         return self._backend.segment(image, point=point, model=self.model_id)
 
-    def features(self, image: str | Path | bytes) -> dict[str, Any]:
+    def features(self, image: ImageInput) -> dict[str, Any]:
         return self._backend.features(image, model=self.model_id)
 
 
@@ -227,10 +228,24 @@ class ModelSet:
         for step in steps:
             mid = step["model"]
             handle = self.handles.get(mid) or self._backend.model(mid)
+            info = handle.info()
+            caps = set(info.capabilities) if info else set()
             params = {k: v for k, v in step.items() if k not in ("model", "input", "prompt")}
-            raw_input = step.get("prompt", step.get("input", prev))
-            if isinstance(raw_input, str) and "{prev}" in raw_input:
-                raw_input = raw_input.replace("{prev}", str(prev if prev is not None else ""))
+            is_image_prev = isinstance(prev, (ImageResult, UpscaleResult))
+            is_ocr_only = "ocr" in caps and "chat" not in caps
+
+            if is_image_prev and is_ocr_only and "input" not in step:
+                raw_input = prev
+                if "prompt" in step:
+                    params["prompt"] = step["prompt"]
+            elif is_image_prev and "chat" in caps and "input" not in step:
+                raw_input = step.get("prompt", "Describe this image.")
+                params.setdefault("images", [prev])
+            else:
+                raw_input = step.get("prompt", step.get("input", prev))
+                if isinstance(raw_input, str) and "{prev}" in raw_input:
+                    raw_input = raw_input.replace("{prev}", str(prev if prev is not None else ""))
+
             res = handle.run(raw_input, **params)
             outputs.append(res)
             prev = res.text if isinstance(res, ChatResult) else res
