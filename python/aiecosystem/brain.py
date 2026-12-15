@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-from .components import BrainConfigManager, ModelRegistry
+from .components import BrainConfigManager, ModelRegistry, SoulManager
 from .models import (
     ChatModel,
     EmbeddingModel,
@@ -59,6 +59,7 @@ def _build_chat_payload(
     disable_thinking: bool | None = None,
     concise: bool | None = None,
     internal_brain: bool | None = None,
+    soul: bool | None = None,
     allowed_models: list[str] | None = None,
     max_hops: int | None = None,
     extra_params: dict[str, Any] | None = None,
@@ -104,6 +105,7 @@ def _build_chat_payload(
         "disable_thinking": disable_thinking,
         "concise": concise,
         "internal_brain": internal_brain,
+        "soul": soul,
         "allowed_models": allowed_models,
         "max_hops": max_hops,
     }
@@ -140,6 +142,19 @@ class Brain:
             reload_fn=self.reload_config,
         )
         self.models = ModelRegistry(self.transport.home, self.config)
+        self.soul = SoulManager(
+            get_fn=lambda: self.transport.request("soul_get")["soul"],
+            set_fn=lambda text: self.transport.request("soul_set", {"soul_md": text})["soul"],
+            remember_fn=lambda note, kind, model: self.transport.request(
+                "soul_remember",
+                {
+                    k: v
+                    for k, v in {"note": note, "kind": kind, "model": model}.items()
+                    if v is not None
+                },
+            ),
+            clear_fn=lambda: self.transport.request("soul_clear"),
+        )
 
     def __enter__(self) -> Brain:
         if self._auto_start:
@@ -217,6 +232,7 @@ class Brain:
         disable_thinking: bool | None = None,
         concise: bool | None = None,
         internal_brain: bool | None = None,
+        soul: bool | None = None,
         allowed_models: list[str] | None = None,
         max_hops: int | None = None,
         **extra_params: Any,
@@ -246,6 +262,7 @@ class Brain:
             disable_thinking=disable_thinking,
             concise=concise,
             internal_brain=internal_brain,
+            soul=soul,
             allowed_models=allowed_models,
             max_hops=max_hops,
             extra_params=extra_params or None,

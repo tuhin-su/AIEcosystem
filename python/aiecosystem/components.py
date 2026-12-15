@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from .types import AIEcosystemError, ModelInfo
+from .types import AIEcosystemError, ModelInfo, SoulMemoryEntry, SoulSnapshot
 
 try:
     import tomllib  # Python 3.11+
@@ -704,3 +704,56 @@ class ModelRegistry:
         self.config_mgr.write(cfg)
         if reload_live and self.config_mgr._reload_fn is not None:
             self.config_mgr._reload_fn()
+
+
+class SoulManager:
+    """Manage the persistent SOUL.md persona, self-state, and episodic memories."""
+
+    def __init__(
+        self,
+        *,
+        get_fn: Any,
+        set_fn: Any,
+        remember_fn: Any,
+        clear_fn: Any,
+    ) -> None:
+        self._get_fn = get_fn
+        self._set_fn = set_fn
+        self._remember_fn = remember_fn
+        self._clear_fn = clear_fn
+
+    def get(self) -> SoulSnapshot:
+        """Fetch live Soul persona, hardware/brain self-state, and episodic memories."""
+        return SoulSnapshot.from_dict(self._get_fn())
+
+    def read(self) -> str:
+        """Return the active SOUL.md markdown text."""
+        return self.get().soul_md
+
+    def write(self, soul_md: str) -> SoulSnapshot:
+        """Update SOUL.md markdown on disk and return the refreshed SoulSnapshot."""
+        if not isinstance(soul_md, str) or not soul_md.strip():
+            raise AIEcosystemError("soul_md must be a non-empty markdown string")
+        return SoulSnapshot.from_dict(self._set_fn(soul_md))
+
+    def remember(
+        self,
+        note: str,
+        *,
+        kind: str = "reflection",
+        model: str | None = None,
+    ) -> list[SoulMemoryEntry]:
+        """Store an episodic note (preference, reflection, or fact) and return updated entries."""
+        clean = note.strip()
+        if not clean:
+            raise AIEcosystemError("note cannot be empty")
+        data = self._remember_fn(clean, kind, model)
+        return [SoulMemoryEntry.from_dict(e) for e in (data.get("memories") or [])]
+
+    def memories(self) -> list[SoulMemoryEntry]:
+        """List stored episodic memories."""
+        return self.get().memories
+
+    def forget_all(self) -> None:
+        """Clear all stored episodic memories while preserving SOUL.md."""
+        self._clear_fn()

@@ -46,6 +46,7 @@ class ChatResult:
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     delegation_chain: list[str] = field(default_factory=list)
     artifacts: list[dict[str, Any]] = field(default_factory=list)
+    soul_memories_added: list[dict[str, Any]] = field(default_factory=list)
     finish_reason: str | None = None
     usage: dict[str, Any] = field(default_factory=dict)
     raw: dict[str, Any] = field(default_factory=dict)
@@ -60,6 +61,7 @@ class ChatResult:
         tool_calls = list(msg.get("tool_calls") or [])
         chain = list(data.get("aieco_delegation_chain") or [])
         artifacts = list(data.get("aieco_artifacts") or [])
+        soul_memories = list(data.get("aieco_soul_memories_added") or [])
         return cls(
             model=data.get("model") or default_model,
             text=content,
@@ -67,8 +69,53 @@ class ChatResult:
             tool_calls=tool_calls,
             delegation_chain=chain,
             artifacts=artifacts,
+            soul_memories_added=soul_memories,
             finish_reason=first.get("finish_reason"),
             usage=dict(data.get("usage") or {}),
+            raw=data,
+        )
+
+
+@dataclass
+class SoulMemoryEntry:
+    """One persistent episodic memory note stored by the local Brain Soul."""
+
+    ts: str
+    kind: str
+    model: str
+    note: str
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SoulMemoryEntry:
+        return cls(
+            ts=str(data.get("ts") or ""),
+            kind=str(data.get("kind") or "reflection"),
+            model=str(data.get("model") or ""),
+            note=str(data.get("note") or ""),
+        )
+
+
+@dataclass
+class SoulSnapshot:
+    """Live view of SOUL.md identity, runtime/hardware self-state, and episodic memories."""
+
+    enabled: bool
+    soul_path: str
+    memory_path: str
+    soul_md: str
+    self_state: str
+    memories: list[SoulMemoryEntry] = field(default_factory=list)
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SoulSnapshot:
+        return cls(
+            enabled=bool(data.get("enabled", True)),
+            soul_path=str(data.get("soul_path") or ""),
+            memory_path=str(data.get("memory_path") or ""),
+            soul_md=str(data.get("soul_md") or ""),
+            self_state=str(data.get("self_state") or ""),
+            memories=[SoulMemoryEntry.from_dict(e) for e in (data.get("memories") or [])],
             raw=data,
         )
 

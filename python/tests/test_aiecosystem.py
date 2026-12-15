@@ -99,6 +99,8 @@ class _UnixMockServer:
     def __init__(self, sock_path: Path) -> None:
         self.sock_path = sock_path
         self.requests: list[dict] = []
+        self.soul_md = "# Test Soul\nUnified test identity."
+        self.soul_memories: list[dict[str, str]] = []
         self._stop = False
         self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._srv.bind(str(sock_path))
@@ -133,6 +135,48 @@ class _UnixMockServer:
                     resp = {"ok": True, "topology": {"coupled_brain": True}}
                 elif action == "reload":
                     resp = {"ok": True, "brain": {"enabled": True}}
+                elif action == "soul_get":
+                    resp = {
+                        "ok": True,
+                        "soul": {
+                            "enabled": True,
+                            "soul_path": str(self.sock_path.parent.parent / "config/SOUL.md"),
+                            "memory_path": str(self.sock_path.parent / "soul_memory.json"),
+                            "soul_md": self.soul_md,
+                            "self_state": "- Active Voice: primary_chat",
+                            "memories": list(self.soul_memories),
+                        },
+                    }
+                elif action == "soul_set":
+                    self.soul_md = req.get("soul_md", "")
+                    resp = {
+                        "ok": True,
+                        "soul": {
+                            "enabled": True,
+                            "soul_path": str(self.sock_path.parent.parent / "config/SOUL.md"),
+                            "memory_path": str(self.sock_path.parent / "soul_memory.json"),
+                            "soul_md": self.soul_md,
+                            "self_state": "- Active Voice: primary_chat",
+                            "memories": list(self.soul_memories),
+                        },
+                    }
+                elif action == "soul_remember":
+                    entry = {
+                        "ts": "2026-12-15T00:00:00Z",
+                        "kind": req.get("kind", "reflection"),
+                        "model": req.get("model", "primary_chat"),
+                        "note": req.get("note", ""),
+                    }
+                    self.soul_memories.append(entry)
+                    resp = {
+                        "ok": True,
+                        "added": True,
+                        "entry": entry,
+                        "memories": list(self.soul_memories),
+                    }
+                elif action == "soul_clear":
+                    self.soul_memories.clear()
+                    resp = {"ok": True, "cleared": True, "memories": []}
                 elif action == "chat":
                     p = req.get("payload") or {}
                     model = p.get("model") or req.get("model") or "primary_chat"
@@ -149,6 +193,11 @@ class _UnixMockServer:
                         "response": {
                             "model": model,
                             "aieco_delegation_chain": p.get("allowed_models") or [],
+                            "aieco_soul_memories_added": (
+                                []
+                                if p.get("soul") is False
+                                else [{"ts": "2026-12-15T00:00:00Z", "kind": "reflection", "model": model, "note": "Remembered via turn"}]
+                            ),
                             "choices": [
                                 {
                                     "message": {"role": "assistant", "content": f"[{model}] {prompt_txt}"},
@@ -691,6 +740,115 @@ class TestPythonSdk(unittest.TestCase):
                 self.assertEqual(srv.requests[-1].get("model"), None)
             finally:
                 srv.close()
+
+    def test_soul_persona_and_memory_management(self) -> None:
+        from aiecosystem import APIClient, SoulMemoryEntry, SoulSnapshot
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _make_fake_home(home)
+            sock_path = home / "data/brain.sock"
+            srv = _UnixMockServer(sock_path)
+            try:
+                brain = Brain(home=home)
+                snap = brain.soul.get()
+                self.assertIsInstance(snap, SoulSnapshot)
+                self.assertTrue(snap.enabled)
+                self.assertIn("Unified test identity.", brain.soul.read())
+
+                updated = brain.soul.write("# Custom Soul\nSpeak with calm precision.")
+                self.assertIn("calm precision", updated.soul_md)
+
+                entries = brain.soul.remember("Prefer concise Python examples", kind="preference")
+                self.assertEqual(len(entries), 1)
+                self.assertIsInstance(entries[0], SoulMemoryEntry)
+                self.assertEqual(entries[0].kind, "preference")
+
+                res_soul = brain.chat("Hello")
+                self.assertEqual(len(res_soul.soul_memories_added), 1)
+                self.assertEqual(res_soul.soul_memories_added[0]["note"], "Remembered via turn")
+
+                res_no_soul = brain.chat("Hello quietly", soul=False)
+                self.assertFalse(srv.requests[-1]["payload"]["soul"])
+                self.assertEqual(res_no_soul.soul_memories_added, [])
+
+                brain.soul.forget_all()
+                self.assertEqual(brain.soul.memories(), [])
+            finally:
+                srv.close()
+
+        soul_state = {"soul_md": "# HTTP Soul", "memories": []}
+
+        class SoulApiHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_args) -> None:
+                return
+
+            def _send(self, payload: dict) -> None:
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                if self.path == "/v1/brain/soul":
+                    self._send({
+                        "enabled": True,
+                        "soul_path": "config/SOUL.md",
+                        "memory_path": "data/soul_memory.json",
+                        "soul_md": soul_state["soul_md"],
+                        "self_state": "- Active Voice: primary_chat",
+                        "memories": list(soul_state["memories"]),
+                    })
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                if self.path == "/v1/brain/soul":
+                    soul_state["soul_md"] = req["soul_md"]
+                    self._send({
+                        "enabled": True,
+                        "soul_path": "config/SOUL.md",
+                        "memory_path": "data/soul_memory.json",
+                        "soul_md": soul_state["soul_md"],
+                        "self_state": "- Active Voice: primary_chat",
+                        "memories": list(soul_state["memories"]),
+                    })
+                elif self.path == "/v1/brain/soul/remember":
+                    entry = {
+                        "ts": "2026-12-15T00:00:00Z",
+                        "kind": req.get("kind", "reflection"),
+                        "model": req.get("model", "primary_chat"),
+                        "note": req["note"],
+                    }
+                    soul_state["memories"].append(entry)
+                    self._send({"added": True, "entry": entry, "memories": list(soul_state["memories"])})
+
+            def do_DELETE(self) -> None:
+                if self.path == "/v1/brain/soul/memory":
+                    soul_state["memories"].clear()
+                    self._send({"cleared": True, "memories": []})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _make_fake_home(home)
+            httpd = HTTPServer(("127.0.0.1", 0), SoulApiHandler)
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                port = httpd.server_address[1]
+                client = APIClient(base_url=f"http://127.0.0.1:{port}", token="tok", home=home)
+                self.assertEqual(client.soul.read(), "# HTTP Soul")
+                client.soul.write("# HTTP Updated Soul")
+                self.assertEqual(client.soul.read(), "# HTTP Updated Soul")
+                mems = client.soul.remember("Remember over HTTP", kind="fact")
+                self.assertEqual(len(mems), 1)
+                self.assertEqual(mems[0].kind, "fact")
+                client.soul.forget_all()
+                self.assertEqual(client.soul.memories(), [])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
 
 
 if __name__ == "__main__":

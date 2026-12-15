@@ -526,6 +526,33 @@ with Brain(auto_start=True) as brain:
     brain.config.disable("brain.external", reload_live=True)
 ```
 
+### Recipe F: Unified Persona, Live Self-State & Episodic Memory (`SOUL.md`)
+
+All chat models (local and peer) share one unified persona (`config/SOUL.md`), live runtime/hardware self-awareness (`[AIECO_SELF_STATE]`), and cross-turn episodic memory (`data/soul_memory.json`) via `brain.soul` (or `client.soul` on `APIClient`):
+
+```python
+from aiecosystem import Brain
+
+with Brain(auto_start=True) as brain:
+    # Inspect current SOUL.md, live hardware/peer self-state, and stored memories
+    snap = brain.soul.get()
+    print(snap.self_state)
+    print(snap.memories)
+
+    # Customize the shared SOUL.md persona (persists across restarts)
+    brain.soul.write(snap.soul_md + "\n- Keep explanations crisp and practical.\n")
+
+    # Explicitly store or clear episodic memories
+    brain.soul.remember("User works primarily in Rust and Python", kind="fact")
+    reply = brain.chat("Summarize what hardware you are running on right now.")
+    print(reply.text)
+    print("New self-reflections saved:", reply.soul_memories_added)
+
+    # Opt out per turn (e.g. strict raw completion) or disable globally in config
+    raw = brain.chat("Output valid JSON only", soul=False)
+    brain.soul.forget_all()
+```
+
 ---
 
 ## 7. Troubleshooting

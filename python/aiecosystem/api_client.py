@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 from .brain import _build_chat_payload
-from .components import BrainConfigManager, ModelRegistry
+from .components import BrainConfigManager, ModelRegistry, SoulManager
 from .models import (
     ChatModel,
     EmbeddingModel,
@@ -58,6 +58,19 @@ class APIClient:
 
         self.config = BrainConfigManager(self.home, self.config_path, reload_fn=self.reload_config)
         self.models = ModelRegistry(self.home, self.config)
+        self.soul = SoulManager(
+            get_fn=lambda: self.get_json("/v1/brain/soul"),
+            set_fn=lambda text: self.post_json("/v1/brain/soul", {"soul_md": text}),
+            remember_fn=lambda note, kind, model: self.post_json(
+                "/v1/brain/soul/remember",
+                {
+                    k: v
+                    for k, v in {"note": note, "kind": kind, "model": model}.items()
+                    if v is not None
+                },
+            ),
+            clear_fn=lambda: self.delete_json("/v1/brain/soul/memory"),
+        )
         cfg = self.config.read()
         api_cfg = cfg.get("api") or {}
         default_bind = api_cfg.get("http_bind", "127.0.0.1:7878")
@@ -96,30 +109,33 @@ class APIClient:
             h.update(extra)
         return h
 
-    def get_json(self, path: str) -> dict[str, Any]:
-        req = urllib.request.Request(f"{self.base_url}{path}", headers=self._headers(), method="GET")
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
-            raise AIEcosystemError(f"HTTP {exc.code} GET {path}: {body}") from exc
-        except urllib.error.URLError as exc:
-            raise AIEcosystemError(f"Failed to reach {self.base_url}{path}: {exc}") from exc
-
-    def post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        data = json.dumps(payload).encode("utf-8")
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
         req = urllib.request.Request(
-            f"{self.base_url}{path}", data=data, headers=self._headers(), method="POST"
+            f"{self.base_url}{path}", data=data, headers=self._headers(), method=method
         )
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
-            raise AIEcosystemError(f"HTTP {exc.code} POST {path}: {body}") from exc
+            raise AIEcosystemError(f"HTTP {exc.code} {method} {path}: {body}") from exc
         except urllib.error.URLError as exc:
             raise AIEcosystemError(f"Failed to reach {self.base_url}{path}: {exc}") from exc
+
+    def get_json(self, path: str) -> dict[str, Any]:
+        return self._request_json("GET", path)
+
+    def post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request_json("POST", path, payload)
+
+    def delete_json(self, path: str) -> dict[str, Any]:
+        return self._request_json("DELETE", path)
 
     def ps(self) -> dict[str, Any]:
         return self.get_json("/v1/ps")
@@ -180,6 +196,7 @@ class APIClient:
         disable_thinking: bool | None = None,
         concise: bool | None = None,
         internal_brain: bool | None = None,
+        soul: bool | None = None,
         allowed_models: list[str] | None = None,
         max_hops: int | None = None,
         **extra_params: Any,
@@ -209,6 +226,7 @@ class APIClient:
             disable_thinking=disable_thinking,
             concise=concise,
             internal_brain=internal_brain,
+            soul=soul,
             allowed_models=allowed_models,
             max_hops=max_hops,
             extra_params=extra_params or None,

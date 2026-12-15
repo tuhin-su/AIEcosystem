@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from .brain import Brain
-from .components import BrainConfigManager, ModelRegistry, scan_model_path
+from .components import BrainConfigManager, ModelRegistry, SoulManager, scan_model_path
 from .models import (
     ChatModel,
     EmbeddingModel,
@@ -26,6 +26,8 @@ from .types import (
     ImageResult,
     ModelInfo,
     SegmentResult,
+    SoulMemoryEntry,
+    SoulSnapshot,
     UpscaleResult,
 )
 from .unix_transport import UnixBrainTransport
@@ -51,6 +53,9 @@ __all__ = [
     "OcrModel",
     "OnnxModel",
     "SegmentResult",
+    "SoulManager",
+    "SoulMemoryEntry",
+    "SoulSnapshot",
     "UnixBrainTransport",
     "UpscaleModel",
     "UpscaleResult",

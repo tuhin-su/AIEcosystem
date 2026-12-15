@@ -18,10 +18,11 @@ flowchart TD
     Hw --> Sup
 
     subgraph BrainCore["Hard-Coupled Internal Brain (Zero-Copy In-Memory)"]
-        Sup --> GateMod["is_module_enabled_for (chat, vision, ocr, embed, img, upscale, onnx)"]
-        GateMod --> ChatLoop["openai_chat_completions (std::mem::take + Cow)"]
+        Sup --> GateMod["is_module_enabled_for (chat, vision, ocr, embed, img, upscale, onnx, soul)"]
+        GateMod --> SoulBlock["build_soul_prompt_block (SOUL.md + SELF_STATE + EPISODIC_MEMORY)"]
+        SoulBlock --> ChatLoop["openai_chat_completions (std::mem::take + Cow)"]
         ChatLoop --> Prompt["build_internal_brain_prompt (AIECO_INTERNAL_BRAIN)"]
-        ChatLoop --> SingleHop["run_single_chat_completion"]
+        ChatLoop --> SingleHop["run_single_chat_completion (strips aieco_memory to soul_memory.json)"]
         SingleHop --> Parser["parse_internal_delegations (aieco_delegate)"]
         Parser -- "Delegation requested" --> Exec["execute_internal_delegation (up to 4 hops)"]
         Exec -- "AIECO_DELEGATION_RESULT" --> ChatLoop
@@ -46,5 +47,5 @@ flowchart TD
 | --- | --- | --- |
 | Config | `src/config/engine/`, `src/config/models/` | `EngineConfig`, `ApiConfig`, `BrainModulesConfig`, `ModelConfigOverride`, `ModelProfile` |
 | Hardware | `src/hardware/enums/`, `models/`, `telemetry/` | `HardwareProfile`, `GpuVendor`, `AllocationMode`, `GpuDevice`, `ModelFitAssessment`, `LiveGpuTelemetry`, `GamingStatus` |
-| Brain & Runtime | `src/runtime/brain/`, `enums/`, `manifest/`, `lifecycle/`, `media/`, `telemetry/` | `ModelSupervisor`, `InternalDelegationRequest`, `PlacementTarget`, `OpenAiChatResponse`, `ManifestFile`, `ManifestModel`, leases, media & telemetry |
+| Brain & Runtime | `src/runtime/brain/`, `enums/`, `manifest/`, `lifecycle/`, `media/`, `telemetry/` | `ModelSupervisor`, `InternalDelegationRequest`, `soul` (`SOUL.md`, `soul_memory.json`), `PlacementTarget`, `OpenAiChatResponse`, `ManifestFile`, `ManifestModel`, leases, media & telemetry |
 | API Server | `src/communicator/server/` | `ApiServer`, `ApiState`, OpenAI (`/v1/*`) & Ollama (`/api/*`) endpoints |
