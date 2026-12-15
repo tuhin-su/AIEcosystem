@@ -14,12 +14,17 @@ pub fn generate_bash_completion() -> String {
     cur="${{COMP_WORDS[COMP_CWORD]}}"
     prev="${{COMP_WORDS[COMP_CWORD-1]}}"
 
-    local subcommands="serve status ls ps debug config enable disable export-model import-model set-primary completions build-ocr-runtime prepare-onnx-runtime prepare-install write-service-unit"
+    local subcommands="serve status ls ps debug config enable disable external export-model import-model set-primary completions build-ocr-runtime prepare-onnx-runtime prepare-install write-service-unit"
     local top_flags="--home --config --hardware-update --register --help --version"
     local config_keys="{keys_joined}"
+    local ext_providers="nvidia openrouter anthropic google openai groq together deepseek mistral custom"
 
     case "$prev" in
-        --register|--config|import-model)
+        --register)
+            COMPREPLY=( $(compgen -W "external $ext_providers" -- "$cur") $(compgen -f -- "$cur") )
+            return 0
+            ;;
+        --config|import-model)
             COMPREPLY=( $(compgen -f -- "$cur") )
             return 0
             ;;
@@ -32,6 +37,24 @@ pub fn generate_bash_completion() -> String {
             model_keys="$(aieco ls --json 2>/dev/null | sed -n 's/.*"id": *"\([^"]*\)".*/model:\1/p' | tr '\n' ' ')"
             COMPREPLY=( $(compgen -W "$config_keys $model_keys" -- "$cur") )
             return 0
+            ;;
+        external)
+            COMPREPLY=( $(compgen -W "add list models test remove" -- "$cur") )
+            return 0
+            ;;
+        add|models)
+            if [[ "${{COMP_WORDS[1]}}" == "external" ]]; then
+                COMPREPLY=( $(compgen -W "$ext_providers" -- "$cur") )
+                return 0
+            fi
+            ;;
+        test|remove)
+            if [[ "${{COMP_WORDS[1]}}" == "external" ]]; then
+                local ext_ids
+                ext_ids="$(aieco external list --json 2>/dev/null | sed -n 's/.*"id": *"\([^"]*\)".*/\1/p' | tr '\n' ' ')"
+                COMPREPLY=( $(compgen -W "$ext_ids" -- "$cur") )
+                return 0
+            fi
             ;;
         completions)
             COMPREPLY=( $(compgen -W "bash zsh install" -- "$cur") )
@@ -80,6 +103,7 @@ _aieco() {{
         'config:Interactive TUI to enable/disable config flags'
         'enable:Enable a config flag or all flags'
         'disable:Disable a config flag or all flags'
+        'external:Register and manage external API model providers'
         'export-model:Export a .xz model bundle (weights + metadata)'
         'import-model:Import a .xz model bundle'
         'set-primary:Set an enabled chat model as primary'
@@ -97,6 +121,14 @@ _aieco() {{
             local -a model_ids
             model_ids=(${{(f)"$(aieco ls --json 2>/dev/null | sed -n 's/.*"id": *"\([^"]*\)".*/\1/p')"}})
             compadd $model_ids
+            return
+            ;;
+        external)
+            if (( CURRENT == 3 )); then
+                compadd add list models test remove
+            elif [[ "$words[3]" == "add" || "$words[3]" == "models" ]]; then
+                compadd nvidia openrouter anthropic google openai groq together deepseek mistral custom
+            fi
             return
             ;;
         completions)
