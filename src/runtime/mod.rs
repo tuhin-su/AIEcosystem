@@ -1061,9 +1061,13 @@ impl ModelSupervisor {
         *self.gaming_last_used_at.lock().unwrap() = None;
     }
 
-    pub fn unload_to_idle(&self) {
+    pub fn unload_gpu_slots(&self) {
         self.unload_gpu_model();
         self.unload_secondary_gpu_model();
+    }
+
+    pub fn unload_to_idle(&self) {
+        self.unload_gpu_slots();
         self.unload_cpu_model();
         *self.active_primary_override.lock().unwrap() = None;
     }
@@ -1177,7 +1181,7 @@ impl ModelSupervisor {
                 );
             }
             if !busy_or_recent {
-                self.unload_to_idle();
+                self.unload_gpu_slots();
             }
         } else if was_active {
             let mut ended = self.gaming_ended_at.lock().unwrap();
@@ -1198,6 +1202,7 @@ impl ModelSupervisor {
             }
         } else if let Some(idle_secs) = self.should_idle_unload_now()
             && let Ok(_gate) = self.operation_gate.try_lock()
+            && let Ok(_cpu_gate) = self.cpu_gate.try_lock()
             && let Some(confirmed_idle) = self.should_idle_unload_now()
         {
             tracing::info!(
@@ -1227,7 +1232,12 @@ impl ModelSupervisor {
                     || is_local_port_alive(self.primary_port))
                 .then(|| format!("{} (external/serve)", self.primary_model_id()))
             });
-        let idle_for_secs = if active_gpu_model.is_some()
+        let active_secondary_gpu_model = Self::reap_dead_slot(&self.secondary_gpu_proc, "GPU2");
+        let active_ram_model = Self::reap_dead_slot(&self.cpu_proc, "RAM");
+        let any_active = active_gpu_model.is_some()
+            || active_secondary_gpu_model.is_some()
+            || active_ram_model.is_some();
+        let idle_for_secs = if any_active
             && self.active_inference_count.load(Ordering::SeqCst) == 0
         {
             self.gaming_last_used_at
@@ -1239,6 +1249,8 @@ impl ModelSupervisor {
         };
         EngineRuntimeStatus {
             active_gpu_model,
+            active_secondary_gpu_model,
+            active_ram_model,
             always_load_when_idle: self.always_load_when_idle,
             idle_unload_secs: self.idle_unload_secs,
             idle_for_secs,
