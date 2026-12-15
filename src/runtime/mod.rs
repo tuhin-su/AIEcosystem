@@ -1615,11 +1615,32 @@ impl ModelSupervisor {
             .as_object_mut()
             .and_then(|obj| obj.remove("internal_brain"))
             .and_then(|v| v.as_bool());
+        let allowed_models: Option<Vec<String>> = payload
+            .as_object_mut()
+            .and_then(|obj| obj.remove("allowed_models"))
+            .and_then(|v| v.as_array().cloned())
+            .map(|arr| {
+                arr.into_iter()
+                    .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            });
+        let max_hops: usize = payload
+            .as_object_mut()
+            .and_then(|obj| obj.remove("max_hops"))
+            .and_then(|v| v.as_u64())
+            .map(|h| (h as usize).clamp(1, 8))
+            .unwrap_or(4);
         let has_external_tools = payload
             .get("tools")
             .and_then(Value::as_array)
             .is_some_and(|arr| !arr.is_empty());
-        let has_other_models = self.available_models().any(|m| m.id != model_id);
+        let has_other_models = self.available_models().any(|m| {
+            m.id != model_id
+                && allowed_models
+                    .as_ref()
+                    .is_none_or(|list| list.iter().any(|a| a == &m.id))
+        });
         let internal_brain_enabled = brain_cfg.internal_brain
             && match explicit_internal_brain {
                 Some(flag) => flag && has_other_models,
@@ -1645,17 +1666,17 @@ impl ModelSupervisor {
             return self.run_single_chat_completion(model_id, &mut payload).await;
         };
 
-        let brain_prompt = self.build_internal_brain_prompt(model_id);
+        let brain_prompt =
+            self.build_internal_brain_prompt_scoped(model_id, allowed_models.as_deref());
         let mut working_messages = inject_internal_brain_system_prompt(base_messages, &brain_prompt);
         let mut delegation_chain: Vec<String> = Vec::new();
-        const MAX_INTERNAL_BRAIN_HOPS: usize = 4;
 
-        for hop in 0..=MAX_INTERNAL_BRAIN_HOPS {
+        for hop in 0..=max_hops {
             // Keep decision hops non-streaming so we can intercept <aieco_delegate>;
             // if we already delegated and reached the final hop, allow native streaming.
             let use_native_stream = original_stream
                 && !delegation_chain.is_empty()
-                && hop == MAX_INTERNAL_BRAIN_HOPS;
+                && hop == max_hops;
             payload["stream"] = json!(use_native_stream);
             payload["messages"] = Value::Array(std::mem::take(&mut working_messages));
 
@@ -1673,7 +1694,7 @@ impl ModelSupervisor {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    if hop < MAX_INTERNAL_BRAIN_HOPS
+                    if hop < max_hops
                         && let Some(reqs) = parse_internal_delegations(&content)
                     {
                         let mut combined_results = Vec::new();
@@ -1685,6 +1706,14 @@ impl ModelSupervisor {
                             if resolved_id == model_id {
                                 combined_results.push(format!(
                                     "[AIECO_DELEGATION_ERROR model=\"{resolved_id}\"]Cannot delegate to yourself. Answer the user directly or choose a different peer model.[/AIECO_DELEGATION_ERROR]"
+                                ));
+                                continue;
+                            }
+                            if let Some(ref allowed) = allowed_models
+                                && !allowed.iter().any(|a| a == &resolved_id)
+                            {
+                                combined_results.push(format!(
+                                    "[AIECO_DELEGATION_ERROR model=\"{resolved_id}\"]Model '{resolved_id}' is outside the caller's allowed_models scope.[/AIECO_DELEGATION_ERROR]"
                                 ));
                                 continue;
                             }
@@ -2490,10 +2519,45 @@ impl ModelSupervisor {
         })
     }
 
+    /// Applies `disable_thinking` / `thinking` / `concise` controls in-place for direct non-HTTP callers.
+    pub fn normalize_chat_controls(&self, model: &ManifestModel, payload: &mut Value) {
+        let Some(obj) = payload.as_object_mut() else {
+            return;
+        };
+        let suppress = obj
+            .remove("disable_thinking")
+            .and_then(|v| v.as_bool())
+            .or_else(|| obj.remove("thinking").and_then(|v| v.as_bool()).map(|v| !v))
+            .or_else(|| obj.remove("think").and_then(|v| v.as_bool()).map(|v| !v))
+            .unwrap_or(self.disable_thinking);
+        let concise = obj
+            .remove("concise")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(self.concise_responses);
+        obj.insert("_aieco_suppress_thinking".to_string(), json!(suppress));
+        let is_ocr = model.backend.as_deref() == Some("llama_ocr2");
+        if let Some(msgs) = obj.get_mut("messages").and_then(Value::as_array_mut) {
+            apply_concise_and_thinking_controls(
+                msgs,
+                model.is_thinking_model(),
+                suppress,
+                concise && !is_ocr,
+            );
+        }
+    }
+
     /// Builds a tightly-coupled system prompt describing the host hardware envelope, this model's
     /// own profile, and every peer model's capabilities, power/VRAM/RAM footprint, and parameters
     /// so all models operate together as a single unified brain.
     pub fn build_internal_brain_prompt(&self, current_model_id: &str) -> String {
+        self.build_internal_brain_prompt_scoped(current_model_id, None)
+    }
+
+    pub fn build_internal_brain_prompt_scoped(
+        &self,
+        current_model_id: &str,
+        allowed_models: Option<&[String]>,
+    ) -> String {
         let gpu_summary = self
             .hardware
             .gpus
@@ -2518,6 +2582,11 @@ impl ModelSupervisor {
 
         for m in self.available_models() {
             if m.id == current_model_id {
+                continue;
+            }
+            if let Some(allowed) = allowed_models
+                && !allowed.iter().any(|a| a == &m.id)
+            {
                 continue;
             }
             lines.push(format_model_brain_line(m));
@@ -3410,6 +3479,8 @@ capabilities = ["chat", "thinking"]
             .unwrap();
         let prompt = sup.build_internal_brain_prompt("primary");
         assert!(prompt.contains("[AIECO_INTERNAL_BRAIN]"));
+        let scoped = sup.build_internal_brain_prompt_scoped("primary", Some(&[]));
+        assert!(!scoped.contains("- thinking ["));
         assert!(prompt.contains("Your current identity: - primary [caps: chat"));
         assert!(prompt.contains("- thinking [caps: chat, thinking | power:"));
         assert!(prompt.contains("| params: prompt:string"));
