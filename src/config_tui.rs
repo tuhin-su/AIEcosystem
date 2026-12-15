@@ -44,6 +44,16 @@ pub fn get_config_flag(cfg: &EngineConfig, key: &str) -> Option<bool> {
         "always_load_when_idle" => Some(cfg.always_load_when_idle.unwrap_or(false)),
         "disable_thinking" => Some(cfg.disable_thinking.unwrap_or(false)),
         "concise_responses" => Some(cfg.concise_responses.unwrap_or(false)),
+        other if other.starts_with("model:") => {
+            let model_id = other.trim_start_matches("model:").trim();
+            let not_disabled = !cfg.disabled_models.iter().any(|m| m == model_id);
+            let override_enabled = cfg
+                .models
+                .get(model_id)
+                .and_then(|o| o.enabled)
+                .unwrap_or(true);
+            Some(not_disabled && override_enabled)
+        }
         _ => None,
     }
 }
@@ -132,8 +142,47 @@ fn set_single_flag(cfg: &mut EngineConfig, key: &str, value: bool) -> Result<()>
     Ok(())
 }
 
+fn collect_tui_items(cfg: &EngineConfig, config_path: &Path) -> Vec<(String, String)> {
+    let mut items: Vec<(String, String)> = CONFIG_BOOL_KEYS
+        .iter()
+        .map(|(k, d)| ((*k).to_string(), (*d).to_string()))
+        .collect();
+
+    let mut model_ids = std::collections::BTreeSet::new();
+    let home = config_path
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or_else(|| Path::new("."));
+    let manifest_path = if cfg.manifest_path.is_absolute() {
+        cfg.manifest_path.clone()
+    } else {
+        home.join(&cfg.manifest_path)
+    };
+    if let Ok(raw) = std::fs::read_to_string(&manifest_path)
+        && let Ok(parsed) = toml::from_str::<toml::Value>(&raw)
+        && let Some(models) = parsed.get("models").and_then(toml::Value::as_array)
+    {
+        for m in models {
+            if let Some(id) = m.get("id").and_then(toml::Value::as_str) {
+                model_ids.insert(id.to_string());
+            }
+        }
+    }
+    for id in cfg.models.keys() {
+        model_ids.insert(id.clone());
+    }
+    for id in model_ids {
+        items.push((
+            format!("model:{id}"),
+            format!("Toggle registered model '{id}'"),
+        ));
+    }
+    items
+}
+
 pub fn run_config_tui(config_path: &Path) -> Result<()> {
     let mut cfg = EngineConfig::load_or_init(config_path)?;
+    let items = collect_tui_items(&cfg, config_path);
     let _guard = TerminalGuard::enter()?;
     let mut cursor: usize = 0;
     let mut dirty = false;
@@ -142,27 +191,24 @@ pub fn run_config_tui(config_path: &Path) -> Result<()> {
     let mut buf = [0_u8; 16];
 
     loop {
-        render_config_tui(&cfg, cursor, dirty, &status_msg, config_path);
+        render_config_tui(&cfg, &items, cursor, dirty, &status_msg, config_path);
         match stdin.read(&mut buf) {
             Ok(0) => {
                 std::thread::sleep(Duration::from_millis(25));
             }
             Ok(n) => {
                 let bytes = &buf[..n];
-                if bytes == [b'q'] || bytes == [b'Q'] || bytes == [0x03] {
-                    break;
-                }
-                if bytes == [0x1b] {
+                if bytes == [b'q'] || bytes == [b'Q'] || bytes == [0x03] || bytes == [0x1b] {
                     break;
                 }
                 if bytes == b"\x1b[A" || bytes == [b'k'] {
                     cursor = cursor.saturating_sub(1);
                 } else if bytes == b"\x1b[B" || bytes == [b'j'] {
-                    if cursor + 1 < CONFIG_BOOL_KEYS.len() {
+                    if cursor + 1 < items.len() {
                         cursor += 1;
                     }
                 } else if bytes == [b' '] || bytes == [b'\r'] || bytes == [b'\n'] {
-                    let key = CONFIG_BOOL_KEYS[cursor].0;
+                    let key = &items[cursor].0;
                     let cur = get_config_flag(&cfg, key).unwrap_or(false);
                     let _ = set_config_flag(&mut cfg, key, !cur);
                     dirty = true;
@@ -192,6 +238,7 @@ pub fn run_config_tui(config_path: &Path) -> Result<()> {
 
 fn render_config_tui(
     cfg: &EngineConfig,
+    items: &[(String, String)],
     cursor: usize,
     dirty: bool,
     status_msg: &str,
@@ -208,7 +255,7 @@ fn render_config_tui(
     ));
     out.push_str(&format!("\x1b[2m{}\x1b[0m\n", "─".repeat(w)));
 
-    for (idx, (key, desc)) in CONFIG_BOOL_KEYS.iter().enumerate() {
+    for (idx, (key, desc)) in items.iter().enumerate() {
         let val = get_config_flag(cfg, key).unwrap_or(false);
         let pointer = if idx == cursor { "\x1b[1;36m>\x1b[0m" } else { " " };
         let badge = if val {
@@ -219,7 +266,7 @@ fn render_config_tui(
         let key_style = if idx == cursor { "\x1b[1m" } else { "" };
         let reset = if idx == cursor { "\x1b[0m" } else { "" };
         out.push_str(&format!(
-            "{pointer} {badge} {key_style}{:<24}{reset} \x1b[2m{desc}\x1b[0m\n",
+            "{pointer} {badge} {key_style}{:<28}{reset} \x1b[2m{desc}\x1b[0m\n",
             key
         ));
     }
