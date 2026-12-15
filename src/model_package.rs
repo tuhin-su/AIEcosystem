@@ -1,6 +1,9 @@
-use crate::config::{EngineConfig, ModelConfigOverride, ModelProfile};
+use crate::config::{
+    EngineConfig, ExternalProviderConfig, ExternalProviderKind, ModelConfigOverride, ModelProfile,
+    SecretStore,
+};
 use crate::hardware::HardwareProfile;
-use crate::runtime::ModelSupervisor;
+use crate::runtime::{ExternalProviderClient, ModelSupervisor};
 use anyhow::{Context, Result, bail};
 use std::fs;
 use std::io::{self, Write};
@@ -491,47 +494,54 @@ pub fn export_model_xz(
         );
     }
 
+    let is_external = profile.backend.as_deref() == Some("external");
+    profile.secret_ref = None;
+
     let tmp_root = supervisor.root_dir.join("data/.tmp");
     fs::create_dir_all(&tmp_root)?;
     let stage = tmp_root.join(format!("export-{model_id}-{}", std::process::id()));
     if stage.exists() {
         let _ = fs::remove_dir_all(&stage);
     }
-    let weights_dir = stage.join("weights");
-    fs::create_dir_all(&weights_dir)?;
+    fs::create_dir_all(&stage)?;
 
-    let main_src = supervisor.resolve_asset(&profile.path);
-    if !main_src.exists() {
-        let _ = fs::remove_dir_all(&stage);
-        bail!("Model asset not found: {}", main_src.display());
-    }
-    let main_name = main_src
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("model.bin");
-    copy_path_recursive(&main_src, &weights_dir.join(main_name))?;
-    profile.path = format!("weights/{main_name}");
+    if !is_external {
+        let weights_dir = stage.join("weights");
+        fs::create_dir_all(&weights_dir)?;
 
-    if let Some(ref mm_rel) = profile.mmproj_path.clone() {
-        let mm_src = supervisor.resolve_asset(mm_rel);
-        if mm_src.is_file() {
-            let mm_name = mm_src
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("mmproj.bin");
-            fs::copy(&mm_src, weights_dir.join(mm_name))?;
-            profile.mmproj_path = Some(format!("weights/{mm_name}"));
+        let main_src = supervisor.resolve_asset(&profile.path);
+        if !main_src.exists() {
+            let _ = fs::remove_dir_all(&stage);
+            bail!("Model asset not found: {}", main_src.display());
         }
-    }
-    if let Some(ref vae_rel) = profile.vae_path.clone() {
-        let vae_src = supervisor.resolve_asset(vae_rel);
-        if vae_src.is_file() {
-            let vae_name = vae_src
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("vae.bin");
-            fs::copy(&vae_src, weights_dir.join(vae_name))?;
-            profile.vae_path = Some(format!("weights/{vae_name}"));
+        let main_name = main_src
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model.bin");
+        copy_path_recursive(&main_src, &weights_dir.join(main_name))?;
+        profile.path = format!("weights/{main_name}");
+
+        if let Some(ref mm_rel) = profile.mmproj_path.clone() {
+            let mm_src = supervisor.resolve_asset(mm_rel);
+            if mm_src.is_file() {
+                let mm_name = mm_src
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("mmproj.bin");
+                fs::copy(&mm_src, weights_dir.join(mm_name))?;
+                profile.mmproj_path = Some(format!("weights/{mm_name}"));
+            }
+        }
+        if let Some(ref vae_rel) = profile.vae_path.clone() {
+            let vae_src = supervisor.resolve_asset(vae_rel);
+            if vae_src.is_file() {
+                let vae_name = vae_src
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("vae.bin");
+                fs::copy(&vae_src, weights_dir.join(vae_name))?;
+                profile.vae_path = Some(format!("weights/{vae_name}"));
+            }
         }
     }
 
@@ -618,6 +628,14 @@ pub fn import_model_xz(
     if profile.id.is_empty() {
         let _ = fs::remove_dir_all(&extract_dir);
         bail!("Imported model ID cannot be empty");
+    }
+
+    if profile.backend.as_deref() == Some("external") {
+        profile.secret_ref = None;
+        let _ = fs::remove_dir_all(&extract_dir);
+        let make_primary = make_primary_flag || profile.set_as_primary.unwrap_or(false);
+        save_registered_profile(home, config_path, &profile, make_primary)?;
+        return Ok(profile);
     }
 
     let dest_dir = home.join("models/imported").join(&profile.id);
@@ -715,6 +733,439 @@ fn copy_path_recursive(src: &Path, dst: &Path) -> Result<()> {
         let target = dst.join(entry.file_name());
         copy_path_recursive(&entry.path(), &target)?;
     }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternalRegistrationInput {
+    pub provider: String,
+    pub remote_model: String,
+    pub model_id: Option<String>,
+    pub api_key: Option<String>,
+    pub api_key_env: Option<String>,
+    pub base_url: Option<String>,
+    pub purpose: Option<String>,
+    pub capabilities: Option<Vec<String>>,
+    pub recommended_ctx: Option<u32>,
+    pub set_as_primary: bool,
+}
+
+pub fn register_external_model(
+    home: &Path,
+    config_path: &Path,
+    input: ExternalRegistrationInput,
+) -> Result<ModelProfile> {
+    let mut raw_cfg = EngineConfig::load_or_init(config_path)?;
+    let mut resolved_cfg = raw_cfg.clone();
+    resolved_cfg.resolve_paths(home);
+    resolved_cfg.ensure_dirs()?;
+
+    let raw_prov = input.provider.trim();
+    let clean_base = input
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let existing_kind = raw_cfg.external_providers.get(raw_prov).map(|p| p.kind);
+    let kind = existing_kind
+        .or_else(|| ExternalProviderKind::from_str_name(raw_prov))
+        .or_else(|| clean_base.as_ref().map(|_| ExternalProviderKind::CustomOpenAi))
+        .with_context(|| {
+            format!(
+                "Unknown external provider '{raw_prov}'. Pass --base-url for any custom OpenAI-compatible provider, or use a preset: {}",
+                ExternalProviderKind::all_presets()
+                    .iter()
+                    .map(ExternalProviderKind::canonical_name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })?;
+    let prov_key = if raw_cfg.external_providers.contains_key(raw_prov)
+        || ExternalProviderKind::from_str_name(raw_prov).is_none()
+    {
+        sanitize_model_id(raw_prov)
+    } else {
+        kind.canonical_name().to_string()
+    };
+
+    let remote_model = input.remote_model.trim();
+    if remote_model.is_empty() {
+        bail!("Remote model identifier cannot be empty");
+    }
+
+    let suggested_id = sanitize_model_id(&format!("{prov_key}_{remote_model}"));
+    let model_id = input
+        .model_id
+        .as_deref()
+        .map(sanitize_model_id)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(suggested_id);
+    if model_id.is_empty() {
+        bail!("Model ID cannot be empty");
+    }
+
+    let custom_default_env = format!("{}_API_KEY", prov_key.to_ascii_uppercase());
+    let api_key_env = input
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            if ExternalProviderKind::from_str_name(raw_prov).is_some() {
+                Some(kind.default_env_var().to_string())
+            } else {
+                Some(custom_default_env)
+            }
+        });
+
+    let mut secret_ref = raw_cfg
+        .external_providers
+        .get(&prov_key)
+        .and_then(|p| p.secret_ref.clone())
+        .or_else(|| Some(format!("provider:{prov_key}")));
+
+    if let Some(raw_key) = input
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let ref_key = format!("provider:{prov_key}");
+        let mut store = SecretStore::load(&resolved_cfg.secrets_file)?;
+        store.set(&ref_key, raw_key);
+        store.save(&resolved_cfg.secrets_file)?;
+        secret_ref = Some(ref_key);
+    }
+
+    raw_cfg
+        .external_providers
+        .entry(prov_key.clone())
+        .or_insert_with(|| ExternalProviderConfig {
+            kind,
+            base_url: clean_base.clone(),
+            api_key_env: api_key_env.clone(),
+            secret_ref: secret_ref.clone(),
+            ..Default::default()
+        });
+
+    let caps = input
+        .capabilities
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| {
+            if remote_model.to_ascii_lowercase().contains("embed") {
+                vec!["embeddings".to_string()]
+            } else {
+                vec!["chat".to_string()]
+            }
+        });
+    let purpose = input
+        .purpose
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{} external model ({})", kind.display_name(), remote_model));
+
+    let profile = ModelProfile {
+        schema_version: 1,
+        id: model_id.clone(),
+        backend: Some("external".to_string()),
+        provider: Some(prov_key.clone()),
+        remote_model: Some(remote_model.to_string()),
+        base_url: clean_base,
+        api_key_env,
+        secret_ref,
+        path: format!("external://{prov_key}/{remote_model}"),
+        purpose: Some(purpose),
+        tier: Some("external".to_string()),
+        capabilities: Some(caps),
+        recommended_ctx: input.recommended_ctx.or(Some(32768)),
+        set_as_primary: input.set_as_primary.then_some(true),
+        ..Default::default()
+    };
+
+    raw_cfg
+        .models
+        .insert(model_id.clone(), ModelConfigOverride::from(&profile));
+    raw_cfg.disabled_models.retain(|m| m != &model_id);
+    if input.set_as_primary {
+        raw_cfg.primary_model = Some(model_id);
+    }
+
+    let mut check_cfg = raw_cfg.clone();
+    check_cfg.resolve_paths(home);
+    let hardware = HardwareProfile::load_or_probe(&check_cfg.hardware_profile_path, false)?;
+    ModelSupervisor::load(home.to_path_buf(), &check_cfg, hardware)?;
+    raw_cfg.save(config_path)?;
+    Ok(profile)
+}
+
+pub async fn register_external_interactive(
+    home: &Path,
+    config_path: &Path,
+    hint: Option<&str>,
+) -> Result<()> {
+    let presets = ExternalProviderKind::all_presets();
+    let (hint_prov, hint_model) = match hint.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("external") | None => (None, None),
+        Some(raw) => {
+            if let Some((left, right)) = raw.split_once(':')
+                && ExternalProviderKind::from_str_name(left).is_some()
+            {
+                (
+                    ExternalProviderKind::from_str_name(left),
+                    (!right.trim().is_empty()).then(|| right.trim().to_string()),
+                )
+            } else {
+                (ExternalProviderKind::from_str_name(raw), None)
+            }
+        }
+    };
+
+    let kind = if let Some(k) = hint_prov {
+        k
+    } else {
+        println!("Select external model provider:");
+        for (idx, preset) in presets.iter().enumerate() {
+            println!(
+                "  {}) {} ({}, default env: {})",
+                idx + 1,
+                preset.display_name(),
+                preset.canonical_name(),
+                preset.default_env_var()
+            );
+        }
+        let sel = prompt_line("Provider number or name", Some("nvidia"))?;
+        if let Ok(num) = sel.parse::<usize>()
+            && (1..=presets.len()).contains(&num)
+        {
+            presets[num - 1]
+        } else {
+            ExternalProviderKind::from_str_name(&sel)
+                .with_context(|| format!("Unknown provider selection '{sel}'"))?
+        }
+    };
+
+    let mut cfg = EngineConfig::load_or_init(config_path)?;
+    cfg.resolve_paths(home);
+    let base_url = prompt_line("Base URL", Some(kind.default_base_url()))?;
+    let env_name = prompt_line("API key environment variable", Some(kind.default_env_var()))?;
+    let store = SecretStore::load(&cfg.secrets_file).unwrap_or_default();
+    let existing = store.resolve_api_key(
+        "",
+        kind.canonical_name(),
+        Some(&env_name),
+        None,
+        kind.default_env_var(),
+    );
+    let key_prompt = if let Some((_, source)) = existing.as_ref() {
+        format!("API key [already set via {source}; Enter to keep or paste to update in secrets.json]")
+    } else {
+        "Paste API key (saved with 0600 in config/secrets.json; leave empty if using env var)"
+            .to_string()
+    };
+    let pasted_key = prompt_line(&key_prompt, None)?;
+    let effective_key = if !pasted_key.is_empty() {
+        Some(pasted_key.clone())
+    } else {
+        existing.map(|(val, _)| val)
+    };
+
+    let remote_model = if let Some(preset_model) = hint_model {
+        prompt_line("Remote model ID", Some(&preset_model))?
+    } else {
+        let mut discovered = Vec::new();
+        if let Some(ref k) = effective_key {
+            let fetch = prompt_line("Fetch available models from provider now? (Y/n)", Some("Y"))?;
+            if !matches!(fetch.to_ascii_lowercase().as_str(), "n" | "no") {
+                match ExternalProviderClient::list_remote_models(kind, Some(&base_url), k).await {
+                    Ok(list) => discovered = list,
+                    Err(err) => println!("  Model discovery skipped ({err})"),
+                }
+            }
+        }
+        if !discovered.is_empty() {
+            let show_n = discovered.len().min(20);
+            println!("Available {} models (showing {show_n}/{}):", kind.display_name(), discovered.len());
+            for (i, item) in discovered.iter().take(show_n).enumerate() {
+                println!("  {}) {item}", i + 1);
+            }
+            let choice = prompt_line("Pick number or type remote model ID", Some(&discovered[0]))?;
+            if let Ok(idx) = choice.parse::<usize>()
+                && (1..=show_n).contains(&idx)
+            {
+                discovered[idx - 1].clone()
+            } else {
+                choice
+            }
+        } else {
+            prompt_line("Remote model ID (e.g. gpt-4o, claude-3-7-sonnet-latest)", None)?
+        }
+    };
+
+    let default_alias = sanitize_model_id(&format!("{}_{}", kind.canonical_name(), remote_model));
+    let model_id = sanitize_model_id(&prompt_line("Local Brain alias / model ID", Some(&default_alias))?);
+    let purpose = prompt_line(
+        "Purpose",
+        Some(&format!("{} external specialist ({})", kind.display_name(), remote_model)),
+    )?;
+    let default_caps = if remote_model.to_ascii_lowercase().contains("embed") {
+        "embeddings"
+    } else {
+        "chat"
+    };
+    let caps_str = prompt_line("Capabilities (comma-separated, e.g. chat,vision,thinking,embeddings)", Some(default_caps))?;
+    let caps: Vec<String> = caps_str
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let ctx_str = prompt_line("Recommended context window", Some("32768"))?;
+    let primary_ans = prompt_line("Set as primary model? (y/N)", Some("N"))?;
+
+    let profile = register_external_model(
+        home,
+        config_path,
+        ExternalRegistrationInput {
+            provider: kind.canonical_name().to_string(),
+            remote_model,
+            model_id: Some(model_id),
+            api_key: (!pasted_key.is_empty()).then_some(pasted_key),
+            api_key_env: Some(env_name),
+            base_url: Some(base_url),
+            purpose: Some(purpose),
+            capabilities: Some(caps),
+            recommended_ctx: ctx_str.parse::<u32>().ok(),
+            set_as_primary: matches!(primary_ans.to_ascii_lowercase().as_str(), "y" | "yes"),
+        },
+    )?;
+    println!(
+        "Registered external Brain component '{}' ({}:{}) into {}.",
+        profile.id,
+        profile.provider.as_deref().unwrap_or("external"),
+        profile.remote_model.as_deref().unwrap_or(""),
+        config_path.display()
+    );
+    Ok(())
+}
+
+pub fn list_external_models(home: &Path, config_path: &Path, as_json: bool) -> Result<()> {
+    let mut cfg = EngineConfig::load_existing_or_default(config_path)?;
+    cfg.resolve_paths(home);
+    let hardware = HardwareProfile::load_or_probe(&cfg.hardware_profile_path, false)?;
+    let supervisor = ModelSupervisor::load(home.to_path_buf(), &cfg, hardware)?;
+    let store = SecretStore::load(&cfg.secrets_file).unwrap_or_default();
+
+    let mut rows = Vec::new();
+    for m in &supervisor.manifest.models {
+        if !m.is_external() {
+            continue;
+        }
+        let kind = supervisor.resolve_external_kind(m);
+        let key_status = store
+            .resolve_api_key(
+                &m.id,
+                m.provider.as_deref().unwrap_or(kind.canonical_name()),
+                m.api_key_env.as_deref(),
+                m.secret_ref.as_deref(),
+                kind.default_env_var(),
+            )
+            .map(|(_, src)| format!("ready ({src})"))
+            .unwrap_or_else(|| "missing".to_string());
+        rows.push(serde_json::json!({
+            "id": m.id,
+            "enabled": supervisor.is_model_enabled(m),
+            "provider": m.provider,
+            "remote_model": m.remote_model,
+            "base_url": m.base_url.as_deref().unwrap_or(kind.default_base_url()),
+            "credentials": key_status,
+            "capabilities": m.capabilities,
+        }));
+    }
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+    if rows.is_empty() {
+        println!("No external provider models registered yet. Use 'aieco external add <provider>' or 'aieco --register external'.");
+        return Ok(());
+    }
+    println!("{:<24} {:<12} {:<32} {}", "ID", "PROVIDER", "REMOTE_MODEL", "CREDENTIALS");
+    for r in &rows {
+        println!(
+            "{:<24} {:<12} {:<32} {}",
+            r["id"].as_str().unwrap_or(""),
+            r["provider"].as_str().unwrap_or(""),
+            r["remote_model"].as_str().unwrap_or(""),
+            r["credentials"].as_str().unwrap_or(""),
+        );
+    }
+    Ok(())
+}
+
+pub async fn test_external_model(home: &Path, config_path: &Path, model_id: &str) -> Result<()> {
+    let mut cfg = EngineConfig::load_existing_or_default(config_path)?;
+    cfg.resolve_paths(home);
+    let hardware = HardwareProfile::load_or_probe(&cfg.hardware_profile_path, false)?;
+    let supervisor = ModelSupervisor::load(home.to_path_buf(), &cfg, hardware)?;
+    let model = supervisor
+        .find_model(model_id)
+        .with_context(|| format!("Model '{model_id}' not found or disabled"))?
+        .clone();
+    if !model.is_external() {
+        bail!("Model '{model_id}' is not an external provider model");
+    }
+    let spec = supervisor.resolve_external_spec(&model)?;
+    println!(
+        "Testing external Brain component '{}' -> {} ({})...",
+        model.id, spec.provider_name, spec.remote_model
+    );
+    let resp = supervisor
+        .openai_chat_completions(
+            &model.id,
+            serde_json::json!({
+                "model": model.id,
+                "messages": [{"role": "user", "content": "Reply with OK"}],
+                "max_tokens": 16,
+                "temperature": 0.0,
+                "internal_brain": false
+            }),
+        )
+        .await?;
+    match resp {
+        crate::runtime::OpenAiChatResponse::Json(body) => {
+            let text = body
+                .pointer("/choices/0/message/content")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim();
+            println!("Success: {text}");
+            Ok(())
+        }
+        crate::runtime::OpenAiChatResponse::UpstreamError { status, body } => {
+            bail!("Upstream error ({status}): {body}");
+        }
+        crate::runtime::OpenAiChatResponse::Stream { .. }
+        | crate::runtime::OpenAiChatResponse::SseChannel { .. } => Ok(()),
+    }
+}
+
+pub fn remove_external_model(config_path: &Path, model_id: &str) -> Result<()> {
+    let mut raw_cfg = EngineConfig::load_existing_or_default(config_path)?;
+    let removed = raw_cfg.models.remove(model_id);
+    if removed.is_none() {
+        bail!("External model override '{model_id}' not found in {}", config_path.display());
+    }
+    if raw_cfg.primary_model.as_deref() == Some(model_id) {
+        raw_cfg.primary_model = None;
+    }
+    raw_cfg.disabled_models.retain(|m| m != model_id);
+    raw_cfg.save(config_path)?;
+    println!("Removed external model '{model_id}' from {}.", config_path.display());
     Ok(())
 }
 
@@ -824,6 +1275,69 @@ capabilities = ["chat"]
         assert!(safe_bundle_join(&base, "../../etc/passwd").is_err());
         assert!(safe_bundle_join(&base, "/etc/passwd").is_err());
         assert!(safe_bundle_join(&base, "weights/ok.gguf").is_ok());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn register_external_stores_secret_in_0600_file_and_keeps_config_and_xz_clean() {
+        let base = std::env::temp_dir().join(format!("aieco-ext-reg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("runtimes/llama.cpp/llama-b13171")).unwrap();
+        fs::create_dir_all(base.join("models")).unwrap();
+        fs::write(base.join("runtimes/llama.cpp/llama-b13171/llama-server"), b"").unwrap();
+        fs::write(base.join("models/local.gguf"), b"weights").unwrap();
+        fs::write(
+            base.join("models/manifest.toml"),
+            "[[models]]\nid = \"local\"\npath = \"models/local.gguf\"\ncapabilities = [\"chat\"]\n",
+        )
+        .unwrap();
+
+        let cfg_path = base.join("config/config.json");
+        let prof = register_external_model(
+            &base,
+            &cfg_path,
+            ExternalRegistrationInput {
+                provider: "openrouter".into(),
+                remote_model: "anthropic/claude-3.7-sonnet".into(),
+                model_id: Some("or_claude".into()),
+                api_key: Some("sk-or-super-secret-value".into()),
+                api_key_env: None,
+                base_url: None,
+                purpose: Some("Remote deep synthesis".into()),
+                capabilities: Some(vec!["chat".into(), "vision".into()]),
+                recommended_ctx: Some(200000),
+                set_as_primary: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(prof.id, "or_claude");
+        let cfg_raw = fs::read_to_string(&cfg_path).unwrap();
+        assert!(!cfg_raw.contains("sk-or-super-secret-value"));
+
+        let secrets_path = base.join("config/secrets.json");
+        assert!(secrets_path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&secrets_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let mut cfg = EngineConfig::load_existing_or_default(&cfg_path).unwrap();
+        cfg.resolve_paths(&base);
+        let sup = ModelSupervisor::load(base.clone(), &cfg, HardwareProfile::probe_system()).unwrap();
+        assert!(sup.find_available_model("or_claude").is_some());
+
+        let xz_path = base.join("or_claude.aieco.tar.xz");
+        export_model_xz(&sup, "or_claude", Some(&xz_path), false).unwrap();
+        let tar_out = Command::new("tar")
+            .args(["-xJf", xz_path.to_str().unwrap(), "-O", "./profile.json"])
+            .output()
+            .unwrap();
+        let prof_str = String::from_utf8_lossy(&tar_out.stdout);
+        assert!(!prof_str.contains("sk-or-super-secret-value"));
+        assert!(!prof_str.contains("secret_ref"));
 
         let _ = fs::remove_dir_all(&base);
     }
