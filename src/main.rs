@@ -1,23 +1,17 @@
-mod communicator;
-mod completions;
-mod config;
-mod config_tui;
-mod hardware;
-mod live_ui;
-mod model_package;
-mod onnx;
-mod runtime;
-mod security;
-mod setup;
+use aiecosystem::{
+    communicator::{ApiState, start_communicator},
+    completions, config_tui,
+    config::{EngineConfig, resolve_engine_home},
+    hardware::HardwareProfile,
+    live_ui, model_package,
+    runtime::{self, ModelSupervisor},
+    security, setup,
+};
+#[cfg(test)]
+use aiecosystem::config::ModelProfile;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use communicator::{ApiState, start_communicator};
-use config::{EngineConfig, resolve_engine_home};
-#[cfg(test)]
-use config::ModelProfile;
-use hardware::HardwareProfile;
-use runtime::ModelSupervisor;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -172,6 +166,16 @@ async fn main() -> Result<()> {
         no_model_boot: false,
     });
     let setup_home = resolve_engine_home(cli.home.as_deref());
+    match &command {
+        Commands::BuildOcrRuntime { .. }
+        | Commands::PrepareOnnxRuntime { .. }
+        | Commands::PrepareInstall { .. }
+        | Commands::WriteServiceUnit { .. } => {
+            let forward: Vec<String> = std::env::args().skip(1).collect();
+            try_exec_sibling_binary("aieco-setup", &forward);
+        }
+        _ => {}
+    }
     match &command {
         Commands::BuildOcrRuntime { output, if_needed } => {
             if *if_needed
