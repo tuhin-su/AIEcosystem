@@ -23,7 +23,30 @@ use std::time::Duration;
 #[command(
     name = "aieco",
     version,
-    about = "Local multi-model inference engine with OpenAI and Ollama-compatible REST APIs"
+    about = "Unified local multi-model Brain & inference engine (Unix IPC + optional OpenAI/Ollama HTTP APIs)",
+    after_help = "\
+COMMAND GROUPS:
+  Engine & Monitoring:
+    serve        Run the background model engine (`aieco-brain` / `aieco-api`)
+    status       Dashboard of Brain, API, runtime hardware, and model readiness
+    ls / ps      Inventory of configured/pulled models and live GPU/RAM usage
+    debug        Interactive real-time monitor (zero disk history)
+    log          View or configure 5-level structured flow logs
+
+  Unified Brain & Shared LoRAs:
+    brain        Inspect hard-coupled topology, mini system inject, on-demand peer details, or chat
+    lora         List compatible/shared LoRAs, import local .safetensors, or pull HF LoRAs
+    set-primary  Promote an enabled chat model as primary
+    export-model / import-model   Share or import portable .xz model bundles
+    external     Manage external API provider peers (NVIDIA NIM, OpenRouter, Anthropic, ...)
+
+  Hugging Face Downloads:
+    hf download  Pull any HF repo (`owner/repo`), `primary`, `default`, `all-loras`, or minmap alias
+    hf minmap    Show minimal Hugging Face catalog and local install status
+
+  Configuration & Shell:
+    config / enable / disable     Toggle Brain, API, log, storage, or per-model flags
+    completions                   Generate or install bash/zsh double-Tab completions"
 )]
 struct Cli {
     /// Engine home directory containing models/, runtimes/, config/, and data/.
@@ -54,8 +77,12 @@ enum Commands {
         #[arg(long)]
         no_model_boot: bool,
     },
-    /// Show model and API listener configuration.
-    Status,
+    /// Show Brain, API listener, hardware, and model readiness summary.
+    Status {
+        /// Output full machine-readable JSON instead of the formatted dashboard.
+        #[arg(long)]
+        json: bool,
+    },
     /// Pretty live inventory of configured models and active/primary states.
     Ls {
         /// Output JSON instead of a pretty table.
@@ -88,7 +115,7 @@ enum Commands {
         #[arg(short, long)]
         follow: bool,
     },
-    /// Build the pinned patched C++ runtime used by Unlimited OCR 2.
+    #[command(hide = true)]
     BuildOcrRuntime {
         /// Optional output directory for the built llama-server and libraries.
         #[arg(long)]
@@ -97,20 +124,20 @@ enum Commands {
         #[arg(long)]
         if_needed: bool,
     },
-    /// Download and prepare the pinned native ONNX Runtime shared library.
+    #[command(hide = true)]
     PrepareOnnxRuntime {
         /// Skip preparation unless an enabled model in config/manifest uses the onnx backend.
         #[arg(long)]
         if_needed: bool,
     },
-    /// Write the installed service configuration while preserving user settings.
+    #[command(hide = true)]
     PrepareInstall {
         #[arg(long)]
         source: PathBuf,
         #[arg(long)]
         install_home: PathBuf,
     },
-    /// Write the per-user systemd service unit for the installed brain.
+    #[command(hide = true)]
     WriteServiceUnit {
         #[arg(long)]
         install_home: PathBuf,
@@ -169,7 +196,17 @@ enum Commands {
     /// Download and register any model or LoRA from models/hf_minmap.toml or Hugging Face (owner/repo, 'primary', 'default', 'all-loras').
     #[command(visible_alias = "download")]
     Pull(PullArgs),
-    /// Hugging Face runtime downloader & minimal catalog commands (`aieco hf download <owner/repo|primary|default>`).
+    /// Unified coupled Brain inspection, prompt preview, and direct local chat.
+    Brain {
+        #[command(subcommand)]
+        action: BrainCommands,
+    },
+    /// Shared LoRA pool management: list compatible adapters, import .safetensors, or pull from HF.
+    Lora {
+        #[command(subcommand)]
+        action: LoraCommands,
+    },
+    /// Hugging Face runtime downloader & minimal catalog (`aieco hf download <owner/repo|primary|default>`).
     Hf {
         #[command(subcommand)]
         action: HfCommands,
@@ -230,6 +267,70 @@ struct PullArgs {
     /// Re-download even if the file is already present locally.
     #[arg(long)]
     force: bool,
+}
+
+#[derive(Subcommand)]
+enum BrainCommands {
+    /// Show live hard-coupled Brain topology, hardware envelope, peers, and shared LoRAs.
+    Topology {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Preview the compact [AIECO_INTERNAL_BRAIN] mini system inject seen by a model.
+    #[command(visible_alias = "mini")]
+    Prompt {
+        /// Model ID (defaults to active primary model).
+        model_id: Option<String>,
+    },
+    /// Preview the on-demand [AIECO_PEER_DETAILS] dossier returned when a model asks `{"inspect":[...]}`.
+    Inspect {
+        /// Peer model IDs or capability aliases to inspect (e.g. qwen_image_edit qwen3_14b_heavy).
+        #[arg(required = true)]
+        peers: Vec<String>,
+        /// Calling model ID context (defaults to primary model).
+        #[arg(long)]
+        from: Option<String>,
+    },
+    /// Run a direct non-API turn against the local Brain engine.
+    Chat {
+        /// Prompt text to send.
+        prompt: String,
+        /// Override model ID (defaults to primary).
+        #[arg(long)]
+        model: Option<String>,
+        /// Disable hard-coupled internal delegation for this turn.
+        #[arg(long)]
+        no_brain: bool,
+        /// Disable Soul/personality injection for this turn.
+        #[arg(long)]
+        no_soul: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum LoraCommands {
+    /// List usable shared/compatible LoRA adapters discovered for image models.
+    #[command(visible_alias = "ls")]
+    List {
+        /// Filter to LoRAs usable by a specific image model ID.
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Import a local .safetensors LoRA into the shared pool after architecture verification.
+    Import {
+        source: PathBuf,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        purpose: Option<String>,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Download a compatible LoRA from hf_minmap or Hugging Face (`owner/repo`).
+    #[command(visible_alias = "download")]
+    Pull(PullArgs),
 }
 
 #[derive(Subcommand)]
@@ -470,6 +571,41 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&lora)?);
             return Ok(());
         }
+        Commands::Lora { action } => {
+            let cfg_path = cli
+                .config
+                .clone()
+                .unwrap_or_else(|| setup_home.join("config/config.json"));
+            match action {
+                LoraCommands::Import {
+                    source,
+                    id,
+                    purpose,
+                    force,
+                } => {
+                    let lora = model_package::import_lora_file(
+                        &setup_home,
+                        &cfg_path,
+                        source,
+                        id.as_deref(),
+                        purpose.as_deref(),
+                        *force,
+                    )?;
+                    notify_running_brain_reload(&setup_home, &cfg_path);
+                    println!("{}", serde_json::to_string_pretty(&lora)?);
+                    return Ok(());
+                }
+                LoraCommands::Pull(pull_args) => {
+                    let mut p_args = pull_args.clone();
+                    if p_args.kind.is_none() {
+                        p_args.kind = Some("lora".to_string());
+                    }
+                    run_hf_pull_cli(&setup_home, &cfg_path, &p_args).await?;
+                    return Ok(());
+                }
+                LoraCommands::List { .. } => {}
+            }
+        }
         Commands::WriteServiceUnit {
             install_home,
             unit_path,
@@ -667,10 +803,172 @@ async fn main() -> Result<()> {
         | Commands::Disable { .. }
         | Commands::External { .. }
         | Commands::Completions { .. } => unreachable!(),
-        Commands::Status => {
-            let models = supervisor
-                .manifest
-                .models
+        Commands::Lora { action: LoraCommands::List { model, json } } => {
+            let loras_val = supervisor.all_available_loras_json();
+            let all_items = loras_val.as_array().cloned().unwrap_or_default();
+            let filtered: Vec<_> = all_items
+                .into_iter()
+                .filter(|row| {
+                    model.as_deref().is_none_or(|mid| {
+                        row["model"].as_str() == Some(mid)
+                            || row["compatible_models"]
+                                .as_array()
+                                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(mid)))
+                    })
+                })
+                .collect();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&filtered)?);
+                return Ok(());
+            }
+            println!("Shared & Compatible LoRAs ({} usable):", filtered.len());
+            println!(
+                "{:<46} {:<16} {:<20} {:>8}  {}",
+                "LORA", "ARCH", "COMPAT MODELS", "SIZE", "PURPOSE"
+            );
+            println!("{}", "-".repeat(110));
+            for row in &filtered {
+                let name = row["name"].as_str().unwrap_or("");
+                let arches = row["compatible_architectures"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_else(|| "-".to_string());
+                let compat = row["compatible_models"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_else(|| row["model"].as_str().unwrap_or("-").to_string());
+                let sz = row["size_mib"].as_f64().unwrap_or(0.0);
+                let purp = row["purpose"].as_str().unwrap_or("");
+                println!(
+                    "{:<46} {:<16} {:<20} {:>6.1}M  {}",
+                    name, arches, compat, sz, purp
+                );
+            }
+            return Ok(());
+        }
+        Commands::Lora { .. } => unreachable!(),
+        Commands::Brain { action } => {
+            match action {
+                BrainCommands::Topology { json } => {
+                    let topo = supervisor.brain_topology_json();
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&topo)?);
+                    } else {
+                        println!(
+                            "AIEcosystem Brain (coupled={}, soul={}, primary={})",
+                            topo["coupled_brain"].as_bool().unwrap_or(false),
+                            topo["soul_enabled"].as_bool().unwrap_or(false),
+                            topo["primary_model"].as_str().unwrap_or("-")
+                        );
+                        if let Some(gpus) = topo["hardware"]["gpus"].as_array() {
+                            for g in gpus {
+                                println!(
+                                    "  GPU: {} ({}/{} MiB free VRAM) | Host RAM: {} MiB",
+                                    g["name"].as_str().unwrap_or("GPU"),
+                                    g["vram_free_mib"].as_u64().unwrap_or(0),
+                                    g["vram_total_mib"].as_u64().unwrap_or(0),
+                                    topo["hardware"]["ram_total_mib"].as_u64().unwrap_or(0)
+                                );
+                            }
+                        }
+                        if let Some(models) = topo["models"].as_array() {
+                            println!("  Available Peers ({}):", models.len());
+                            for m in models {
+                                let caps = m["capabilities"]
+                                    .as_array()
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(|v| v.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join(",")
+                                    })
+                                    .unwrap_or_default();
+                                println!(
+                                    "    - {:<24} [{:<10}] [{}]",
+                                    m["id"].as_str().unwrap_or("?"),
+                                    m["backend"].as_str().unwrap_or("llama"),
+                                    caps
+                                );
+                            }
+                        }
+                        if let Some(loras) = topo["loras"].as_array() {
+                            println!(
+                                "  Usable/Shared LoRAs: {} (none loaded by default)",
+                                loras.len()
+                            );
+                        }
+                    }
+                }
+                BrainCommands::Prompt { model_id } => {
+                    let mid = model_id
+                        .clone()
+                        .unwrap_or_else(|| supervisor.primary_model_id());
+                    println!("{}", supervisor.build_internal_brain_prompt(&mid));
+                }
+                BrainCommands::Inspect { peers, from } => {
+                    let caller = from
+                        .clone()
+                        .unwrap_or_else(|| supervisor.primary_model_id());
+                    println!("{}", supervisor.inspect_peers_details(&caller, &peers, None));
+                }
+                BrainCommands::Chat {
+                    prompt,
+                    model,
+                    no_brain,
+                    no_soul,
+                } => {
+                    let target = model
+                        .clone()
+                        .unwrap_or_else(|| supervisor.primary_model_id());
+                    let payload = json!({
+                        "model": target,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "stream": false,
+                        "internal_brain": !no_brain,
+                        "soul": !no_soul,
+                        "_aieco_source": "CLI brain chat",
+                    });
+                    match supervisor.openai_chat_completions(&target, payload).await? {
+                        runtime::OpenAiChatResponse::Json(body) => {
+                            let text = body
+                                .pointer("/choices/0/message/content")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("");
+                            println!("{text}");
+                            if let Some(chain) = body
+                                .get("aieco_delegation_chain")
+                                .and_then(serde_json::Value::as_array)
+                                && !chain.is_empty()
+                            {
+                                let hops: Vec<_> = chain
+                                    .iter()
+                                    .filter_map(|v| v.as_str())
+                                    .collect();
+                                eprintln!("[brain delegation_chain: {}]", hops.join(" -> "));
+                            }
+                        }
+                        runtime::OpenAiChatResponse::UpstreamError { status, body } => {
+                            anyhow::bail!("Chat error ({status}): {body}");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return Ok(());
+        }
+        Commands::Status { json } => {
+            let avail_models = supervisor.runtime_models_snapshot();
+            let models = avail_models
                 .iter()
                 .map(|model| {
                     let is_ext = model.is_external();
@@ -692,7 +990,7 @@ async fn main() -> Result<()> {
                         .as_ref()
                         .is_none_or(|id| {
                             supervisor
-                                .find_model(id)
+                                .find_runtime_model(id)
                                 .is_some_and(|encoder| supervisor.resolve_asset(&encoder.path).is_file())
                         });
                     json!({
@@ -700,6 +998,7 @@ async fn main() -> Result<()> {
                         "enabled":supervisor.is_model_enabled(model),
                         "available":supervisor.model_is_available(model),
                         "backend":model.backend.as_deref().unwrap_or("llama"),
+                        "architecture":model.architecture,
                         "provider":model.provider,
                         "remote_model":model.remote_model,
                         "capabilities":model.capabilities,
@@ -712,27 +1011,65 @@ async fn main() -> Result<()> {
                     })
                 })
                 .collect::<Vec<_>>();
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "service": "aiecosystem-brain",
-                    "primary_model": supervisor.primary_model_id(),
-                    "single_model_mode": config.single_model_mode,
-                    "runtime": supervisor.status(),
-                    "brain": config.brain,
-                    "log": config.log,
-                    "api": {
-                        "enabled": config.api.enabled,
-                        "openai_enabled": config.api.openai_enabled,
-                        "ollama_enabled": config.api.ollama_enabled,
-                        "url": format!("http://{}", config.api.http_bind),
-                        "openai_base_url": format!("http://{}/v1", config.api.http_bind),
-                        "ollama_base_url": format!("http://{}", config.api.http_bind),
-                        "token_file": config.api.token_file,
-                    },
-                    "models": models,
-                }))?
-            );
+            let lora_count = supervisor
+                .all_available_loras_json()
+                .as_array()
+                .map_or(0, Vec::len);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "service": "aiecosystem-brain",
+                        "primary_model": supervisor.primary_model_id(),
+                        "single_model_mode": config.single_model_mode,
+                        "runtime": supervisor.status(),
+                        "brain": config.brain,
+                        "log": config.log,
+                        "shared_loras_usable": lora_count,
+                        "api": {
+                            "enabled": config.api.enabled,
+                            "openai_enabled": config.api.openai_enabled,
+                            "ollama_enabled": config.api.ollama_enabled,
+                            "url": format!("http://{}", config.api.http_bind),
+                            "openai_base_url": format!("http://{}/v1", config.api.http_bind),
+                            "ollama_base_url": format!("http://{}", config.api.http_bind),
+                            "token_file": config.api.token_file,
+                        },
+                        "models": models,
+                    }))?
+                );
+            } else {
+                let ready_count = models.iter().filter(|m| m["available"] == true).count();
+                println!("AIEcosystem Status");
+                println!("  Home       : {}", home.display());
+                println!("  Primary    : {}", supervisor.primary_model_id());
+                println!(
+                    "  Brain      : enabled={} | coupled={} | soul={} | shared_loras={}",
+                    config.brain.enabled, config.brain.internal_brain, config.brain.soul, lora_count
+                );
+                if config.api.enabled {
+                    println!(
+                        "  HTTP API   : enabled (OpenAI=http://{}/v1, Ollama=http://{})",
+                        config.api.http_bind, config.api.http_bind
+                    );
+                } else {
+                    println!(
+                        "  HTTP API   : disabled (non-API Brain IPC at {}/brain.sock)",
+                        config.data_dir.display()
+                    );
+                }
+                println!(
+                    "  Logs       : enabled={} | level={}",
+                    config.log.enabled, config.log.level
+                );
+                println!("  Models     : {}/{} ready", ready_count, models.len());
+                for m in &models {
+                    let mark = if m["available"] == true { "OK" } else { "MISSING" };
+                    let id = m["id"].as_str().unwrap_or("");
+                    let bk = m["backend"].as_str().unwrap_or("llama");
+                    println!("    [{mark:<7}] {id:<26} ({bk})");
+                }
+            }
         }
         Commands::Serve { no_model_boot } => {
             if !config.brain.enabled && !config.api.enabled {
@@ -875,8 +1212,9 @@ async fn main() -> Result<()> {
             ModelSupervisor::load(home.clone(), &check_cfg, supervisor.hardware.clone())?;
             raw_cfg.primary_model = Some(model_id.clone());
             raw_cfg.save(&config_path)?;
+            notify_running_brain_reload(&home, &config_path);
             println!(
-                "Primary model set to '{}' in {}. Restart aiecosystem service if running to reload config.",
+                "Primary model set to '{}' in {}.",
                 model_id,
                 config_path.display()
             );
@@ -884,6 +1222,8 @@ async fn main() -> Result<()> {
         Commands::Minmap { .. }
         | Commands::Pull(..)
         | Commands::Hf { .. }
+        | Commands::Lora { .. }
+        | Commands::Brain { .. }
         | Commands::ImportLora { .. } => {}
     }
     Ok(())

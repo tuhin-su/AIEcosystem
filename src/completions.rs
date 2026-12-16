@@ -14,7 +14,7 @@ pub fn generate_bash_completion() -> String {
     cur="${{COMP_WORDS[COMP_CWORD]}}"
     prev="${{COMP_WORDS[COMP_CWORD-1]}}"
 
-    local subcommands="serve status ls ps debug log config enable disable external hf minmap pull download import-lora export-model import-model set-primary completions build-ocr-runtime prepare-onnx-runtime prepare-install write-service-unit"
+    local subcommands="serve status ls ps debug log brain lora hf minmap pull download import-lora export-model import-model set-primary config enable disable external completions"
     local top_flags="--home --config --hardware-update --register --help --version"
     local config_keys="{keys_joined}"
     local ext_providers="nvidia openrouter anthropic google openai groq together deepseek mistral custom"
@@ -64,6 +64,18 @@ pub fn generate_bash_completion() -> String {
             COMPREPLY=( $(compgen -W "tail level enable disable status clear" -- "$cur") )
             return 0
             ;;
+        hf)
+            COMPREPLY=( $(compgen -W "download pull minmap list set-primary" -- "$cur") )
+            return 0
+            ;;
+        lora)
+            COMPREPLY=( $(compgen -W "list import pull download" -- "$cur") )
+            return 0
+            ;;
+        brain)
+            COMPREPLY=( $(compgen -W "topology prompt mini inspect chat" -- "$cur") )
+            return 0
+            ;;
         level)
             if [[ "${{COMP_WORDS[1]}}" == "log" ]]; then
                 COMPREPLY=( $(compgen -W "1 2 3 4 5 error warn info debug trace" -- "$cur") )
@@ -105,16 +117,22 @@ pub fn generate_zsh_completion() -> String {
 _aieco() {{
     local -a subcommands
     subcommands=(
-        'serve:Run the background model engine and HTTP API server'
-        'status:Show model, brain, and API configuration'
-        'ls:Live inventory of configured models'
+        'serve:Run the background model engine (HTTP API + Brain IPC)'
+        'status:Show engine, Brain, API, and model readiness summary'
+        'ls:Live inventory of configured and imported models'
         'ps:Live view of running models and GPU/RAM usage'
         'debug:Live debug event stream'
         'log:View or configure the 5-level runtime log system'
+        'brain:Inspect hard-coupled Brain topology, mini prompt, or run local chat'
+        'lora:List usable/shared LoRAs, import local .safetensors, or pull HF LoRAs'
+        'hf:Hugging Face downloader & minimal catalog (owner/repo, primary, default)'
+        'minmap:Inspect hf_minmap.toml aliases and install status'
+        'pull:Download a model or LoRA from hf_minmap or Hugging Face'
         'config:Interactive TUI to enable/disable config flags'
         'enable:Enable a config flag or all flags'
         'disable:Disable a config flag or all flags'
         'external:Register and manage external API model providers'
+        'import-lora:Import and verify a local .safetensors LoRA'
         'export-model:Export a .xz model bundle (weights + metadata)'
         'import-model:Import a .xz model bundle'
         'set-primary:Set an enabled chat model as primary'
@@ -132,6 +150,24 @@ _aieco() {{
             local -a model_ids
             model_ids=(${{(f)"$(aieco ls --json 2>/dev/null | sed -n 's/.*"id": *"\([^"]*\)".*/\1/p')"}})
             compadd $model_ids
+            return
+            ;;
+        hf)
+            if (( CURRENT == 3 )); then
+                compadd download pull minmap list set-primary
+            fi
+            return
+            ;;
+        lora)
+            if (( CURRENT == 3 )); then
+                compadd list import pull download
+            fi
+            return
+            ;;
+        brain)
+            if (( CURRENT == 3 )); then
+                compadd topology prompt mini inspect chat
+            fi
             return
             ;;
         external)

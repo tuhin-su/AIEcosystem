@@ -130,10 +130,9 @@ pub async fn run_ls(home: &Path, config: &EngineConfig, as_json: bool) -> Result
     let supervisor = ModelSupervisor::load(home.to_path_buf(), config, hardware)?;
     let token = read_existing_token(config);
     let client = Client::new();
-    let live_ps = match token.as_deref() {
-        Some(tok) => fetch_live_ps(&client, config, tok).await.ok(),
-        None => None,
-    };
+    let live_ps = fetch_live_ps(&client, config, token.as_deref().unwrap_or(""))
+        .await
+        .ok();
 
     let active_id = live_ps
         .as_ref()
@@ -148,11 +147,11 @@ pub async fn run_ls(home: &Path, config: &EngineConfig, as_json: bool) -> Result
         .unwrap_or_else(|| supervisor.primary_model_id());
 
     let mut rows = Vec::new();
-    for m in &supervisor.manifest.models {
-        if !supervisor.is_model_enabled(m) {
+    for m in supervisor.runtime_models_snapshot() {
+        if !supervisor.is_model_enabled(&m) {
             continue;
         }
-        let avail = supervisor.model_is_available(m);
+        let avail = supervisor.model_is_available(&m);
         let is_active = active_id
             .as_deref()
             .is_some_and(|a| a == m.id || a.starts_with(&format!("{} ", m.id)));
@@ -200,7 +199,11 @@ pub async fn run_ls(home: &Path, config: &EngineConfig, as_json: bool) -> Result
     }
 
     let daemon_tag = if live_ps.is_some() {
-        format!("{GREEN}● live{RESET} ({})", config.api.http_bind)
+        if config.api.enabled {
+            format!("{GREEN}● live{RESET} ({})", config.api.http_bind)
+        } else {
+            format!("{GREEN}● live{RESET} (brain.sock headless)")
+        }
     } else {
         format!("{DIM}○ daemon offline (manifest view){RESET}")
     };
