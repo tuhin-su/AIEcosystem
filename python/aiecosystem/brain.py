@@ -4,8 +4,18 @@ from __future__ import annotations
 
 import base64
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterable, Iterator, Sequence
 
+from .catalog import (
+    CapabilityName,
+    LiveCatalog,
+    LoraName,
+    MinmapName,
+    ModelName,
+    SchedulerName,
+    TaskTypeName,
+    discover_catalog,
+)
 from .components import BrainConfigManager, LogManager, ModelRegistry, SoulManager
 from .models import (
     ChatModel,
@@ -27,9 +37,11 @@ from .types import (
     ImageResult,
     SegmentResult,
     UpscaleResult,
+    build_hf_pull_payload,
     encode_image_input,
     image_to_data_url,
     normalize_image_list,
+    normalize_lora_list,
 )
 from .unix_transport import UnixBrainTransport
 
@@ -185,13 +197,85 @@ class Brain:
     def topology(self) -> dict[str, Any]:
         return self.transport.request("topology")["topology"]
 
+    def loras(
+        self,
+        model_id: ModelName | None = None,
+        *,
+        compatible_only: bool = True,
+    ) -> list[dict[str, Any]]:
+        """List usable optional LoRA adapters (filtered to compatible/shared LoRAs for `model_id`)."""
+        items = list(self.transport.request("loras").get("loras") or [])
+        if compatible_only:
+            items = [row for row in items if row.get("usable", True)]
+        if model_id:
+            return [
+                row
+                for row in items
+                if row.get("model") == model_id
+                or model_id in (row.get("compatible_models") or [])
+            ]
+        return items
+
+    def catalog(self) -> LiveCatalog:
+        """Return live autocomplete namespace merging built-in and imported/pulled IDs."""
+        return discover_catalog(self.transport.home, self.transport.config_path)
+
+    def suggest(
+        self,
+        kind: str = "all",
+        prefix: str = "",
+        *,
+        model: ModelName | None = None,
+    ) -> dict[str, list[str]]:
+        """Return typed/string suggestions (when `model` is set, shows only usable compatible LoRAs)."""
+        return self.catalog().suggest(kind, prefix, model=model)
+
+    def minmap(self) -> dict[str, Any]:
+        """Inspect `models/hf_minmap.toml` entries and local install/registration status."""
+        return self.transport.request("minmap")["minmap"]
+
+    def pull(
+        self,
+        target: MinmapName,
+        *,
+        file: str | None = None,
+        id: str | None = None,
+        kind: str | None = None,
+        quant: str | None = None,
+        purpose: str | None = None,
+        capabilities: list[CapabilityName] | None = None,
+        ctx: int | None = None,
+        gpu_layers: int | None = None,
+        primary: bool = False,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Download and live-register any `hf_minmap.toml` alias or Hugging Face repo (`owner/repo`)."""
+        payload = build_hf_pull_payload(
+            target,
+            file=file,
+            id=id,
+            kind=kind,
+            quant=quant,
+            purpose=purpose,
+            capabilities=capabilities,
+            ctx=ctx,
+            gpu_layers=gpu_layers,
+            primary=primary,
+            force=force,
+        )
+        return self.transport.request("pull", payload)["result"]
+
+    def download(self, target: MinmapName, **kwargs: Any) -> dict[str, Any]:
+        """Alias for `Brain.pull(...)`."""
+        return self.pull(target, **kwargs)
+
     def reload_config(self) -> dict[str, Any]:
         return self.transport.request("reload")["brain"]
 
     def debug_stream(self) -> Iterator[DebugEvent]:
         return self.transport.stream_events("debug_stream")
 
-    def model(self, model_id: str, **default_params: Any) -> ModelHandle:
+    def model(self, model_id: ModelName, **default_params: Any) -> ModelHandle:
         info = self.models.get(model_id)
         caps = set(info.capabilities) if info else set()
         if "embeddings" in caps:
@@ -208,14 +292,14 @@ class Brain:
             return ChatModel(self, model_id, **default_params)
         return ModelHandle(self, model_id, **default_params)
 
-    def use(self, model_ids: Iterable[str] | None = None) -> ModelSet:
+    def use(self, model_ids: Iterable[ModelName] | None = None) -> ModelSet:
         return ModelSet(self, model_ids)
 
     def chat(
         self,
         prompt_or_messages: str | list[dict[str, Any]],
         *,
-        model: str | None = None,
+        model: ModelName | None = None,
         system: str | None = None,
         images: list[ImageInput] | None = None,
         temperature: float | None = None,
@@ -283,7 +367,7 @@ class Brain:
         self,
         prompt_or_messages: str | list[dict[str, Any]],
         *,
-        model: str | None = None,
+        model: ModelName | None = None,
         **params: Any,
     ) -> Iterator[str]:
         """Streams assistant token chunks directly over Brain Unix IPC (zero HTTP/API)."""
@@ -304,7 +388,7 @@ class Brain:
         image: ImageInput | list[ImageInput] | tuple[ImageInput, ...],
         prompt: str | None = "Extract all text accurately as markdown.",
         *,
-        model: str | None = None,
+        model: ModelName | None = None,
         **params: Any,
     ) -> ChatResult:
         pages = normalize_image_list(image)
@@ -320,8 +404,8 @@ class Brain:
         inputs: str | list[str],
         *,
         dimensions: int | None = None,
-        task_type: str | None = None,
-        model: str | None = None,
+        task_type: TaskTypeName | None = None,
+        model: ModelName | None = None,
     ) -> EmbeddingResult:
         items = [inputs] if isinstance(inputs, str) else list(inputs)
         req: dict[str, Any] = {"inputs": items}
@@ -353,7 +437,7 @@ class Brain:
         cfg_scale: float | None = None,
         guidance: float | None = None,
         sampling_method: str | None = None,
-        scheduler: str | None = None,
+        scheduler: SchedulerName | None = None,
         vae_tiling: bool | None = None,
         seed: int | None = None,
         negative_prompt: str | None = None,
@@ -361,7 +445,8 @@ class Brain:
         control_image: ImageInput | None = None,
         control_strength: float | None = None,
         control_type: str | None = None,
-        model: str | None = None,
+        loras: LoraName | Sequence[LoraName | tuple[LoraName, float]] | dict[LoraName, float] | None = None,
+        model: ModelName | None = None,
     ) -> ImageResult:
         req: dict[str, Any] = {
             "prompt": prompt,
@@ -401,6 +486,9 @@ class Brain:
             req["control_strength"] = float(control_strength)
         if control_type is not None:
             req["control_type"] = control_type
+        norm_loras = normalize_lora_list(loras)
+        if norm_loras:
+            req["loras"] = norm_loras
         if model:
             req["model"] = model
         resp = self.transport.request("generate_image", req)
@@ -435,7 +523,7 @@ class Brain:
         target_8k: bool = False,
         repeats: int = 1,
         tile_size: int = 256,
-        model: str | None = None,
+        model: ModelName | None = None,
     ) -> UpscaleResult:
         _mime, b64 = encode_image_input(image)
         req: dict[str, Any] = {

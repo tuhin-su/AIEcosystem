@@ -92,6 +92,8 @@ Brain(
 | `ps` | `ps() -> dict` | `dict` | Returns active loaded models, hardware slots (GPU/RAM/CPU), and runtime status. |
 | `topology` | `topology() -> dict` | `dict` | Returns the coupled model topology, registered models, and capability routing map. |
 | `reload_config` | `reload_config() -> dict` | `dict` | Instructs the running brain daemon to hot-reload `config.toml`. |
+| `catalog` | `catalog() -> LiveCatalog` | `LiveCatalog` | Returns attribute-completable namespaces (`.models`, `.loras`, `.minmap`, `.capabilities`, `.providers`, `.log_levels`, `.task_types`, `.schedulers`, `.soul_kinds`) merging built-in enums (`Models`, `LoRAs`, `Minmap`, `Capabilities`, `Providers`, `LogLevels`, `TaskTypes`, `Schedulers`, `SoulKinds`) with any imported/pulled models or LoRAs. |
+| `suggest` | `suggest(kind="all", prefix="")` | `dict[str, list[str]]` | Filters static + runtime-imported suggestions by category and prefix. |
 | `debug_stream` | `debug_stream() -> Iterator[DebugEvent]` | `Iterator[DebugEvent]` | Streams live internal brain events (hops, hardware placement, delegation traces). |
 
 #### Handle Factory Methods
@@ -108,10 +110,12 @@ Brain(
 | `chat` | `chat(prompt_or_messages, *, model=None, system=None, images=None, temperature=None, max_tokens=None, top_p=None, top_k=None, min_p=None, repeat_penalty=None, repeat_last_n=None, presence_penalty=None, frequency_penalty=None, stop=None, seed=None, response_format=None, disable_thinking=None, concise=None, internal_brain=None, allowed_models=None, max_hops=None, **extra_params)` | `ChatResult` | Accepts either a raw prompt `str` or an OpenAI-style `list[dict]` message array. |
 | `ocr` | `ocr(image, prompt="Extract all text accurately as markdown.", *, model="unlimited_ocr_2", **params)` | `ChatResult` | Runs vision/OCR extraction on a file path, bytes, or image reference. |
 | `embed` | `embed(inputs: str | list[str], *, model=None)` | `EmbeddingResult` | Computes dense vector embeddings for one or multiple strings. |
-| `generate_image` | `generate_image(prompt: str, *, width=512, height=512, enhance_prompt=None, ref_images=None, init_image=None, strength=None, model=None)` | `ImageResult` | Generates an image (or edits using `ref_images` / `init_image`) via `flux1_kontext`. |
+| `generate_image` | `generate_image(prompt: str, *, width=512, height=512, enhance_prompt=None, ref_images=None, init_image=None, strength=None, loras=None, model=None)` | `ImageResult` | Generates an image (or edits using `ref_images` / `init_image` and optional on-demand `loras`) via `qwen_image_edit`. |
 | `upscale` | `upscale(image, *, target_8k=False, repeats=1, tile_size=256, model=None)` | `UpscaleResult` | Upscales an image via the super-resolution backend. |
 | `segment` | `segment(image, *, point=None, model=None)` | `dict` | Runs ONNX segmentation (optional `(x, y)` prompt point). |
 | `features` | `features(image, *, model=None)` | `dict` | Extracts ONNX visual feature tensors/metadata. |
+| `minmap` | `minmap()` | `dict` | Lists curated `models/hf_minmap.toml` Hugging Face aliases and local install/registration state (available on both `Brain` and `APIClient`). |
+| `pull` / `download` | `pull(target, *, file=None, id=None, kind=None, quant=None, purpose=None, capabilities=None, ctx=None, gpu_layers=None, primary=False, force=False)` | `dict` | Downloads any `hf_minmap.toml` alias or arbitrary Hugging Face `owner/repo` at runtime, registers it in `config.json`, and reloads the live Brain topology immediately. |
 
 ---
 
@@ -253,8 +257,11 @@ with Brain(auto_start=True) as brain:
         enhance_prompt=True,
     )
 
-    # Reference-guided image-to-image editing (no .save() needed):
+    # Reference-guided image-to-image editing (no .save() needed, ZERO LoRAs loaded by default):
     edited = gen.edit(image, "Keep the same skyline, change it to rainy midnight with purple neon")
+    # Inspect available LoRAs and load specific LoRA(s) strictly on demand:
+    # print([row["name"] for row in gen.loras()])
+    # fast_skin = gen.edit("lady.jpg", "Natural portrait", loras=["qwen-edit-skin:1.0", "Qwen-Image-Edit-2511-Lightning-8steps-V1.0-bf16:1.0"])
     # Or masked inpainting:
     # inpainted = gen.inpaint(image, "mask.png", "Add a glowing holographic billboard", strength=0.85)
 
@@ -318,7 +325,7 @@ client = APIClient(base_url="http://127.0.0.1:7878")
 chat = ChatModel(backend=client, model_id="qwen3_vl_4b_primary")
 print(chat.ask("Hello over HTTP!").text)
 
-gen = ImageGenModel(backend=client, model_id="flux1_kontext")
+gen = ImageGenModel(backend=client, model_id="qwen_image_edit")
 gen.generate("Minimalist isometric mountain cabin at dawn").save("cabin.png")
 ```
 
@@ -338,7 +345,7 @@ Created via `brain.use(model_ids=None)` to treat multiple models as a composable
 from aiecosystem import Brain
 
 with Brain(auto_start=True) as brain:
-    pool = brain.use(["qwen3_vl_4b_primary", "qwen3_vl_8b_thinking", "flux1_kontext"])
+    pool = brain.use(["qwen3_vl_4b_primary", "qwen3_vl_8b_thinking", "qwen_image_edit"])
 
     # Broadcast to all chat models in the set
     all_replies = pool.ask_all("Give one tip for optimizing CUDA VRAM.", max_tokens=128)
@@ -348,7 +355,7 @@ with Brain(auto_start=True) as brain:
     # Sequential multi-model pipeline (passes ChatResult.text and ImageResult/UpscaleResult automatically)
     results = pool.pipeline([
         {"model": "qwen3_vl_4b_primary", "prompt": "Write a 1-sentence image prompt for a cyberpunk alley."},
-        {"model": "flux1_kontext", "prompt": "{prev}", "width": 512, "height": 512},
+        {"model": "qwen_image_edit", "prompt": "{prev}", "width": 512, "height": 512},
         {"model": "qwen3_vl_4b_primary", "prompt": "Describe the generated alley."},
     ])
     print(results[-1].text)
@@ -574,7 +581,7 @@ with Brain(auto_start=True) as brain:
     brain.logs.clear()
 ```
 
-> **Minimal NVMe Writes (RAM-First Media Storage):** By default, `storage.save_media_to_disk` is `false` in `config/config.json`. Generated images (`flux1_kontext`), upscales (`ultrasharp_upscale`), and segmentation masks stay in RAM / `/dev/shm` tmpfs (`output_path=None`, bytes delivered over Unix IPC) and are never written to `data/generated/` or `data/upscaled/` unless you explicitly call `.save(dest)` or run `brain.config.enable("storage.save_media_to_disk", reload_live=True)` (`aieco enable storage.save_media_to_disk`).
+> **Minimal NVMe Writes (RAM-First Media Storage):** By default, `storage.save_media_to_disk` is `false` in `config/config.json`. Generated images (`qwen_image_edit`), upscales (`ultrasharp_upscale`), and segmentation masks stay in RAM / `/dev/shm` tmpfs (`output_path=None`, bytes delivered over Unix IPC) and are never written to `data/generated/` or `data/upscaled/` unless you explicitly call `.save(dest)` or run `brain.config.enable("storage.save_media_to_disk", reload_live=True)` (`aieco enable storage.save_media_to_disk`).
 
 ### Recipe H: Use `FullBrain` as Your Non-API Hermes Agent Provider
 

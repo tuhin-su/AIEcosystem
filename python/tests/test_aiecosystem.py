@@ -65,8 +65,9 @@ path = "models/primary.gguf"
 capabilities = ["visual_features"]
 
 [[models]]
-id = "flux1_kontext"
+id = "qwen_image_edit"
 backend = "stable_diffusion"
+architecture = "qwen_image_edit"
 path = "models/primary.gguf"
 capabilities = ["image_generation", "nsfw"]
 
@@ -107,8 +108,8 @@ class _UnixMockServer:
         self.log_level = "info"
         self.log_lines = [
             "2026-12-15 16:10:01.102 [INFO ] flow       | REQ#0001 request -> primary_chat",
-            "2026-12-15 16:10:02.310 [INFO ] route      | REQ#0001 primary_chat -> flux1_kontext (pass: prompt)",
-            "2026-12-15 16:10:04.115 [INFO ] flow       | REQ#0001 DONE request -> primary_chat -> flux1_kontext -> response (3.01s)",
+            "2026-12-15 16:10:02.310 [INFO ] route      | REQ#0001 primary_chat -> qwen_image_edit (pass: prompt)",
+            "2026-12-15 16:10:04.115 [INFO ] flow       | REQ#0001 DONE request -> primary_chat -> qwen_image_edit -> response (3.01s)",
         ]
         self._stop = False
         self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -142,8 +143,64 @@ class _UnixMockServer:
                     resp = {"ok": True, "ps": {"primary_model": "primary_chat"}}
                 elif action == "topology":
                     resp = {"ok": True, "topology": {"coupled_brain": True}}
+                elif action == "loras":
+                    resp = {
+                        "ok": True,
+                        "loras": [
+                            {
+                                "name": "qwen-edit-skin",
+                                "model": "qwen_image_edit",
+                                "compatible_models": ["qwen_image_edit", "qwen_image_edit_alt"],
+                                "compatible_architectures": ["qwen_image_edit", "qwen_image"],
+                                "shared": True,
+                                "usable": True,
+                                "size_mib": 281.0,
+                                "default_loaded": False,
+                            },
+                            {
+                                "name": "Qwen-Image-Edit-2511-Lightning-8steps-V1.0-bf16",
+                                "model": "qwen_image_edit",
+                                "compatible_models": ["qwen_image_edit"],
+                                "compatible_architectures": ["qwen_image_edit", "qwen_image"],
+                                "shared": True,
+                                "usable": True,
+                                "size_mib": 810.0,
+                                "default_loaded": False,
+                            },
+                        ],
+                    }
                 elif action == "reload":
                     resp = {"ok": True, "brain": {"enabled": True}}
+                elif action == "minmap":
+                    resp = {
+                        "ok": True,
+                        "minmap": {
+                            "minmap_path": str(self.sock_path.parent.parent / "models/hf_minmap.toml"),
+                            "count": 2,
+                            "installed_count": 1,
+                            "entries": [
+                                {"id": "qwen3_0_6b", "kind": "model", "hf_repo": "unsloth/Qwen3-0.6B-GGUF", "installed": False},
+                                {"id": "qwen-edit-skin", "kind": "lora", "hf_repo": "tlennon-ie/qwen-edit-skin", "installed": True},
+                            ],
+                        },
+                    }
+                elif action in ("pull", "download"):
+                    target = req.get("target")
+                    resp = {
+                        "ok": True,
+                        "result": {
+                            "id": req.get("id") or str(target).split("/")[-1],
+                            "kind": req.get("kind") or "model",
+                            "hf_repo": target,
+                            "file": req.get("file") or "model-Q4_K_M.gguf",
+                            "local_path": "models/imported/mock/model-Q4_K_M.gguf",
+                            "size_bytes": 1024,
+                            "size_mib": 0.001,
+                            "already_present": False,
+                            "registered_in_config": True,
+                            "capabilities": req.get("capabilities") or ["chat"],
+                        },
+                    }
                 elif action == "soul_get":
                     resp = {
                         "ok": True,
@@ -301,7 +358,7 @@ class _UnixMockServer:
                             "b64_json": base64.b64encode(payload_bytes).decode("ascii"),
                             "stored_in": "ram",
                             "persisted_to_disk": False,
-                            "model_chain": [req.get("model", "flux1_kontext")],
+                            "model_chain": [req.get("model", "qwen_image_edit")],
                         }
                     else:
                         out_file = self.sock_path.parent / "generated.png"
@@ -309,7 +366,7 @@ class _UnixMockServer:
                         resp = {
                             "ok": True,
                             "output_path": str(out_file),
-                            "model_chain": [req.get("model", "flux1_kontext")],
+                            "model_chain": [req.get("model", "qwen_image_edit")],
                         }
                 elif action == "upscale":
                     payload_bytes = b"UP_PNG_BYTES:" + req.get("image", "").encode("ascii")
@@ -468,7 +525,17 @@ class TestPythonSdk(unittest.TestCase):
 
             def do_GET(self) -> None:
                 seen_auth.append(self.headers.get("Authorization"))
-                body = json.dumps({"primary_model": "primary_chat"}).encode("utf-8")
+                if self.path == "/v1/models/minmap":
+                    body = json.dumps(
+                        {
+                            "minmap_path": "models/hf_minmap.toml",
+                            "count": 1,
+                            "installed_count": 0,
+                            "entries": [{"id": "qwen3_0_6b", "kind": "model", "installed": False}],
+                        }
+                    ).encode("utf-8")
+                else:
+                    body = json.dumps({"primary_model": "primary_chat"}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -496,6 +563,21 @@ class TestPythonSdk(unittest.TestCase):
                             "choices": [{"message": {"content": "api_ok"}, "finish_reason": "stop"}],
                         }
                     ).encode("utf-8")
+                elif self.path in ("/v1/models/pull", "/v1/models/download"):
+                    body = json.dumps(
+                        {
+                            "ok": True,
+                            "result": {
+                                "id": req.get("id") or "qwen3_0_6b",
+                                "kind": req.get("kind") or "model",
+                                "hf_repo": req.get("target"),
+                                "file": req.get("file") or "Qwen3-0.6B-Q4_K_M.gguf",
+                                "already_present": False,
+                                "registered_in_config": True,
+                                "capabilities": req.get("capabilities") or ["chat"],
+                            },
+                        }
+                    ).encode("utf-8")
                 elif self.path == "/v1/config/reload":
                     body = json.dumps({"reloaded": True}).encode("utf-8")
                 else:
@@ -515,6 +597,11 @@ class TestPythonSdk(unittest.TestCase):
                 port = httpd.server_address[1]
                 client = APIClient(base_url=f"http://127.0.0.1:{port}", token="tok123", home=home)
                 self.assertEqual(client.ps()["primary_model"], "primary_chat")
+                mm = client.minmap()
+                self.assertEqual(mm["entries"][0]["id"], "qwen3_0_6b")
+                pulled = client.pull("unsloth/Qwen3-0.6B-GGUF", quant="Q4_K_M")
+                self.assertEqual(pulled["hf_repo"], "unsloth/Qwen3-0.6B-GGUF")
+                self.assertEqual(client.download("qwen3_0_6b")["id"], "qwen3_0_6b")
                 res = client.chat("hi", model="primary_chat", temperature=0.3)
                 self.assertEqual(res.text, "api_ok")
                 self.assertEqual(res.delegation_chain, ["nomic_embed"])
@@ -592,12 +679,12 @@ class TestPythonSdk(unittest.TestCase):
             srv = _UnixMockServer(sock_path)
             try:
                 brain = Brain(home=home)
-                image = ImageGenModel(brain, "flux1_kontext").generate("neon city")
+                image = ImageGenModel(brain, "qwen_image_edit").generate("neon city")
                 self.assertIsInstance(image, ImageResult)
                 self.assertEqual(bytes(image), b"GEN_PNG_BYTES")
 
                 # Simulate an in-memory-only ImageResult (no file on disk at all)
-                mem_only = ImageResult(model="flux1_kontext", bytes_data=b"MEM_ONLY_PNG")
+                mem_only = ImageResult(model="qwen_image_edit", bytes_data=b"MEM_ONLY_PNG")
 
                 upscaled = UpscaleModel(brain).upscale(mem_only)
                 self.assertIsInstance(upscaled, UpscaleResult)
@@ -617,9 +704,9 @@ class TestPythonSdk(unittest.TestCase):
                 self.assertEqual(feat_res["image_b64"], expected_b64)
 
                 # ModelSet.pipeline passes ImageResult / UpscaleResult directly across steps
-                pool = brain.use(["flux1_kontext", "ultrasharp_upscale", "unlimited_ocr_2", "primary_chat"])
+                pool = brain.use(["qwen_image_edit", "ultrasharp_upscale", "unlimited_ocr_2", "primary_chat"])
                 pipe = pool.pipeline([
-                    {"model": "flux1_kontext", "prompt": "cyberpunk skyline"},
+                    {"model": "qwen_image_edit", "prompt": "cyberpunk skyline"},
                     {"model": "ultrasharp_upscale"},
                     {"model": "unlimited_ocr_2", "prompt": "Read signs"},
                     {"model": "primary_chat", "prompt": "Summarize: {prev}"},
@@ -630,7 +717,7 @@ class TestPythonSdk(unittest.TestCase):
                 self.assertIn("[unlimited_ocr_2] Read signs [image]", pipe[3].text)
 
                 # ImageGenModel.edit / ref_images passes ImageResult directly for ref image2image
-                gen_model = ImageGenModel(brain, "flux1_kontext")
+                gen_model = ImageGenModel(brain, "qwen_image_edit")
                 edited = gen_model.edit(mem_only, "make it rainy midnight neon")
                 self.assertEqual(bytes(edited), f"EDITED:1:{expected_b64}".encode("ascii"))
 
@@ -645,14 +732,14 @@ class TestPythonSdk(unittest.TestCase):
 
                 # Pipeline chaining ImageResult -> ImageGenModel (ref_images=[prev])
                 pipe_edit = pool.pipeline([
-                    {"model": "flux1_kontext", "prompt": "daylight city"},
-                    {"model": "flux1_kontext", "prompt": "turn into rainy night"},
+                    {"model": "qwen_image_edit", "prompt": "daylight city"},
+                    {"model": "qwen_image_edit", "prompt": "turn into rainy night"},
                 ])
                 self.assertTrue(bytes(pipe_edit[1]).startswith(b"EDITED:1:"))
 
                 # Pipeline feeding an ImageResult directly into a vision chat model
                 pipe_vision = pool.pipeline([
-                    {"model": "flux1_kontext", "prompt": "mountain"},
+                    {"model": "qwen_image_edit", "prompt": "mountain"},
                     {"model": "primary_chat", "prompt": "What is in this picture?"},
                 ])
                 self.assertEqual(pipe_vision[1].text, "[primary_chat] What is in this picture? [image]")
@@ -674,7 +761,7 @@ class TestPythonSdk(unittest.TestCase):
                     refs = req.get("ref_images") or []
                     out_bytes = b"HTTP_GEN_PNG" if not refs else f"HTTP_EDITED:{refs[0]['data']}".encode("ascii")
                     body = json.dumps({
-                        "model": "flux1_kontext",
+                        "model": "qwen_image_edit",
                         "data": [{"b64_json": base64.b64encode(out_bytes).decode("ascii")}],
                     }).encode("utf-8")
                 elif self.path == "/v1/images/upscale":
@@ -706,9 +793,9 @@ class TestPythonSdk(unittest.TestCase):
             try:
                 port = httpd.server_address[1]
                 client = APIClient(base_url=f"http://127.0.0.1:{port}", token="tok", home=home)
-                img = ImageGenModel(client, "flux1_kontext").generate("city")
+                img = ImageGenModel(client, "qwen_image_edit").generate("city")
                 self.assertIsNone(img.output_path)
-                edited_http = ImageGenModel(client, "flux1_kontext").edit(img, "turn into rainy night")
+                edited_http = ImageGenModel(client, "qwen_image_edit").edit(img, "turn into rainy night")
                 expected_http_b64 = base64.b64encode(b"HTTP_GEN_PNG").decode("ascii")
                 self.assertEqual(bytes(edited_http), f"HTTP_EDITED:{expected_http_b64}".encode("ascii"))
                 up = UpscaleModel(client).upscale(img)
@@ -768,8 +855,11 @@ class TestPythonSdk(unittest.TestCase):
                 emb_m.embed_documents(["doc one", "doc two"], dimensions=128)
                 self.assertEqual(srv.requests[-1]["task_type"], "search_document")
 
-                # 4. FLUX.1-Kontext-dev: full sampling controls + inpaint
-                gen = ImageGenModel(brain, "flux1_kontext")
+                # 4. Image generation: default loads zero LoRAs, on-demand loras=[...] loads specified adapters
+                gen = ImageGenModel(brain, "qwen_image_edit")
+                avail_loras = gen.loras()
+                self.assertEqual([row["name"] for row in avail_loras][:1], ["qwen-edit-skin"])
+                self.assertFalse(avail_loras[0]["default_loaded"])
                 img = gen.generate(
                     "neon bridge",
                     steps=24,
@@ -786,6 +876,18 @@ class TestPythonSdk(unittest.TestCase):
                 self.assertEqual(gen_req["sampling_method"], "dpm++2m")
                 self.assertEqual(gen_req["seed"], 777)
                 self.assertEqual(gen_req["negative_prompt"], "blurry")
+                self.assertNotIn("loras", gen_req)
+
+                edited_lora = gen.edit(
+                    img,
+                    "enhance skin realism",
+                    loras={"qwen-edit-skin": 1.0, "Qwen-Image-Edit-2511-Lightning-8steps-V1.0-bf16": 1.0},
+                )
+                self.assertIsInstance(edited_lora, ImageResult)
+                self.assertEqual(
+                    srv.requests[-1]["loras"],
+                    ["qwen-edit-skin:1.0", "Qwen-Image-Edit-2511-Lightning-8steps-V1.0-bf16:1.0"],
+                )
 
                 inpainted = gen.inpaint(img, b"mask_png", "replace sky", strength=0.85)
                 self.assertIn("mask_image", srv.requests[-1])
@@ -819,11 +921,11 @@ class TestPythonSdk(unittest.TestCase):
 
                 # 6. Omitted or empty model_id auto-selects the default model per capability
                 default_gen = ImageGenModel(brain)
-                self.assertEqual(default_gen.model_id, "flux1_kontext")
+                self.assertEqual(default_gen.model_id, "qwen_image_edit")
                 self.assertEqual(bytes(default_gen.generate("default gen")), b"GEN_PNG_BYTES")
 
                 empty_gen = ImageGenModel(brain, model_id="")
-                self.assertEqual(empty_gen.model_id, "flux1_kontext")
+                self.assertEqual(empty_gen.model_id, "qwen_image_edit")
                 self.assertEqual(bytes(empty_gen.generate("empty gen")), b"GEN_PNG_BYTES")
 
                 self.assertEqual(OcrModel(brain).model_id, "unlimited_ocr_2")
@@ -964,7 +1066,7 @@ class TestPythonSdk(unittest.TestCase):
                 self.assertTrue(snap.enabled)
                 self.assertTrue(snap.loaded)
                 self.assertEqual(snap.level_num, 3)
-                self.assertTrue(any("primary_chat -> flux1_kontext" in l for l in brain.logs.tail()))
+                self.assertTrue(any("primary_chat -> qwen_image_edit" in l for l in brain.logs.tail()))
 
                 lvl5 = brain.logs.set_level(5)
                 self.assertEqual(lvl5.level, "trace")
@@ -1143,13 +1245,13 @@ class TestPythonSdk(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             _make_fake_home(home)
-            # Add companion t5xxl_encoder + unlimited_ocr_2 to manifest for full-ecosystem coverage check.
+            # Add companion qwen25_vl_7b_encoder + unlimited_ocr_2 to manifest for full-ecosystem coverage check.
             manifest_path = home / "models/manifest.toml"
             manifest_path.write_text(
                 manifest_path.read_text(encoding="utf-8")
                 + """
 [[models]]
-id = "t5xxl_encoder"
+id = "qwen25_vl_7b_encoder"
 backend = "stable_diffusion"
 path = "models/t5xxl.safetensors"
 capabilities = ["text_encoder"]
@@ -1175,7 +1277,7 @@ capabilities = ["ocr", "vision"]
 
                 # Companion text_encoder gives an explicit actionable error if run directly
                 with self.assertRaises(AIEcosystemError):
-                    brain.model("t5xxl_encoder").run("test")
+                    brain.model("qwen25_vl_7b_encoder").run("test")
 
                 # Dedicated IPC 'ocr' action + Brain.ocr() chat route + Embedding cosine matrix
                 img = brain.generate_image("ram_only portrait", scheduler="karras", vae_tiling=True)
@@ -1191,24 +1293,140 @@ capabilities = ["ocr", "vision"]
                 seg = brain.segment(img, point=(0.5, 0.5), flow_threshold=0.4)
                 mask_img = seg.mask_image()
                 self.assertGreater(len(mask_img.to_bytes()), 0)
-                inpainted = ImageGenModel(backend=brain, model_id="flux1_kontext").inpaint(img, seg, "replace background")
+                inpainted = ImageGenModel(backend=brain, model_id="qwen_image_edit").inpaint(img, seg, "replace background")
                 self.assertEqual(inpainted.to_bytes(), b"GEN_PNG_BYTES")
-                ctrl = ImageGenModel(backend=brain, model_id="flux1_kontext").control(seg, "edge guided", control_type="canny")
+                ctrl = ImageGenModel(backend=brain, model_id="qwen_image_edit").control(seg, "edge guided", control_type="canny")
                 self.assertEqual(ctrl.to_bytes(), b"GEN_PNG_BYTES")
 
                 # Full ModelSet multi-model pipeline: ImageGen -> Segment -> Inpaint(RAM mask + init)
-                mset = brain.use(["flux1_kontext", "cpsam_segmentation"])
+                mset = brain.use(["qwen_image_edit", "cpsam_segmentation"])
                 chain_out = mset.pipeline(
                     [
-                        {"model": "flux1_kontext", "prompt": "ram_only base scene"},
+                        {"model": "qwen_image_edit", "prompt": "ram_only base scene"},
                         {"model": "cpsam_segmentation"},
-                        {"model": "flux1_kontext", "prompt": "ram_only filled region"},
+                        {"model": "qwen_image_edit", "prompt": "ram_only filled region"},
                     ]
                 )
                 self.assertEqual(len(chain_out), 3)
                 self.assertTrue(any("mask_image" in r and "init_image" in r for r in srv.requests if r.get("action") == "generate_image"))
+
+                # Minimal HF map + runtime pull/download on Brain IPC + HF owner/repo LoRA forwarding
+                mm = brain.minmap()
+                self.assertEqual(mm["count"], 2)
+                pulled_alias = brain.pull("qwen3_0_6b")
+                self.assertEqual(pulled_alias["id"], "qwen3_0_6b")
+                pulled_custom = brain.download("owner/custom-gguf", id="custom_gguf", quant="Q4_K_M")
+                self.assertEqual(pulled_custom["id"], "custom_gguf")
+                hf_lora_gen = ImageGenModel(backend=brain, model_id="qwen_image_edit").edit(
+                    img,
+                    "subtle lighting boost",
+                    loras=["tlennon-ie/qwen-edit-skin:0.8"],
+                )
+                self.assertTrue(hf_lora_gen.to_bytes().startswith(b"EDITED:1:"))
+                self.assertEqual(srv.requests[-1]["loras"], ["tlennon-ie/qwen-edit-skin:0.8"])
             finally:
                 srv.close()
+
+    def test_typed_catalog_and_dynamic_suggestions(self) -> None:
+        from aiecosystem import (
+            APIClient,
+            Brain,
+            Capabilities,
+            LogLevels,
+            LoRAs,
+            Minmap,
+            Models,
+            Providers,
+            Schedulers,
+            SoulKinds,
+            TaskTypes,
+            discover_catalog,
+        )
+
+        # Static StrEnum autocomplete constants equal raw strings and pass JSON serialization
+        self.assertEqual(Models.QWEN3_VL_4B_PRIMARY, "qwen3_vl_4b_primary")
+        self.assertEqual(str(Models.QWEN_IMAGE_EDIT), "qwen_image_edit")
+        self.assertTrue(isinstance(Models.QWEN3_VL_4B_PRIMARY, str))
+        self.assertEqual(LoRAs.QWEN_EDIT_SKIN.with_weight(0.8), "qwen-edit-skin:0.8")
+        self.assertEqual(Minmap.QWEN3_0_6B, "qwen3_0_6b")
+        self.assertEqual(Capabilities.IMAGE_GENERATION, "image_generation")
+        self.assertEqual(Providers.NVIDIA, "nvidia")
+        self.assertEqual(LogLevels.DEBUG, "debug")
+        self.assertEqual(TaskTypes.SEARCH_QUERY, "search_query")
+        self.assertEqual(Schedulers.KARRAS, "karras")
+        self.assertEqual(SoulKinds.PREFERENCE, "preference")
+        self.assertIn("qwen-edit-skin", LoRAs.suggest("skin"))
+
+        # Dynamic live catalog merges built-in constants + newly imported models/LoRAs/providers
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _make_fake_home(home)
+            lora_dir = home / "models/utils/image_gen/loras"
+            lora_dir.mkdir(parents=True, exist_ok=True)
+            (lora_dir / "custom_imported_lora.safetensors").write_bytes(b"LORA")
+            custom_gguf = home / "models/custom_pull.gguf"
+            custom_gguf.write_bytes(b"GGUF")
+            cfg = json.loads((home / "config/config.json").read_text(encoding="utf-8"))
+            cfg["models"] = {
+                "my_pulled_model": {
+                    "enabled": True,
+                    "backend": "llama",
+                    "path": "models/custom_pull.gguf",
+                    "capabilities": ["chat", "custom_cap"],
+                    "lora_dir": "models/utils/image_gen/loras",
+                }
+            }
+            cfg["external_providers"] = {"my_custom_hub": {"kind": "custom_openai"}}
+            (home / "config/config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+            cat = discover_catalog(home)
+            self.assertEqual(cat.models.MY_PULLED_MODEL, "my_pulled_model")
+            self.assertIn("MY_PULLED_MODEL", dir(cat.models))
+            self.assertIn("custom_imported_lora", cat.loras)
+            self.assertEqual(cat.loras.CUSTOM_IMPORTED_LORA, "custom_imported_lora")
+            self.assertIn("custom_cap", cat.capabilities)
+            self.assertIn("my_custom_hub", cat.providers)
+            self.assertEqual(cat.suggest("models", "my_pulled"), {"models": ["my_pulled_model"]})
+
+            brain = Brain(home=home)
+            self.assertIn("my_pulled_model", brain.models.suggest("my_pulled"))
+            self.assertIn("custom_imported_lora", brain.suggest("loras", "custom")["loras"])
+            client = APIClient(home=home, token="tok")
+            self.assertIn("my_pulled_model", client.suggest("models", "my_pulled")["models"])
+
+            # Verify LoRA safetensors architecture filtering & sharing in Python suggestions
+            import struct
+            qwen_lora = lora_dir / "real_qwen_lora.safetensors"
+            qwen_hdr = json.dumps({
+                "diffusion_model.transformer_blocks.0.attn.add_k_proj.lora_A.weight": {"dtype": "BF16", "shape": [16, 16], "data_offsets": [0, 8]}
+            }).encode("utf-8")
+            qwen_lora.write_bytes(struct.pack("<Q", len(qwen_hdr)) + qwen_hdr + b"\x00" * 16)
+
+            flux_lora = lora_dir / "incompatible_flux_lora.safetensors"
+            flux_hdr = json.dumps({
+                "lora_unet_double_blocks_0_img_attn.lora_down.weight": {"dtype": "BF16", "shape": [16, 16], "data_offsets": [0, 8]}
+            }).encode("utf-8")
+            flux_lora.write_bytes(struct.pack("<Q", len(flux_hdr)) + flux_hdr + b"\x00" * 16)
+
+            cfg2 = json.loads((home / "config/config.json").read_text(encoding="utf-8"))
+            cfg2["models"]["qwen_image_edit_alt"] = {
+                "enabled": True,
+                "backend": "stable_diffusion",
+                "architecture": "qwen_image",
+                "path": "models/custom_pull.gguf",
+                "capabilities": ["image_generation"],
+            }
+            (home / "config/config.json").write_text(json.dumps(cfg2), encoding="utf-8")
+
+            cat2 = discover_catalog(home)
+            qwen_usable = cat2.loras_for("qwen_image_edit").values()
+            alt_usable = cat2.loras_for("qwen_image_edit_alt").values()
+            self.assertIn("real_qwen_lora", qwen_usable)
+            self.assertIn("real_qwen_lora", alt_usable)
+            self.assertNotIn("incompatible_flux_lora", qwen_usable)
+            self.assertIn("real_qwen_lora", cat2.shared_loras().values())
+            self.assertIn("real_qwen_lora", Brain(home=home).suggest("loras", model="qwen_image_edit")["loras"])
+            self.assertNotIn("incompatible_flux_lora", Brain(home=home).suggest("loras", model="qwen_image_edit")["loras"])
 
 
 if __name__ == "__main__":

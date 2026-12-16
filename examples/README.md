@@ -13,7 +13,7 @@ Zero-dependency Python 3 test suite covering every local inference capability an
 | [05_heavy_coding.py](05_heavy_coding.py) | Heavy coding via `/api/generate` | `qwen3_14b_heavy` | `huihui-ai_Qwen3-14B-abliterated-Q4_K_M.gguf` |
 | [06_embeddings.py](06_embeddings.py) | Embeddings (`/api/embed` & `/v1/embeddings`) | `nomic_embed` | `nomic-embed-text-v1.5.Q8_0.gguf` |
 | [07_ocr.py](07_ocr.py) | Document OCR (`/v1/chat/completions`) | `unlimited_ocr_2` | `Unlimited-OCR-2-BF16.gguf` + `mmproj-Unlimited-OCR-2-F16.gguf` |
-| [08_image_generate.py](08_image_generate.py) | FLUX.1-Kontext-dev image generation (`/v1/images/generations`) | `flux1_kontext` | `flux1-kontext-dev-Q4_K_M.gguf` + `clip_l.safetensors` + `t5xxl_fp16.safetensors` + `ae.safetensors` |
+| [08_image_generate.py](08_image_generate.py) | Qwen-Image-Edit-2511 image generation (`/v1/images/generations`) | `qwen_image_edit` | `qwen-image-edit-2511-Q4_K_M.gguf` + `Qwen2.5-VL-7B-Instruct` + `qwen_image_vae.safetensors` |
 | [09_segment_and_features.py](09_segment_and_features.py) | ONNX segmentation & DINOv2 features | `cpsam_segmentation`, `dinov2_features` | `cpsam_fp16.onnx`, `DINOv2.onnx` |
 | [10_profile_import_export.py](10_profile_import_export.py) | Portable `.xz` bundle export/import/primary | Any model | `*.aieco.tar.xz` + `config.json` |
 | [11_upscale_8k.py](11_upscale_8k.py) | 4x-UltraSharp image upscaling (up to 8K) | `ultrasharp_upscale` | `4x-UltraSharp.pth` |
@@ -26,7 +26,7 @@ Zero-dependency Python 3 test suite covering every local inference capability an
 # Quick check (models, primary chat, vision, embeddings, ONNX segment/features, profile CLI, upscale)
 python3 examples/run_all.py --quick
 
-# Full end-to-end check (adds 8B thinking, 14B heavy, OCR, and FLUX.1-Kontext-dev image generation)
+# Full end-to-end check (adds 8B thinking, 14B heavy, OCR, and Qwen-Image-Edit-2511 image generation)
 python3 examples/run_all.py --all
 
 # Run a single capability directly

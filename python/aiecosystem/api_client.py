@@ -8,9 +8,19 @@ import os
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterable, Iterator, Sequence
 
 from .brain import _build_chat_payload
+from .catalog import (
+    CapabilityName,
+    LiveCatalog,
+    LoraName,
+    MinmapName,
+    ModelName,
+    SchedulerName,
+    TaskTypeName,
+    discover_catalog,
+)
 from .components import BrainConfigManager, LogManager, ModelRegistry, SoulManager
 from .models import (
     ChatModel,
@@ -32,8 +42,10 @@ from .types import (
     ImageResult,
     SegmentResult,
     UpscaleResult,
+    build_hf_pull_payload,
     encode_image_input,
     normalize_image_list,
+    normalize_lora_list,
 )
 from .unix_transport import resolve_engine_home
 
@@ -148,13 +160,85 @@ class APIClient:
     def topology(self) -> dict[str, Any]:
         return self.get_json("/v1/brain/topology")
 
+    def loras(
+        self,
+        model_id: ModelName | None = None,
+        *,
+        compatible_only: bool = True,
+    ) -> list[dict[str, Any]]:
+        """List usable optional LoRA adapters exposed by the HTTP API (not loaded by default)."""
+        items = list(self.get_json("/v1/images/loras").get("data") or [])
+        if compatible_only:
+            items = [row for row in items if row.get("usable", True)]
+        if model_id:
+            return [
+                row
+                for row in items
+                if row.get("model") == model_id
+                or model_id in (row.get("compatible_models") or [])
+            ]
+        return items
+
+    def catalog(self) -> LiveCatalog:
+        """Return live autocomplete namespace merging built-in and imported/pulled IDs."""
+        return discover_catalog(self.home, self.config_path)
+
+    def suggest(
+        self,
+        kind: str = "all",
+        prefix: str = "",
+        *,
+        model: ModelName | None = None,
+    ) -> dict[str, list[str]]:
+        """Return typed/string suggestions (when `model` is set, shows only usable compatible LoRAs)."""
+        return self.catalog().suggest(kind, prefix, model=model)
+
+    def minmap(self) -> dict[str, Any]:
+        """Inspect `models/hf_minmap.toml` entries and local install/registration status."""
+        return self.get_json("/v1/models/minmap")
+
+    def pull(
+        self,
+        target: MinmapName,
+        *,
+        file: str | None = None,
+        id: str | None = None,
+        kind: str | None = None,
+        quant: str | None = None,
+        purpose: str | None = None,
+        capabilities: list[CapabilityName] | None = None,
+        ctx: int | None = None,
+        gpu_layers: int | None = None,
+        primary: bool = False,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Download and live-register any `hf_minmap.toml` alias or Hugging Face repo (`owner/repo`)."""
+        payload = build_hf_pull_payload(
+            target,
+            file=file,
+            id=id,
+            kind=kind,
+            quant=quant,
+            purpose=purpose,
+            capabilities=capabilities,
+            ctx=ctx,
+            gpu_layers=gpu_layers,
+            primary=primary,
+            force=force,
+        )
+        return self.post_json("/v1/models/pull", payload)["result"]
+
+    def download(self, target: MinmapName, **kwargs: Any) -> dict[str, Any]:
+        """Alias for `APIClient.pull(...)`."""
+        return self.pull(target, **kwargs)
+
     def reload_config(self) -> dict[str, Any]:
         return self.post_json("/v1/config/reload", {})
 
     def list_remote_models(self) -> list[dict[str, Any]]:
         return list(self.get_json("/v1/models").get("data") or [])
 
-    def model(self, model_id: str, **default_params: Any) -> ModelHandle:
+    def model(self, model_id: ModelName, **default_params: Any) -> ModelHandle:
         info = self.models.get(model_id)
         caps = set(info.capabilities) if info else set()
         if "embeddings" in caps:
@@ -171,14 +255,14 @@ class APIClient:
             return ChatModel(self, model_id, **default_params)
         return ModelHandle(self, model_id, **default_params)
 
-    def use(self, model_ids: Iterable[str] | None = None) -> ModelSet:
+    def use(self, model_ids: Iterable[ModelName] | None = None) -> ModelSet:
         return ModelSet(self, model_ids)
 
     def chat(
         self,
         prompt_or_messages: str | list[dict[str, Any]],
         *,
-        model: str | None = None,
+        model: ModelName | None = None,
         system: str | None = None,
         images: list[ImageInput] | None = None,
         temperature: float | None = None,
@@ -290,8 +374,8 @@ class APIClient:
         inputs: str | list[str],
         *,
         dimensions: int | None = None,
-        task_type: str | None = None,
-        model: str | None = None,
+        task_type: TaskTypeName | None = None,
+        model: ModelName | None = None,
     ) -> EmbeddingResult:
         items = [inputs] if isinstance(inputs, str) else list(inputs)
         payload: dict[str, Any] = {"input": items}
@@ -320,7 +404,7 @@ class APIClient:
         cfg_scale: float | None = None,
         guidance: float | None = None,
         sampling_method: str | None = None,
-        scheduler: str | None = None,
+        scheduler: SchedulerName | None = None,
         vae_tiling: bool | None = None,
         seed: int | None = None,
         negative_prompt: str | None = None,
@@ -328,7 +412,8 @@ class APIClient:
         control_image: ImageInput | None = None,
         control_strength: float | None = None,
         control_type: str | None = None,
-        model: str | None = None,
+        loras: LoraName | Sequence[LoraName | tuple[LoraName, float]] | dict[LoraName, float] | None = None,
+        model: ModelName | None = None,
     ) -> ImageResult:
         payload: dict[str, Any] = {
             "prompt": prompt,
@@ -373,6 +458,9 @@ class APIClient:
             payload["control_strength"] = float(control_strength)
         if control_type is not None:
             payload["control_type"] = control_type
+        norm_loras = normalize_lora_list(loras)
+        if norm_loras:
+            payload["loras"] = norm_loras
         if model:
             payload["model"] = model
         resp = self.post_json("/v1/images/generations", payload)
@@ -402,7 +490,7 @@ class APIClient:
         target_8k: bool = False,
         repeats: int = 1,
         tile_size: int = 256,
-        model: str | None = None,
+        model: ModelName | None = None,
     ) -> UpscaleResult:
         mime, b64 = encode_image_input(image)
         payload: dict[str, Any] = {

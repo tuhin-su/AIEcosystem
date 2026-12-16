@@ -1,5 +1,5 @@
 use super::{ApiConfig, BrainModulesConfig, LogConfig, StorageConfig};
-use crate::config::{ExternalProviderConfig, ModelConfigOverride};
+use crate::config::{ExternalProviderConfig, ModelConfigOverride, RegisteredLora};
 use anyhow::{Context, Result, bail};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,8 @@ pub struct EngineConfig {
     pub external_providers: BTreeMap<String, ExternalProviderConfig>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, ModelConfigOverride>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub loras: BTreeMap<String, RegisteredLora>,
 }
 
 impl Default for EngineConfig {
@@ -62,6 +64,7 @@ impl Default for EngineConfig {
             enabled_models: None,
             external_providers: BTreeMap::new(),
             models: BTreeMap::new(),
+            loras: BTreeMap::new(),
         }
     }
 }

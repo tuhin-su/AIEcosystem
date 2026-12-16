@@ -1,6 +1,6 @@
 use crate::config::{
     EngineConfig, ExternalProviderConfig, ExternalProviderKind, ModelConfigOverride, ModelProfile,
-    SecretStore,
+    RegisteredLora, SecretStore,
 };
 use crate::hardware::HardwareProfile;
 use crate::runtime::{ExternalProviderClient, ModelSupervisor};
@@ -22,6 +22,7 @@ pub struct ScannedModel {
     pub gpu_layers: Option<i32>,
     pub size_mib: Option<f64>,
     pub mmproj_size_mib: Option<f64>,
+    pub compatible_architectures: Vec<String>,
 }
 
 pub fn sanitize_model_id(raw: &str) -> String {
@@ -88,6 +89,7 @@ pub fn scan_model_path(target: &Path) -> Result<ScannedModel> {
                 gpu_layers: None,
                 size_mib: dir_size_mib(&abs),
                 mmproj_size_mib: None,
+                compatible_architectures: Vec::new(),
             });
         }
 
@@ -222,6 +224,7 @@ fn scan_single_file(abs_file: &Path) -> Result<ScannedModel> {
                 gpu_layers: ngl,
                 size_mib: file_size_mib(abs_file),
                 mmproj_size_mib,
+                compatible_architectures: Vec::new(),
             })
         }
         "onnx" => {
@@ -241,9 +244,28 @@ fn scan_single_file(abs_file: &Path) -> Result<ScannedModel> {
                 gpu_layers: Some(0),
                 size_mib: file_size_mib(abs_file),
                 mmproj_size_mib: None,
+                compatible_architectures: Vec::new(),
             })
         }
         "safetensors" | "ckpt" | "pth" => {
+            if ext == "safetensors"
+                && let Ok(insp) = crate::hf_minmap::inspect_local_safetensors_lora(abs_file)
+                && insp.is_lora
+            {
+                return Ok(ScannedModel {
+                    kind: "lora".to_string(),
+                    default_id: stem.to_string(),
+                    backend: "stable_diffusion".to_string(),
+                    main_path: abs_file.to_path_buf(),
+                    mmproj_path: None,
+                    capabilities: vec!["lora".to_string()],
+                    recommended_ctx: Some(0),
+                    gpu_layers: None,
+                    size_mib: file_size_mib(abs_file),
+                    mmproj_size_mib: None,
+                    compatible_architectures: insp.compatible_architectures,
+                });
+            }
             let is_upscale = ext == "pth"
                 || lower.contains("esrgan")
                 || lower.contains("ultrasharp")
@@ -264,6 +286,7 @@ fn scan_single_file(abs_file: &Path) -> Result<ScannedModel> {
                 gpu_layers: None,
                 size_mib: file_size_mib(abs_file),
                 mmproj_size_mib: None,
+                compatible_architectures: Vec::new(),
             })
         }
         _ => bail!(
@@ -374,6 +397,41 @@ pub fn register_model_interactive(
     if let Some(ref mm) = scanned.mmproj_path {
         println!("  Detected mmproj: {}", mm.display());
     }
+    if scanned.kind == "lora" {
+        println!(
+            "  Detected LoRA adapter; compatible architectures: [{}]",
+            if scanned.compatible_architectures.is_empty() {
+                "unknown".to_string()
+            } else {
+                scanned.compatible_architectures.join(", ")
+            }
+        );
+        let default_lora_name = scanned
+            .main_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("imported_lora");
+        let id_input = prompt_line("LoRA name / ID", Some(default_lora_name))?;
+        let purpose = prompt_line("Purpose (optional)", None)?;
+        let force_ans = prompt_line("Allow even if unsupported by current image models? (y/N)", Some("N"))?;
+        let force = matches!(force_ans.to_ascii_lowercase().as_str(), "y" | "yes");
+        let reg = import_lora_file(
+            home,
+            config_path,
+            &scanned.main_path,
+            (!id_input.trim().is_empty()).then_some(id_input.trim()),
+            (!purpose.trim().is_empty()).then_some(purpose.trim()),
+            force,
+        )?;
+        println!(
+            "Imported shared LoRA '{}' -> {} (compatible models: [{}], shared={}).",
+            reg.id,
+            reg.path,
+            reg.compatible_models.join(", "),
+            reg.shared
+        );
+        return Ok(());
+    }
 
     let name_input = prompt_line("Model name / ID", Some(&scanned.default_id))?;
     let model_id = sanitize_model_id(&name_input);
@@ -448,6 +506,85 @@ pub fn register_model_interactive(
         config_path.display()
     );
     Ok(())
+}
+
+pub fn import_lora_file(
+    home: &Path,
+    config_path: &Path,
+    source: &Path,
+    id: Option<&str>,
+    purpose: Option<&str>,
+    force: bool,
+) -> Result<RegisteredLora> {
+    if !source.is_file() {
+        bail!("LoRA source file does not exist: {}", source.display());
+    }
+    let abs = fs::canonicalize(source)?;
+    let ext = abs
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("safetensors")
+        .to_ascii_lowercase();
+    if ext != "safetensors" {
+        bail!("Only .safetensors LoRA imports are currently inspectable for shared architecture verification (got .{ext})");
+    }
+    let insp = crate::hf_minmap::inspect_local_safetensors_lora(&abs)?;
+    if !insp.is_lora && !force {
+        bail!(
+            "File '{}' does not contain LoRA tensor keys (.lora_A / .lora_B / lora_unet / .alpha). Pass --force to import anyway.",
+            abs.display()
+        );
+    }
+    let raw_stem = id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| abs.file_stem().and_then(|s| s.to_str()))
+        .unwrap_or("imported_lora");
+    if raw_stem.contains('/') || raw_stem.contains('\\') || raw_stem.contains("..") {
+        bail!("Invalid LoRA id '{raw_stem}'");
+    }
+    let matching_models = crate::hf_minmap::matching_image_models_for_lora(
+        home,
+        config_path,
+        &insp.compatible_architectures,
+        &[],
+    )?;
+    if matching_models.is_empty() && !force {
+        bail!(
+            "LoRA '{raw_stem}' targets architectures [{}], which is NOT supported by any enabled image model on this system. Pass --force to import anyway.",
+            if insp.compatible_architectures.is_empty() {
+                "unknown".to_string()
+            } else {
+                insp.compatible_architectures.join(", ")
+            }
+        );
+    }
+
+    let rel_dest = format!("models/utils/image_gen/loras/{raw_stem}.{ext}");
+    let dest = home.join(&rel_dest);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let same_dest = dest.is_file()
+        && fs::canonicalize(&dest).is_ok_and(|canon| canon == abs);
+    if !same_dest {
+        fs::copy(&abs, &dest)?;
+    }
+    let size_mib = file_size_mib(&dest);
+    let reg = RegisteredLora {
+        id: raw_stem.to_string(),
+        path: rel_dest,
+        compatible_architectures: insp.compatible_architectures,
+        compatible_models: matching_models.clone(),
+        hf_repo: insp.source_repo,
+        purpose: purpose.map(str::to_string),
+        trigger: insp.trigger,
+        capabilities: vec!["lora".to_string()],
+        shared: true,
+        size_mib,
+    };
+    crate::hf_minmap::save_registered_lora(config_path, reg.clone())?;
+    Ok(reg)
 }
 
 pub fn save_registered_profile(

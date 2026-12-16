@@ -756,7 +756,7 @@ mod tests {
         flow.stage(LogLevel::Trace, "prompt", "hidden below trace level");
         flow.pass("primary", "thinking_8b", "prompt=\"Design neon cityscape\"");
         flow.return_to("thinking_8b", "primary", "210 chars stored as $prev");
-        flow.pass("primary", "flux1_kontext", "prompt=$prev");
+        flow.pass("primary", "qwen_image_edit", "prompt=$prev");
         flow.finish("hops=2");
 
         let lines = read_recent_logs(&cfg, 50).unwrap();
@@ -765,8 +765,8 @@ mod tests {
         assert!(lines[0].contains("REQ#0001 request -> primary"));
         assert!(lines[1].contains("primary -> thinking_8b (pass:"));
         assert!(lines[2].contains("thinking_8b -> primary (return:"));
-        assert!(lines[3].contains("primary -> flux1_kontext (pass:"));
-        assert!(lines[4].contains("DONE request -> primary -> thinking_8b -> primary -> flux1_kontext -> response"));
+        assert!(lines[3].contains("primary -> qwen_image_edit (pass:"));
+        assert!(lines[4].contains("DONE request -> primary -> thinking_8b -> primary -> qwen_image_edit -> response"));
         assert!(!lines.iter().any(|l| l.contains("hidden below")));
 
         // Upgrade live to Level 5 (TRACE) and verify all 5 levels unlock without restart.

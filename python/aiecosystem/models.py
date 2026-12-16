@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Iterable
 
+from .catalog import CapabilityName, ModelName
+
 from .types import (
     AIEcosystemError,
     ChatResult,
@@ -61,7 +63,7 @@ def _resolve_default_model_id(
 class ModelHandle:
     """Universal handle for ANY built-in, --register'ed, or .xz-imported model."""
 
-    def __init__(self, backend: Any = None, model_id: str | None = None, **default_params: Any) -> None:
+    def __init__(self, backend: Any = None, model_id: ModelName | None = None, **default_params: Any) -> None:
         self._backend = _resolve_backend(backend)
         self.model_id = (model_id or "").strip()
         self.defaults: dict[str, Any] = dict(default_params)
@@ -135,7 +137,7 @@ class ModelHandle:
 class ChatModel(ModelHandle):
     """Chat / reasoning / vision model handle with pin-point sampling and Brain scoping controls."""
 
-    def __init__(self, backend: Any = None, model_id: str | None = None, **default_params: Any) -> None:
+    def __init__(self, backend: Any = None, model_id: ModelName | None = None, **default_params: Any) -> None:
         resolved_backend = _resolve_backend(backend)
         resolved = _resolve_default_model_id(resolved_backend, model_id, "chat")
         super().__init__(resolved_backend, resolved, **default_params)
@@ -164,7 +166,7 @@ class ChatModel(ModelHandle):
 
 
 class OcrModel(ModelHandle):
-    def __init__(self, backend: Any = None, model_id: str | None = None, **default_params: Any) -> None:
+    def __init__(self, backend: Any = None, model_id: ModelName | None = None, **default_params: Any) -> None:
         resolved_backend = _resolve_backend(backend)
         resolved = _resolve_default_model_id(resolved_backend, model_id, "ocr")
         super().__init__(resolved_backend, resolved, **default_params)
@@ -180,7 +182,7 @@ class OcrModel(ModelHandle):
 
 
 class EmbeddingModel(ModelHandle):
-    def __init__(self, backend: Any = None, model_id: str | None = None, **default_params: Any) -> None:
+    def __init__(self, backend: Any = None, model_id: ModelName | None = None, **default_params: Any) -> None:
         resolved_backend = _resolve_backend(backend)
         resolved = _resolve_default_model_id(resolved_backend, model_id, "embeddings")
         super().__init__(resolved_backend, resolved, **default_params)
@@ -197,12 +199,23 @@ class EmbeddingModel(ModelHandle):
 
 
 class ImageGenModel(ModelHandle):
-    def __init__(self, backend: Any = None, model_id: str | None = None, **default_params: Any) -> None:
+    def __init__(self, backend: Any = None, model_id: ModelName | None = None, **default_params: Any) -> None:
         resolved_backend = _resolve_backend(backend)
         resolved = _resolve_default_model_id(resolved_backend, model_id, "image_generation")
         super().__init__(resolved_backend, resolved, **default_params)
 
+    def loras(self, *, compatible_only: bool = True) -> list[dict[str, Any]]:
+        """List optional LoRA adapters usable with this image model (including shared LoRAs)."""
+        return self._backend.loras(model_id=self.model_id or None, compatible_only=compatible_only)
+
+    def suggest_loras(self, prefix: str = "") -> list[str]:
+        """Suggest ONLY installed/usable LoRA names compatible with this image model."""
+        if hasattr(self._backend, "suggest"):
+            return self._backend.suggest("loras", prefix, model=self.model_id or None).get("loras", [])
+        return [row["name"] for row in self.loras() if not prefix or prefix.lower() in row["name"].lower()]
+
     def generate(self, prompt: str, **params: Any) -> ImageResult:
+        """Generate an image; pass loras=['name:weight'] or loras={'name': weight} to load LoRAs on demand."""
         merged = {**self.defaults, **params}
         return self._backend.generate_image(prompt, model=self.model_id or None, **merged)
 
@@ -251,7 +264,7 @@ class ImageGenModel(ModelHandle):
 
 
 class UpscaleModel(ModelHandle):
-    def __init__(self, backend: Any = None, model_id: str | None = None, **default_params: Any) -> None:
+    def __init__(self, backend: Any = None, model_id: ModelName | None = None, **default_params: Any) -> None:
         resolved_backend = _resolve_backend(backend)
         resolved = _resolve_default_model_id(resolved_backend, model_id, "upscale")
         super().__init__(resolved_backend, resolved, **default_params)
@@ -262,7 +275,7 @@ class UpscaleModel(ModelHandle):
 
 
 class OnnxModel(ModelHandle):
-    def __init__(self, backend: Any = None, model_id: str | None = None, **default_params: Any) -> None:
+    def __init__(self, backend: Any = None, model_id: ModelName | None = None, **default_params: Any) -> None:
         resolved_backend = _resolve_backend(backend)
         # Keep model_id empty when omitted so .segment() and .features() each auto-select their own default model.
         resolved = (model_id or "").strip()
@@ -287,7 +300,7 @@ class OnnxModel(ModelHandle):
 class ModelSet:
     """Compose and control many models together (ask_all, pipeline, or scoped coupled brain)."""
 
-    def __init__(self, backend: Any, model_ids: Iterable[str] | None = None) -> None:
+    def __init__(self, backend: Any, model_ids: Iterable[ModelName] | None = None) -> None:
         self._backend = backend
         if model_ids is None:
             self.model_ids = [m.id for m in backend.models.list()]
@@ -308,10 +321,10 @@ class ModelSet:
     def __len__(self) -> int:
         return len(self.handles)
 
-    def get(self, model_id: str) -> ModelHandle | None:
+    def get(self, model_id: ModelName) -> ModelHandle | None:
         return self.handles.get(model_id)
 
-    def by_capability(self, capability: str) -> list[ModelHandle]:
+    def by_capability(self, capability: CapabilityName) -> list[ModelHandle]:
         matched: list[ModelHandle] = []
         for mid, handle in self.handles.items():
             info = self._backend.models.get(mid)

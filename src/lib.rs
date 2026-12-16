@@ -3,6 +3,7 @@ pub mod completions;
 pub mod config;
 pub mod config_tui;
 pub mod hardware;
+pub mod hf_minmap;
 pub mod live_ui;
 pub mod logging;
 pub mod model_package;

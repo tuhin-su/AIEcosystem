@@ -10,6 +10,16 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from .catalog import (
+    CapabilityName,
+    LogLevelName,
+    ModelName,
+    ProviderName,
+    SoulKindName,
+    architectures_compatible,
+    discover_catalog,
+    inspect_safetensors_lora,
+)
 from .types import AIEcosystemError, LogSnapshot, ModelInfo, SoulMemoryEntry, SoulSnapshot
 
 try:
@@ -251,6 +261,21 @@ def scan_model_path(target: str | Path) -> dict[str, Any]:
             "size_mib": p.stat().st_size / (1024 * 1024),
         }
     if ext in ("safetensors", "ckpt", "pth"):
+        if ext == "safetensors":
+            insp = inspect_safetensors_lora(p)
+            if insp.get("is_lora"):
+                return {
+                    "kind": "lora",
+                    "default_id": p.stem,
+                    "backend": "stable_diffusion",
+                    "path": str(p),
+                    "mmproj_path": None,
+                    "capabilities": ["lora"],
+                    "compatible_architectures": list(insp.get("compatible_architectures") or []),
+                    "recommended_ctx": 0,
+                    "gpu_layers": None,
+                    "size_mib": p.stat().st_size / (1024 * 1024),
+                }
         is_upscale = ext == "pth" or any(k in lower for k in ("esrgan", "ultrasharp", "upscale"))
         return {
             "kind": ext,
@@ -416,6 +441,7 @@ class ModelRegistry:
                 mmproj_path=m.get("mmproj_path"),
                 vae_path=m.get("vae_path"),
                 size_mib=float(m.get("size_mib", 0.0)),
+                architecture=m.get("architecture"),
                 recommended_ctx=m.get("recommended_ctx"),
                 gpu_layers=m.get("gpu_layers"),
                 kv_in_ram=m.get("kv_in_ram"),
@@ -437,6 +463,7 @@ class ModelRegistry:
                 info.source = "manifest+override"
             for field_name in (
                 "backend",
+                "architecture",
                 "provider",
                 "remote_model",
                 "base_url",
@@ -469,13 +496,17 @@ class ModelRegistry:
                 result.append(info)
         return result
 
-    def get(self, model_id: str) -> ModelInfo | None:
+    def get(self, model_id: ModelName) -> ModelInfo | None:
         return next((m for m in self.list(include_disabled=True) if m.id == model_id), None)
 
-    def by_capability(self, capability: str) -> list[ModelInfo]:
+    def by_capability(self, capability: CapabilityName) -> list[ModelInfo]:
         return [m for m in self.list() if capability in m.capabilities]
 
-    def set_primary(self, model_id: str) -> None:
+    def suggest(self, prefix: str = "") -> list[str]:
+        """Suggest built-in, manifest, imported, and registered model IDs."""
+        return discover_catalog(self.home, self.config_mgr.config_path).models.suggest(prefix)
+
+    def set_primary(self, model_id: ModelName) -> None:
         cfg = self.config_mgr.read()
         cfg["primary_model"] = model_id
         self.config_mgr.write(cfg)
@@ -492,6 +523,7 @@ class ModelRegistry:
         capabilities: list[str] | None = None,
         purpose: str | None = None,
         backend: str | None = None,
+        architecture: str | None = None,
         reload_live: bool = False,
     ) -> dict[str, Any]:
         """Persist pin-point per-model hardware/load/capability parameters in config.json."""
@@ -519,6 +551,8 @@ class ModelRegistry:
             ov["purpose"] = purpose
         if backend is not None:
             ov["backend"] = backend
+        if architecture is not None:
+            ov["architecture"] = architecture
         self.config_mgr.write(cfg)
         if reload_live and self.config_mgr._reload_fn is not None:
             self.config_mgr._reload_fn()
@@ -534,6 +568,7 @@ class ModelRegistry:
         model_id: str | None = None,
         purpose: str | None = None,
         backend: str | None = None,
+        architecture: str | None = None,
         capabilities: list[str] | None = None,
         ctx: int | None = None,
         gpu_layers: int | None = None,
@@ -558,6 +593,8 @@ class ModelRegistry:
             entry["mmproj_path"] = scanned["mmproj_path"]
         if scanned.get("size_mib") is not None:
             entry["size_mib"] = scanned["size_mib"]
+        if architecture is not None:
+            entry["architecture"] = architecture
         eff_ctx = ctx if ctx is not None else scanned.get("recommended_ctx")
         if eff_ctx is not None:
             entry["recommended_ctx"] = eff_ctx
@@ -577,6 +614,46 @@ class ModelRegistry:
         info = self.get(mid)
         assert info is not None
         return info
+
+    def import_lora(
+        self,
+        path: str | Path,
+        *,
+        lora_id: str | None = None,
+        purpose: str | None = None,
+        force: bool = False,
+        reload_live: bool = True,
+    ) -> dict[str, Any]:
+        """Verify safetensors LoRA architecture against installed image models and import into shared pool."""
+        src = Path(path).expanduser().resolve()
+        scanned = scan_model_path(src)
+        if scanned.get("kind") != "lora" and not force:
+            raise AIEcosystemError(
+                f"File '{src}' does not look like a LoRA adapter (detected kind={scanned.get('kind')}). Pass force=True to import anyway."
+            )
+        arches = list(scanned.get("compatible_architectures") or [])
+        args = ["import-lora", str(src)]
+        if lora_id:
+            args.extend(["--id", lora_id])
+        if purpose:
+            args.extend(["--purpose", purpose])
+        if force:
+            args.append("--force")
+        out = self._run_aieco(args)
+        if reload_live and self.config_mgr._reload_fn is not None:
+            try:
+                self.config_mgr._reload_fn()
+            except Exception:
+                pass
+        try:
+            return json.loads(out)
+        except Exception:
+            return {
+                "id": lora_id or src.stem,
+                "compatible_architectures": arches,
+                "shared": True,
+                "raw": out,
+            }
 
     def export_xz(
         self,
@@ -612,7 +689,7 @@ class ModelRegistry:
 
     def register_external(
         self,
-        provider: str,
+        provider: ProviderName,
         remote_model: str,
         *,
         model_id: str | None = None,
@@ -752,8 +829,8 @@ class SoulManager:
         self,
         note: str,
         *,
-        kind: str = "reflection",
-        model: str | None = None,
+        kind: SoulKindName = "reflection",
+        model: ModelName | None = None,
     ) -> list[SoulMemoryEntry]:
         """Store an episodic note (preference, reflection, or fact) and return updated entries."""
         clean = note.strip()
@@ -828,7 +905,7 @@ class LogManager:
         """Return recent timestamped log lines."""
         return self.get(lines=lines).lines
 
-    def set_level(self, level: int | str, *, persist: bool = True) -> LogSnapshot:
+    def set_level(self, level: int | LogLevelName, *, persist: bool = True) -> LogSnapshot:
         """Set log level (1..5 or error|warn|info|debug|trace) cleanly."""
         norm = normalize_log_level(level)
         return LogSnapshot.from_dict(self._config_fn({"level": norm, "persist": bool(persist)}))
@@ -836,7 +913,7 @@ class LogManager:
     def enable(
         self,
         *,
-        level: int | str | None = None,
+        level: int | LogLevelName | None = None,
         console: bool | None = None,
         persist: bool = True,
     ) -> LogSnapshot:

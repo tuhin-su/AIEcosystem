@@ -26,6 +26,10 @@ pub struct ModelConfigOverride {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clip_l_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub lora_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_loras: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub encoder_model_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_model_id: Option<String>,
@@ -39,6 +43,8 @@ pub struct ModelConfigOverride {
     pub tier: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recommended_ctx: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]

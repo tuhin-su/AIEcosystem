@@ -4,7 +4,7 @@ pub use server::{ApiServer, ApiState};
 
 use crate::runtime::{
     EmbeddingOptions, ImageGenerationOptions, ManifestModel, ModelSupervisor, OnnxTaskOptions,
-    OpenAiChatResponse, apply_concise_and_thinking_controls,
+    OpenAiChatResponse, apply_concise_and_thinking_controls, parse_lora_list_value,
 };
 use anyhow::{Context, Result, bail};
 use axum::{
@@ -36,6 +36,9 @@ pub(crate) fn build_router(state: ApiState) -> Router {
         router = router
             // OpenAI-compatible REST API
             .route("/v1/models", get(openai_models_endpoint))
+            .route("/v1/models/minmap", get(models_minmap_endpoint))
+            .route("/v1/models/pull", post(models_pull_endpoint))
+            .route("/v1/models/download", post(models_pull_endpoint))
             .route("/v1/ps", get(live_ps_endpoint))
             .route("/v1/brain/topology", get(brain_topology_endpoint))
             .route(
@@ -52,6 +55,8 @@ pub(crate) fn build_router(state: ApiState) -> Router {
             .route("/v1/embeddings", post(openai_embeddings_endpoint))
             .route("/v1/images/generations", post(images_generate_endpoint))
             .route("/v1/images/edits", post(images_generate_endpoint))
+            .route("/v1/images/loras", get(images_loras_endpoint))
+            .route("/v1/images/loras/import", post(images_loras_import_endpoint))
             .route("/v1/images/upscale", post(images_upscale_endpoint))
             .route("/v1/images/segment", post(images_segment_endpoint))
             .route("/v1/images/features", post(images_features_endpoint))
@@ -138,10 +143,10 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
         == 0
 }
 
-fn resolve_requested_model<'a>(
-    supervisor: &'a ModelSupervisor,
+fn resolve_requested_model(
+    supervisor: &ModelSupervisor,
     requested: Option<&str>,
-) -> std::result::Result<&'a ManifestModel, (StatusCode, String)> {
+) -> std::result::Result<ManifestModel, (StatusCode, String)> {
     if !supervisor.brain_config().enabled {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
@@ -152,11 +157,11 @@ fn resolve_requested_model<'a>(
     let candidate = match trimmed {
         None | Some("default") | Some("primary") => supervisor.primary_model_id(),
         Some(id) => {
-            if let Some(model) = supervisor.find_available_model(id) {
+            if let Some(model) = supervisor.find_available_runtime_model(id) {
                 return Ok(model);
             }
             if let Some((_, suffix)) = id.split_once('/')
-                && let Some(model) = supervisor.find_available_model(suffix)
+                && let Some(model) = supervisor.find_available_runtime_model(suffix)
             {
                 return Ok(model);
             }
@@ -164,15 +169,15 @@ fn resolve_requested_model<'a>(
         }
     };
     supervisor
-        .find_available_model(&candidate)
+        .find_available_runtime_model(&candidate)
         .ok_or_else(|| (StatusCode::NOT_FOUND, supervisor.explain_unavailable_model(&candidate)))
 }
 
-fn resolve_capability_model<'a>(
-    supervisor: &'a ModelSupervisor,
+fn resolve_capability_model(
+    supervisor: &ModelSupervisor,
     requested: Option<&str>,
     capability: &str,
-) -> std::result::Result<&'a ManifestModel, Response> {
+) -> std::result::Result<ManifestModel, Response> {
     if !supervisor.brain_config().enabled {
         return Err(api_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -194,7 +199,7 @@ fn resolve_capability_model<'a>(
                 )
             })?;
             supervisor
-                .find_available_model(&default_id)
+                .find_available_runtime_model(&default_id)
                 .ok_or_else(|| {
                     api_error(
                         StatusCode::NOT_FOUND,
@@ -386,7 +391,8 @@ async fn openai_models_endpoint(State(state): State<ApiState>, headers: HeaderMa
     let active_gpu_id = state.supervisor.status().active_gpu_model;
     let data = state
         .supervisor
-        .available_models()
+        .available_runtime_models()
+        .into_iter()
         .map(|model| {
             json!({
                 "id": model.id,
@@ -417,6 +423,177 @@ async fn brain_topology_endpoint(State(state): State<ApiState>, headers: HeaderM
         return unauthorized_response();
     }
     (StatusCode::OK, Json(state.supervisor.brain_topology_json())).into_response()
+}
+
+async fn images_loras_endpoint(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state.token) {
+        return unauthorized_response();
+    }
+    (
+        StatusCode::OK,
+        Json(json!({"object": "list", "data": state.supervisor.all_available_loras_json()})),
+    )
+        .into_response()
+}
+
+async fn images_loras_import_endpoint(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !authorized(&headers, &state.token) {
+        return unauthorized_response();
+    }
+    let Some(source) = body
+        .get("source")
+        .or_else(|| body.get("path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "missing_source",
+            "'source' file path is required",
+        );
+    };
+    let id = body.get("id").and_then(Value::as_str);
+    let purpose = body.get("purpose").and_then(Value::as_str);
+    let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let cfg_path = state.supervisor.config_path_snapshot();
+    match crate::model_package::import_lora_file(
+        &state.supervisor.root_dir,
+        &cfg_path,
+        std::path::Path::new(source),
+        id,
+        purpose,
+        force,
+    ) {
+        Ok(lora) => {
+            let _ = state.supervisor.reload_brain_config(&cfg_path);
+            (StatusCode::OK, Json(json!({"ok": true, "lora": lora}))).into_response()
+        }
+        Err(err) => api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "lora_import_failed",
+            err.to_string(),
+        ),
+    }
+}
+
+async fn models_minmap_endpoint(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state.token) {
+        return unauthorized_response();
+    }
+    let cfg_path = state.supervisor.config_path_snapshot();
+    match crate::hf_minmap::minmap_status_json(&state.supervisor.root_dir, &cfg_path) {
+        Ok(map) => (StatusCode::OK, Json(map)).into_response(),
+        Err(err) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "minmap_load_failed",
+            err.to_string(),
+        ),
+    }
+}
+
+async fn models_pull_endpoint(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !authorized(&headers, &state.token) {
+        return unauthorized_response();
+    }
+    let Some(target) = body
+        .get("target")
+        .or_else(|| body.get("model"))
+        .or_else(|| body.get("repo"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "missing_target",
+            "'target' (minmap alias or Hugging Face repo) is required",
+        );
+    };
+    let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let cfg_path = state.supervisor.config_path_snapshot();
+    let norm_target = target.to_ascii_lowercase();
+    if matches!(
+        norm_target.as_str(),
+        "default" | "defaults" | "all-default" | "all_default" | "all-loras" | "all_loras"
+    ) {
+        return match crate::hf_minmap::pull_batch_from_minmap(
+            &state.supervisor.root_dir,
+            &cfg_path,
+            &norm_target,
+            force,
+        )
+        .await
+        {
+            Ok(results) => {
+                let _ = state.supervisor.reload_brain_config(&cfg_path);
+                (
+                    StatusCode::OK,
+                    Json(json!({"ok": true, "results": results, "result": results.first()})),
+                )
+                    .into_response()
+            }
+            Err(err) => api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "hf_pull_failed",
+                err.to_string(),
+            ),
+        };
+    }
+    let capabilities = body
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty());
+    let opts = crate::hf_minmap::HfPullOptions {
+        target: target.to_string(),
+        file: body.get("file").and_then(Value::as_str).map(str::to_string),
+        id: body.get("id").and_then(Value::as_str).map(str::to_string),
+        kind: body.get("kind").and_then(Value::as_str).map(str::to_string),
+        quant: body.get("quant").and_then(Value::as_str).map(str::to_string),
+        purpose: body.get("purpose").and_then(Value::as_str).map(str::to_string),
+        capabilities,
+        ctx: body.get("ctx").and_then(Value::as_u64).map(|v| v as u32),
+        gpu_layers: body
+            .get("gpu_layers")
+            .and_then(Value::as_i64)
+            .map(|v| v as i32),
+        primary: body.get("primary").and_then(Value::as_bool).unwrap_or(false),
+        force: body.get("force").and_then(Value::as_bool).unwrap_or(false),
+    };
+    let cfg_path = state.supervisor.config_path_snapshot();
+    match crate::hf_minmap::pull_from_minmap_or_hf(&state.supervisor.root_dir, &cfg_path, opts).await
+    {
+        Ok(result) => {
+            let _ = state.supervisor.reload_brain_config(&cfg_path);
+            (StatusCode::OK, Json(json!({"ok": true, "result": result}))).into_response()
+        }
+        Err(err) => api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "hf_pull_failed",
+            err.to_string(),
+        ),
+    }
 }
 
 async fn soul_get_endpoint(State(state): State<ApiState>, headers: HeaderMap) -> Response {
@@ -1316,7 +1493,8 @@ async fn ollama_tags_endpoint(State(state): State<ApiState>, headers: HeaderMap)
     let primary_id = state.supervisor.primary_model_id();
     let models = state
         .supervisor
-        .available_models()
+        .available_runtime_models()
+        .into_iter()
         .map(|model| {
             let size_bytes = (model.size_mib.max(0.0) * 1024.0 * 1024.0) as u64;
             let backend = model.backend.as_deref().unwrap_or("llama");
@@ -1344,7 +1522,7 @@ async fn ollama_ps_endpoint(State(state): State<ApiState>, headers: HeaderMap) -
     let status = state.supervisor.status();
     let mut running = Vec::new();
     if let Some(active_id) = status.active_gpu_model.as_deref()
-        && let Some(model) = state.supervisor.find_model(active_id)
+        && let Some(model) = state.supervisor.find_runtime_model(active_id)
     {
         let size_bytes = (model.size_mib.max(0.0) * 1024.0 * 1024.0) as u64;
         let backend = model.backend.as_deref().unwrap_or("llama");
@@ -2026,6 +2204,7 @@ fn parse_image_generation_options(request: &Value) -> Result<ImageGenerationOpti
         .and_then(Value::as_str)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let loras = parse_lora_list_value(request.get("loras"))?;
     Ok(ImageGenerationOptions {
         ref_images_base64,
         init_image_base64,
@@ -2043,6 +2222,7 @@ fn parse_image_generation_options(request: &Value) -> Result<ImageGenerationOpti
         control_strength,
         control_type,
         control_net_path,
+        loras,
     })
 }
 

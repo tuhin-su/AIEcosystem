@@ -13,8 +13,8 @@ Guide and schema for exporting, importing, and switching local model profiles (`
 | `qwen3_14b_heavy` | `chat`, `heavy_reasoning`, `coding`, `long_synthesis` | `llama` | `32768` | `models/brain/heavy/huihui-ai_Qwen3-14B-abliterated-Q4_K_M.gguf` |
 | `unlimited_ocr_2` | `ocr`, `vision` | `llama_ocr2` | `8192` | `models/utils/ocr/Unlimited-OCR-2-BF16.gguf` + `mmproj-Unlimited-OCR-2-F16.gguf` |
 | `nomic_embed` | `embeddings` | `llama` | `4096` | `models/utils/embedding/nomic-embed-text-v1.5.Q8_0.gguf` |
-| `t5xxl_encoder` | `text_encoder` | `stable_diffusion` | `—` | `models/utils/image_gen/text_encoder/t5xxl_fp16.safetensors` |
-| `flux1_kontext` | `image_generation`, `image_editing` | `stable_diffusion` | `—` | `models/utils/image_gen/diffusion/flux1-kontext-dev-Q4_K_M.gguf` + `clip_l.safetensors` + `ae.safetensors` |
+| `qwen25_vl_7b_encoder` | `text_encoder` | `stable_diffusion` | `—` | `models/utils/image_gen/text_encoder/Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf` + `Qwen2.5-VL-7B-Instruct-mmproj-F16.gguf` |
+| `qwen_image_edit` | `image_generation`, `image_editing`, `nsfw` | `stable_diffusion` | `—` | `models/utils/image_gen/diffusion/qwen-image-edit-2511-Q4_K_M.gguf` + `qwen_image_vae.safetensors` + `loras/` (21 on-demand LoRAs) |
 | `cpsam_segmentation` | `segmentation` | `onnx` | `—` | `models/utils/segmentation/cpsam_fp16.onnx` |
 | `dinov2_features` | `visual_features` | `onnx` | `—` | `models/utils/vision_features/DINOv2.onnx` |
 

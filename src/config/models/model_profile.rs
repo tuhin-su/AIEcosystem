@@ -27,6 +27,10 @@ pub struct ModelProfile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clip_l_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub lora_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_loras: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub encoder_model_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_model_id: Option<String>,
@@ -40,6 +44,8 @@ pub struct ModelProfile {
     pub tier: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recommended_ctx: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -67,6 +73,8 @@ impl Default for ModelProfile {
             mmproj_path: None,
             vae_path: None,
             clip_l_path: None,
+            lora_dir: None,
+            default_loras: None,
             encoder_model_id: None,
             prompt_model_id: None,
             purpose: None,
@@ -74,6 +82,7 @@ impl Default for ModelProfile {
             mmproj_size_mib: None,
             tier: Some("on_demand".to_string()),
             capabilities: Some(vec!["chat".to_string()]),
+            architecture: None,
             recommended_ctx: None,
             gpu_layers: None,
             kv_in_ram: None,
@@ -97,6 +106,8 @@ impl From<&ModelProfile> for ModelConfigOverride {
             mmproj_path: profile.mmproj_path.clone(),
             vae_path: profile.vae_path.clone(),
             clip_l_path: profile.clip_l_path.clone(),
+            lora_dir: profile.lora_dir.clone(),
+            default_loras: profile.default_loras.clone(),
             encoder_model_id: profile.encoder_model_id.clone(),
             prompt_model_id: profile.prompt_model_id.clone(),
             purpose: profile.purpose.clone(),
@@ -104,6 +115,7 @@ impl From<&ModelProfile> for ModelConfigOverride {
             mmproj_size_mib: profile.mmproj_size_mib,
             tier: profile.tier.clone(),
             capabilities: profile.capabilities.clone(),
+            architecture: profile.architecture.clone(),
             recommended_ctx: profile.recommended_ctx,
             gpu_layers: profile.gpu_layers,
             kv_in_ram: profile.kv_in_ram,

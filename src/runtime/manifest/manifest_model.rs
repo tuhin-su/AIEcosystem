@@ -16,6 +16,8 @@ pub struct ManifestModel {
     pub mmproj_path: Option<String>,
     pub vae_path: Option<String>,
     pub clip_l_path: Option<String>,
+    pub lora_dir: Option<String>,
+    pub default_loras: Option<Vec<String>>,
     pub encoder_model_id: Option<String>,
     pub prompt_model_id: Option<String>,
     pub purpose: Option<String>,

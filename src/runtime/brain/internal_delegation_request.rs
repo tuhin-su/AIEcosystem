@@ -4,7 +4,10 @@ use serde_json::{Value, json};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct InternalDelegationRequest {
+    #[serde(default)]
     pub model: String,
+    #[serde(default, alias = "ask", alias = "peers")]
+    pub inspect: Option<Value>,
     pub prompt: Option<String>,
     pub system: Option<String>,
     pub temperature: Option<f32>,
@@ -30,6 +33,7 @@ pub struct InternalDelegationRequest {
     pub mask_image: Option<String>,
     pub control_image: Option<String>,
     pub control_strength: Option<f32>,
+    pub loras: Option<Value>,
     pub dimensions: Option<usize>,
     pub task_type: Option<String>,
     pub scale: Option<u32>,
@@ -48,6 +52,108 @@ pub struct InternalDelegationRequest {
     pub image_size: Option<u32>,
 }
 
+impl InternalDelegationRequest {
+    /// Returns target peer IDs/capabilities when this request is asking Brain for full peer details.
+    pub fn inspect_targets(&self) -> Option<Vec<String>> {
+        if let Some(ref val) = self.inspect {
+            let mut targets = Vec::new();
+            match val {
+                Value::Array(arr) => {
+                    for v in arr {
+                        if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            targets.push(s.to_string());
+                        }
+                    }
+                }
+                Value::String(s) => {
+                    for part in s.split([',', ';']) {
+                        let t = part.trim();
+                        if !t.is_empty() {
+                            targets.push(t.to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if targets.is_empty() {
+                targets.push("*".to_string());
+            }
+            return Some(targets);
+        }
+        let m = self.model.trim();
+        if m.eq_ignore_ascii_case("inspect")
+            || m.eq_ignore_ascii_case("ask")
+            || m.eq_ignore_ascii_case("ask_brain")
+        {
+            let mut targets = Vec::new();
+            if let Some(ref p) = self.prompt {
+                for part in p.split([',', ';']) {
+                    let t = part.trim();
+                    if !t.is_empty() {
+                        targets.push(t.to_string());
+                    }
+                }
+            }
+            if targets.is_empty() {
+                targets.push("*".to_string());
+            }
+            return Some(targets);
+        }
+        None
+    }
+}
+
+fn short_purpose(raw: Option<&str>, max_chars: usize) -> String {
+    let clean = raw
+        .unwrap_or("Specialist")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if clean.chars().count() <= max_chars {
+        return clean;
+    }
+    let truncated: String = clean.chars().take(max_chars.saturating_sub(3)).collect();
+    format!("{truncated}...")
+}
+
+pub(crate) fn format_model_mini_line(
+    m: &ManifestModel,
+    is_primary: bool,
+    lora_count: usize,
+) -> String {
+    let caps = m.capabilities.as_deref().unwrap_or(&[]);
+    let caps_str = if caps.is_empty() {
+        "general".to_string()
+    } else {
+        caps.join(",")
+    };
+    let mut meta = Vec::new();
+    if is_primary {
+        meta.push("primary".to_string());
+    }
+    if m.is_external() {
+        meta.push(format!(
+            "external({})",
+            m.provider.as_deref().unwrap_or("provider")
+        ));
+    }
+    if lora_count > 0 {
+        meta.push(format!("+{lora_count} shared_loras"));
+    }
+    let suffix = if meta.is_empty() {
+        String::new()
+    } else {
+        format!("|{}", meta.join(","))
+    };
+    format!(
+        "{}({}{}:{})",
+        m.id,
+        caps_str,
+        suffix,
+        short_purpose(m.purpose.as_deref(), 56)
+    )
+}
+
 pub(crate) fn model_delegation_param_spec(backend: &str, caps: &[String]) -> String {
     let has = |c: &str| caps.iter().any(|x| x == c);
     if has("text_encoder") && caps.len() == 1 {
@@ -57,7 +163,7 @@ pub(crate) fn model_delegation_param_spec(backend: &str, caps: &[String]) -> Str
         return "inputs:string[] | prompt:string | \"$prev\", dimensions?:usize, task_type?:'search_query'|'search_document'|'clustering'|'classification'".to_string();
     }
     if has("image_generation") {
-        return "prompt:string, width?:u32, height?:u32, enhance_prompt?:bool, ref_images?:(string|\"$image\"|\"$prev\")[], init_image?:string|\"$image\", mask_image?:string|\"$mask\", strength?:f32, steps?:u32, cfg_scale?:f32, guidance?:f32, seed?:i64, negative_prompt?:string, sampling_method?:string, scheduler?:string, vae_tiling?:bool, control_image?:string, control_strength?:f32".to_string();
+        return "prompt:string, width?:u32, height?:u32, enhance_prompt?:bool, ref_images?:(string|\"$image\"|\"$prev\")[], init_image?:string|\"$image\", mask_image?:string|\"$mask\", strength?:f32, loras?:(string|{\"name\":string,\"weight\"?:f32})[], steps?:u32, cfg_scale?:f32, guidance?:f32, seed?:i64, negative_prompt?:string, sampling_method?:string, scheduler?:string, vae_tiling?:bool, control_image?:string, control_strength?:f32".to_string();
     }
     if has("image_upscale") || has("upscale") {
         return "image_base64|image_path|\"$image\"|\"$prev\", target_8k?:bool, repeats?:1|2, scale?:4|8, tile_size?:u32".to_string();

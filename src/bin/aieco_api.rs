@@ -44,6 +44,7 @@ async fn main() -> Result<()> {
     config.ensure_dirs()?;
     let hardware = HardwareProfile::load_or_probe(&config.hardware_profile_path, cli.hardware_update)?;
     let supervisor = ModelSupervisor::load(home, &config, hardware)?;
+    supervisor.set_config_path(&config_path);
     let api_token = config.load_or_create_api_token()?;
 
     if config.brain.enabled && !cli.no_model_boot && supervisor.always_load_when_idle {

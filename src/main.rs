@@ -3,10 +3,12 @@ use aiecosystem::{
     completions, config_tui,
     config::{EngineConfig, ExternalProviderKind, LogLevel, SecretStore, resolve_engine_home},
     hardware::HardwareProfile,
+    hf_minmap::{HfPullOptions, minmap_status_json, pull_batch_from_minmap, pull_from_minmap_or_hf},
     live_ui, logging, model_package,
     runtime::{self, ExternalProviderClient, ModelSupervisor},
     security, setup,
 };
+
 #[cfg(test)]
 use aiecosystem::config::ModelProfile;
 
@@ -159,12 +161,90 @@ enum Commands {
         #[command(subcommand)]
         action: ExternalCommands,
     },
+    /// Show the minimal Hugging Face model & LoRA map (models/hf_minmap.toml) and local install status.
+    Minmap {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download and register any model or LoRA from models/hf_minmap.toml or Hugging Face (owner/repo, 'primary', 'default', 'all-loras').
+    #[command(visible_alias = "download")]
+    Pull(PullArgs),
+    /// Hugging Face runtime downloader & minimal catalog commands (`aieco hf download <owner/repo|primary|default>`).
+    Hf {
+        #[command(subcommand)]
+        action: HfCommands,
+    },
+    /// Import a local .safetensors LoRA after verifying compatible image model architecture (shared across matching models).
+    ImportLora {
+        /// Path to a local .safetensors LoRA file.
+        source: PathBuf,
+        /// Optional custom LoRA name/stem.
+        #[arg(long)]
+        id: Option<String>,
+        /// Optional purpose note stored in config.json.
+        #[arg(long)]
+        purpose: Option<String>,
+        /// Import even if no installed image model matches the detected architecture.
+        #[arg(long)]
+        force: bool,
+    },
     /// Generate or install shell autocompletions (bash, zsh, install) for double-Tab support.
     Completions {
         /// Target shell or action: bash, zsh, or install.
         #[arg(default_value = "bash")]
         shell: String,
     },
+}
+
+#[derive(clap::Args, Clone)]
+struct PullArgs {
+    /// Minmap alias, HF repo (e.g. deepseek-ai/DeepSeek-V4.1-Flash-1214), 'primary', 'default', 'all-loras', or HF URL.
+    target: String,
+    /// Specific filename inside the HF repo.
+    #[arg(long)]
+    file: Option<String>,
+    /// Custom local Brain model/LoRA ID alias.
+    #[arg(long)]
+    id: Option<String>,
+    /// Entry kind: auto, model, or lora.
+    #[arg(long)]
+    kind: Option<String>,
+    /// Preferred quantization when picking from a multi-GGUF HF repo (default Q4_K_M).
+    #[arg(long)]
+    quant: Option<String>,
+    /// Purpose description stored in config/config.json.
+    #[arg(long)]
+    purpose: Option<String>,
+    /// Comma-separated capabilities (e.g. chat,thinking,vision or embeddings).
+    #[arg(long)]
+    capabilities: Option<String>,
+    /// Recommended context length.
+    #[arg(long)]
+    ctx: Option<u32>,
+    /// GPU layer offload override (-1=auto, 0=CPU).
+    #[arg(long)]
+    gpu_layers: Option<i32>,
+    /// Set the pulled model as the primary active model.
+    #[arg(long)]
+    primary: bool,
+    /// Re-download even if the file is already present locally.
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Subcommand)]
+enum HfCommands {
+    /// Download any HF repo (owner/repo), LoRA, minmap alias, 'primary', 'default', or 'all-loras'.
+    #[command(visible_alias = "pull")]
+    Download(PullArgs),
+    /// Show hf_minmap.toml entries and install status.
+    #[command(visible_alias = "list")]
+    Minmap {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download/ensure a model from HF or minmap and set it as primary_model.
+    SetPrimary(PullArgs),
 }
 
 #[derive(Subcommand)]
@@ -303,6 +383,91 @@ async fn main() -> Result<()> {
             install_home,
         } => {
             setup::prepare_install(source, install_home)?;
+            return Ok(());
+        }
+        Commands::Minmap { json }
+        | Commands::Hf {
+            action: HfCommands::Minmap { json },
+        } => {
+            let cfg_path = cli
+                .config
+                .clone()
+                .unwrap_or_else(|| setup_home.join("config/config.json"));
+            let status = minmap_status_json(&setup_home, &cfg_path)?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                println!(
+                    "HF Minmap: {} ({}/{} installed locally)",
+                    status["minmap_path"].as_str().unwrap_or("models/hf_minmap.toml"),
+                    status["installed_count"].as_u64().unwrap_or(0),
+                    status["count"].as_u64().unwrap_or(0)
+                );
+                if let Some(entries) = status["entries"].as_array() {
+                    for entry in entries {
+                        let id = entry["id"].as_str().unwrap_or("?");
+                        let kind = entry["kind"].as_str().unwrap_or("model");
+                        let repo = entry["hf_repo"].as_str().unwrap_or("");
+                        let installed = entry["installed"].as_bool().unwrap_or(false);
+                        let reg = entry["registered"].as_bool().unwrap_or(false);
+                        let mark = if installed { "INSTALLED" } else { "remote   " };
+                        let reg_tag = if reg { " registered" } else { "" };
+                        let size = entry["size_mib"]
+                            .as_f64()
+                            .map(|s| format!("{s:.1} MiB"))
+                            .unwrap_or_else(|| "-".to_string());
+                        println!("  [{mark}] {id:<44} {kind:<6} {size:>10}  {repo}{reg_tag}");
+                    }
+                }
+            }
+            return Ok(());
+        }
+        Commands::Pull(pull_args) => {
+            let cfg_path = cli
+                .config
+                .clone()
+                .unwrap_or_else(|| setup_home.join("config/config.json"));
+            run_hf_pull_cli(&setup_home, &cfg_path, pull_args).await?;
+            return Ok(());
+        }
+        Commands::Hf { action } => {
+            let cfg_path = cli
+                .config
+                .clone()
+                .unwrap_or_else(|| setup_home.join("config/config.json"));
+            match action {
+                HfCommands::Download(pull_args) => {
+                    run_hf_pull_cli(&setup_home, &cfg_path, pull_args).await?;
+                }
+                HfCommands::SetPrimary(pull_args) => {
+                    let mut p_args = pull_args.clone();
+                    p_args.primary = true;
+                    run_hf_pull_cli(&setup_home, &cfg_path, &p_args).await?;
+                }
+                HfCommands::Minmap { .. } => unreachable!(),
+            }
+            return Ok(());
+        }
+        Commands::ImportLora {
+            source,
+            id,
+            purpose,
+            force,
+        } => {
+            let cfg_path = cli
+                .config
+                .clone()
+                .unwrap_or_else(|| setup_home.join("config/config.json"));
+            let lora = model_package::import_lora_file(
+                &setup_home,
+                &cfg_path,
+                source,
+                id.as_deref(),
+                purpose.as_deref(),
+                *force,
+            )?;
+            notify_running_brain_reload(&setup_home, &cfg_path);
+            println!("{}", serde_json::to_string_pretty(&lora)?);
             return Ok(());
         }
         Commands::WriteServiceUnit {
@@ -489,6 +654,7 @@ async fn main() -> Result<()> {
     let hardware =
         HardwareProfile::load_or_probe(&config.hardware_profile_path, cli.hardware_update)?;
     let supervisor = ModelSupervisor::load(home.clone(), &config, hardware)?;
+    supervisor.set_config_path(&config_path);
     let api_token = config.load_or_create_api_token()?;
 
     match command {
@@ -715,8 +881,73 @@ async fn main() -> Result<()> {
                 config_path.display()
             );
         }
+        Commands::Minmap { .. }
+        | Commands::Pull(..)
+        | Commands::Hf { .. }
+        | Commands::ImportLora { .. } => {}
     }
     Ok(())
+}
+
+async fn run_hf_pull_cli(home: &Path, cfg_path: &Path, args: &PullArgs) -> Result<()> {
+    let norm = args.target.trim().to_ascii_lowercase();
+    if matches!(
+        norm.as_str(),
+        "default" | "defaults" | "all-default" | "all_default" | "all-loras" | "all_loras"
+    ) {
+        let results = pull_batch_from_minmap(home, cfg_path, &norm, args.force).await?;
+        notify_running_brain_reload(home, cfg_path);
+        println!("{}", serde_json::to_string_pretty(&results)?);
+        return Ok(());
+    }
+    let caps_vec = args.capabilities.as_deref().map(|s| {
+        s.split(',')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+    });
+    let result = pull_from_minmap_or_hf(
+        home,
+        cfg_path,
+        HfPullOptions {
+            target: args.target.clone(),
+            file: args.file.clone(),
+            id: args.id.clone(),
+            kind: args.kind.clone(),
+            quant: args.quant.clone(),
+            purpose: args.purpose.clone(),
+            capabilities: caps_vec.filter(|v| !v.is_empty()),
+            ctx: args.ctx,
+            gpu_layers: args.gpu_layers,
+            primary: args.primary,
+            force: args.force,
+        },
+    )
+    .await?;
+    notify_running_brain_reload(home, cfg_path);
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}
+
+fn notify_running_brain_reload(home: &Path, config_path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        let Ok(mut cfg) = EngineConfig::load_existing_or_default(config_path) else {
+            return;
+        };
+        cfg.resolve_paths(home);
+        let sock = cfg.data_dir.join("brain.sock");
+        if !sock.exists() {
+            return;
+        }
+        if let Ok(mut stream) = UnixStream::connect(&sock) {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+            let _ = stream.write_all(b"{\"action\":\"reload\"}\n");
+        }
+    }
 }
 
 #[cfg(test)]

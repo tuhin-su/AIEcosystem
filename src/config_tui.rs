@@ -352,10 +352,10 @@ mod tests {
         set_config_flag(&mut cfg, "all", true).unwrap();
         assert!(cfg.api.enabled && cfg.brain.enabled && cfg.single_model_mode);
 
-        set_config_flag(&mut cfg, "model:flux1_kontext", false).unwrap();
-        assert!(cfg.disabled_models.contains(&"flux1_kontext".to_string()));
-        set_config_flag(&mut cfg, "model:flux1_kontext", true).unwrap();
-        assert!(!cfg.disabled_models.contains(&"flux1_kontext".to_string()));
+        set_config_flag(&mut cfg, "model:qwen_image_edit", false).unwrap();
+        assert!(cfg.disabled_models.contains(&"qwen_image_edit".to_string()));
+        set_config_flag(&mut cfg, "model:qwen_image_edit", true).unwrap();
+        assert!(!cfg.disabled_models.contains(&"qwen_image_edit".to_string()));
 
         assert!(set_config_flag(&mut cfg, "nonexistent.flag", true).is_err());
     }

@@ -129,8 +129,17 @@ status: build
 python-test:
 	PYTHONPATH="$(APP_HOME)/python" python3 -m unittest discover -s "$(APP_HOME)/python/tests" -v
 
-PYTHON_PKG_DIR ?= $(APP_HOME)/python
+PYTHON_PKG_DIR ?= $(OPT_HOME)/python
 python-install:
+	@if [ "$(PYTHON_PKG_DIR)" = "$(OPT_HOME)/python" ]; then \
+		$(SUDO) install -d -m 755 "$(OPT_HOME)/python"; \
+		if command -v rsync >/dev/null 2>&1; then \
+			$(SUDO) rsync -a --delete --exclude='__pycache__/' --exclude='*.pyc' "$(APP_HOME)/python/" "$(OPT_HOME)/python/"; \
+		else \
+			$(SUDO) cp -a "$(APP_HOME)/python/." "$(OPT_HOME)/python/"; \
+		fi; \
+	fi
+	-pip3 uninstall -y aiecosystem >/dev/null 2>&1 || true
 	@USER_SITE="$$(python3 -m site --user-site)"; \
 	install -d -m 755 "$$USER_SITE"; \
 	if command -v pip3 >/dev/null 2>&1 && pip3 install --no-build-isolation --no-deps --user -e "$(PYTHON_PKG_DIR)" >/dev/null 2>&1; then \

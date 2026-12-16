@@ -32,7 +32,7 @@ mod telemetry;
 
 pub use brain::{InternalDelegationRequest, parse_internal_delegations};
 use brain::{
-    extract_latest_image_from_messages, format_model_brain_line,
+    extract_latest_image_from_messages, format_model_brain_line, format_model_mini_line,
     inject_internal_brain_system_prompt, model_delegation_param_spec, split_data_url,
     soul::{
         SoulMemoryEntry, append_soul_memory, build_soul_system_block, clear_soul_memories,
@@ -75,6 +75,152 @@ pub struct ImageGenerationOptions {
     pub control_strength: Option<f32>,
     pub control_type: Option<String>,
     pub control_net_path: Option<String>,
+    pub loras: Option<Vec<String>>,
+}
+
+pub fn split_lora_target_and_weight(raw: &str) -> (&str, Option<&str>) {
+    let s = raw.trim();
+    if let Some((left, right)) = s.rsplit_once(':') {
+        let right_t = right.trim();
+        let is_scheme = right_t.starts_with("//");
+        let is_weight_file = ["safetensors", "gguf", "pt", "bin"]
+            .iter()
+            .any(|ext| right_t.to_ascii_lowercase().ends_with(&format!(".{ext}")));
+        if !is_scheme && !is_weight_file {
+            return (left.trim(), Some(right_t));
+        }
+    }
+    (s, None)
+}
+
+pub fn parse_lora_tag_entry(raw: &str) -> Result<String> {
+    let mut s = raw.trim();
+    if let Some(inner) = s.strip_prefix("<lora:").and_then(|v| v.strip_suffix('>')) {
+        s = inner.trim();
+    }
+    if s.is_empty() {
+        bail!("LoRA name cannot be empty");
+    }
+    let (raw_stem, weight_part) = split_lora_target_and_weight(s);
+    if raw_stem.contains('\\') || raw_stem.contains("..") {
+        bail!("Invalid LoRA name '{raw_stem}'");
+    }
+    let is_hf_spec = raw_stem.starts_with("http://")
+        || raw_stem.starts_with("https://")
+        || (!raw_stem.starts_with('/') && raw_stem.contains('/'));
+    let stem = if is_hf_spec {
+        if raw_stem.starts_with('/') || raw_stem.is_empty() {
+            bail!("Invalid LoRA name '{raw_stem}'");
+        }
+        raw_stem
+    } else {
+        let local = ["safetensors", "gguf", "pt", "bin"]
+            .iter()
+            .fold(raw_stem, |acc, ext| {
+                acc.strip_suffix(&format!(".{ext}")).unwrap_or(acc)
+            })
+            .trim();
+        if local.is_empty() || local.contains('/') {
+            bail!("Invalid LoRA name '{raw_stem}'");
+        }
+        local
+    };
+    if let Some(w_str) = weight_part {
+        let w: f32 = w_str
+            .parse()
+            .with_context(|| format!("Invalid LoRA weight '{w_str}' for '{stem}'"))?;
+        if !w.is_finite() || !(-5.0..=5.0).contains(&w) {
+            bail!("LoRA weight for '{stem}' must be between -5.0 and 5.0");
+        }
+        Ok(format!("{stem}:{w}"))
+    } else {
+        Ok(stem.to_string())
+    }
+}
+
+pub fn parse_lora_list_value(raw: Option<&Value>) -> Result<Option<Vec<String>>> {
+    let Some(val) = raw.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    match val {
+        Value::String(s) => {
+            for part in s.split(',') {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() {
+                    out.push(parse_lora_tag_entry(trimmed)?);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                match item {
+                    Value::String(s) if !s.trim().is_empty() => {
+                        out.push(parse_lora_tag_entry(s)?);
+                    }
+                    Value::Object(map) => {
+                        if let Some(name) = map.get("name").or_else(|| map.get("id")).and_then(Value::as_str) {
+                            let w = map.get("weight").or_else(|| map.get("scale")).and_then(Value::as_f64);
+                            let formatted = match w {
+                                Some(val) => format!("{name}:{val}"),
+                                None => name.to_string(),
+                            };
+                            out.push(parse_lora_tag_entry(&formatted)?);
+                        } else {
+                            for (k, v) in map {
+                                if let Some(w) = v.as_f64() {
+                                    out.push(parse_lora_tag_entry(&format!("{k}:{w}"))?);
+                                }
+                            }
+                        }
+                    }
+                    _ => bail!("Each entry in 'loras' must be a string or object"),
+                }
+            }
+        }
+        Value::Object(map) => {
+            if let Some(name) = map.get("name").or_else(|| map.get("id")).and_then(Value::as_str) {
+                let w = map.get("weight").or_else(|| map.get("scale")).and_then(Value::as_f64);
+                let formatted = match w {
+                    Some(val) => format!("{name}:{val}"),
+                    None => name.to_string(),
+                };
+                out.push(parse_lora_tag_entry(&formatted)?);
+            } else {
+                for (k, v) in map {
+                    let w = v.as_f64().with_context(|| format!("LoRA '{k}' weight must be numeric"))?;
+                    out.push(parse_lora_tag_entry(&format!("{k}:{w}"))?);
+                }
+            }
+        }
+        _ => bail!("'loras' must be a string, array, or object"),
+    }
+    Ok(if out.is_empty() { None } else { Some(out) })
+}
+
+pub fn list_available_loras_in_dir(dir: &Path) -> Vec<(String, u64)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()) else {
+            continue;
+        };
+        if !matches!(ext.as_str(), "safetensors" | "gguf" | "pt" | "bin") {
+            continue;
+        }
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            items.push((stem.to_string(), size));
+        }
+    }
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    items
 }
 
 const KNOWN_EMBED_PREFIXES: [&str; 4] = [
@@ -179,8 +325,11 @@ fn write_temp_png_from_base64(raw_b64: &str, dest: &Path) -> Result<()> {
 fn build_sd_image_gen_args(
     model_path: &str,
     encoder_path: &str,
+    encoder_mmproj_path: Option<&str>,
     vae_path: &str,
     clip_l_path: Option<&str>,
+    lora_dir_path: Option<&str>,
+    default_loras: Option<&[String]>,
     model_architecture: Option<&str>,
     encoder_architecture: Option<&str>,
     prompt: &str,
@@ -200,23 +349,73 @@ fn build_sd_image_gen_args(
         model_architecture,
         Some("flux_kontext" | "kontext" | "flux1_kontext")
     );
+    let is_qwen_image = matches!(
+        model_architecture,
+        Some("qwen_image" | "qwen_image_edit" | "qwen2vl_image")
+    );
     let uses_t5xxl = is_chroma
         || is_kontext
         || matches!(model_architecture, Some("flux1" | "flux"))
         || matches!(encoder_architecture, Some("t5xxl"));
+    let mut effective_prompt = prompt.to_string();
+    let requested_loras = options
+        .loras
+        .as_deref()
+        .filter(|l| !l.is_empty())
+        .or(default_loras);
+    if let Some(loras) = requested_loras
+        && !loras.is_empty()
+        && !effective_prompt.contains("<lora:")
+    {
+        for lora in loras {
+            let trimmed = lora.trim();
+            if !trimmed.is_empty() {
+                if trimmed.contains(':') {
+                    effective_prompt.push_str(&format!(" <lora:{trimmed}>"));
+                } else {
+                    effective_prompt.push_str(&format!(" <lora:{trimmed}:1.0>"));
+                }
+            }
+        }
+    }
+    let has_lightning_4 = effective_prompt.contains("Lightning-4steps");
+    let has_lightning_8 = effective_prompt.contains("Lightning-8steps");
+    let has_nsfw_lora = effective_prompt.contains("nsfw-lora")
+        || effective_prompt.contains("Snofs")
+        || effective_prompt.contains("SEXGOD");
     let steps = options
         .steps
         .unwrap_or(if is_chroma {
             24
         } else if is_kontext {
             20
+        } else if is_qwen_image {
+            if has_lightning_4 {
+                4
+            } else if has_lightning_8 {
+                8
+            } else {
+                16
+            }
         } else {
             16
         })
         .clamp(1, 100);
     let cfg_scale = options
         .cfg_scale
-        .unwrap_or(if is_chroma { 3.8 } else { 1.0 })
+        .unwrap_or(if is_chroma {
+            3.8
+        } else if is_qwen_image {
+            if has_lightning_4 || has_lightning_8 {
+                1.0
+            } else if has_nsfw_lora {
+                3.5
+            } else {
+                2.5
+            }
+        } else {
+            1.0
+        })
         .clamp(0.0, 30.0);
     let encoder_flag = if uses_t5xxl { "--t5xxl" } else { "--llm" };
     let sampler = match options.sampling_method.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -228,6 +427,7 @@ fn build_sd_image_gen_args(
         }
         None => "euler".to_string(),
     };
+    let wants_lora_dir = effective_prompt.contains("<lora:");
     let mut args = vec![
         "--diffusion-model".to_string(),
         model_path.to_string(),
@@ -236,7 +436,7 @@ fn build_sd_image_gen_args(
         "--vae".to_string(),
         vae_path.to_string(),
         "--prompt".to_string(),
-        prompt.to_string(),
+        effective_prompt,
         "--steps".to_string(),
         steps.to_string(),
         "--cfg-scale".to_string(),
@@ -250,9 +450,19 @@ fn build_sd_image_gen_args(
         "--threads".to_string(),
         threads.to_string(),
     ];
+    if let Some(mmproj) = encoder_mmproj_path.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--llm_vision".to_string());
+        args.push(mmproj.to_string());
+    }
     if let Some(clip_l) = clip_l_path.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--clip_l".to_string());
         args.push(clip_l.to_string());
+    }
+    if wants_lora_dir
+        && let Some(lora_dir) = lora_dir_path.map(str::trim).filter(|s| !s.is_empty())
+    {
+        args.push("--lora-model-dir".to_string());
+        args.push(lora_dir.to_string());
     }
     if let Some(neg) = options.negative_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         args.push("-n".to_string());
@@ -261,6 +471,13 @@ fn build_sd_image_gen_args(
     if is_chroma {
         args.push("--model-args".to_string());
         args.push("chroma_use_dit_mask=false".to_string());
+    } else if is_qwen_image {
+        args.push("--model-args".to_string());
+        args.push("qwen_image_zero_cond_t=true".to_string());
+        args.push("--flow-shift".to_string());
+        args.push("3".to_string());
+        args.push("--attn-type".to_string());
+        args.push("off,diffusion=flash".to_string());
     }
     if let Some(guidance) = options.guidance.or_else(|| is_kontext.then_some(2.5)) {
         args.push("--guidance".to_string());
@@ -343,6 +560,9 @@ pub struct ModelSupervisor {
     soul_memory_path: PathBuf,
     secrets_file: PathBuf,
     external_providers: std::sync::RwLock<std::collections::BTreeMap<String, ExternalProviderConfig>>,
+    dynamic_models: std::sync::RwLock<Vec<ManifestModel>>,
+    dynamic_loras: std::sync::RwLock<std::collections::BTreeMap<String, crate::config::RegisteredLora>>,
+    config_path: std::sync::RwLock<PathBuf>,
     pub always_load_when_idle: bool,
     pub idle_unload_secs: u64,
     pub disable_thinking: bool,
@@ -430,6 +650,12 @@ pub fn load_effective_manifest(
             if let Some(ref clip_l_path) = override_cfg.clip_l_path {
                 model.clip_l_path = (!clip_l_path.trim().is_empty()).then(|| clip_l_path.clone());
             }
+            if let Some(ref lora_dir) = override_cfg.lora_dir {
+                model.lora_dir = (!lora_dir.trim().is_empty()).then(|| lora_dir.clone());
+            }
+            if let Some(ref default_loras) = override_cfg.default_loras {
+                model.default_loras = Some(default_loras.clone());
+            }
             if let Some(ref encoder_id) = override_cfg.encoder_model_id {
                 model.encoder_model_id =
                     (!encoder_id.trim().is_empty()).then(|| encoder_id.clone());
@@ -451,6 +677,10 @@ pub fn load_effective_manifest(
             }
             if let Some(ref capabilities) = override_cfg.capabilities {
                 model.capabilities = Some(capabilities.clone());
+            }
+            if let Some(ref architecture) = override_cfg.architecture {
+                model.architecture =
+                    (!architecture.trim().is_empty()).then(|| architecture.clone());
             }
             if let Some(recommended_ctx) = override_cfg.recommended_ctx {
                 model.recommended_ctx = Some(recommended_ctx);
@@ -516,6 +746,12 @@ pub fn load_effective_manifest(
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_string),
+                lora_dir: override_cfg
+                    .lora_dir
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string),
+                default_loras: override_cfg.default_loras.clone(),
                 encoder_model_id: override_cfg
                     .encoder_model_id
                     .as_deref()
@@ -534,7 +770,11 @@ pub fn load_effective_manifest(
                     .clone()
                     .unwrap_or_else(default_tier),
                 capabilities: override_cfg.capabilities.clone(),
-                architecture: None,
+                architecture: override_cfg
+                    .architecture
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string),
                 device: None,
                 context_limit: None,
                 recommended_ctx: override_cfg.recommended_ctx,
@@ -983,6 +1223,9 @@ impl ModelSupervisor {
         };
 
         Ok(Arc::new(Self {
+            dynamic_models: std::sync::RwLock::new(manifest.models.clone()),
+            dynamic_loras: std::sync::RwLock::new(config.loras.clone()),
+            config_path: std::sync::RwLock::new(root_dir.join("config/config.json")),
             root_dir,
             manifest,
             hardware,
@@ -1044,7 +1287,7 @@ impl ModelSupervisor {
     /// Promotes any available chat-capable model named in a request to act as the
     /// active primary model until the engine unloads on idle or switches again.
     pub fn activate_request_primary(&self, model_id: &str) {
-        let Some(model) = self.find_available_model(model_id) else {
+        let Some(model) = self.find_available_runtime_model(model_id) else {
             return;
         };
         let is_chat_capable = matches!(
@@ -1089,6 +1332,8 @@ impl ModelSupervisor {
             mmproj_path: model.mmproj_path.clone(),
             vae_path: model.vae_path.clone(),
             clip_l_path: model.clip_l_path.clone(),
+            lora_dir: model.lora_dir.clone(),
+            default_loras: model.default_loras.clone(),
             encoder_model_id: model.encoder_model_id.clone(),
             prompt_model_id: model.prompt_model_id.clone(),
             purpose: model.purpose.clone(),
@@ -1096,6 +1341,7 @@ impl ModelSupervisor {
             mmproj_size_mib: (mmproj_size_mib > 0.0).then_some(mmproj_size_mib),
             tier: Some(model.tier.clone()),
             capabilities: model.capabilities.clone(),
+            architecture: model.architecture.clone(),
             recommended_ctx: model.recommended_ctx,
             gpu_layers: model.gpu_layers,
             kv_in_ram: model.kv_in_ram,
@@ -1111,6 +1357,11 @@ impl ModelSupervisor {
     pub fn reload_brain_config(&self, config_path: &Path) -> Result<BrainModulesConfig> {
         let mut cfg = EngineConfig::load_existing_or_default(config_path)?;
         cfg.resolve_paths(&self.root_dir);
+        *self.config_path.write().unwrap() = config_path.to_path_buf();
+        if let Ok((next_manifest, _)) = load_effective_manifest(&self.root_dir, &cfg) {
+            *self.dynamic_models.write().unwrap() = next_manifest.models;
+        }
+        *self.dynamic_loras.write().unwrap() = cfg.loras.clone();
         *self.brain_config.write().unwrap() = cfg.brain.clone();
         *self.soul_path.write().unwrap() = cfg.soul_path.clone();
         *self.external_providers.write().unwrap() = cfg.external_providers.clone();
@@ -1351,15 +1602,18 @@ impl ModelSupervisor {
     }
 
     pub fn build_self_state_summary(&self, active_model_id: &str) -> String {
-        let active_model = self.find_available_model(active_model_id);
+        let active_model = self.find_available_runtime_model(active_model_id);
         let active_caps = active_model
+            .as_ref()
             .and_then(|m| m.capabilities.as_deref())
             .map(|c| c.join(", "))
             .unwrap_or_else(|| "chat".to_string());
         let active_backend = active_model
+            .as_ref()
             .and_then(|m| m.backend.as_deref())
             .unwrap_or("llama");
         let active_purpose = active_model
+            .as_ref()
             .and_then(|m| m.purpose.as_deref())
             .unwrap_or("General local assistant");
 
@@ -1375,12 +1629,17 @@ impl ModelSupervisor {
         let gaming_now = *self.gaming_active.lock().unwrap();
         let on_ac = *self.on_ac_power.lock().unwrap();
         let available: Vec<String> = self
-            .available_models()
+            .available_runtime_models()
+            .into_iter()
             .map(|m| {
                 let caps = m.capabilities.as_deref().unwrap_or(&[]).join(",");
                 format!("{}[{}]", m.id, caps)
             })
             .collect();
+        let lora_count = self
+            .all_available_loras_json()
+            .as_array()
+            .map_or(0, Vec::len);
         let cfg = self.brain_config();
 
         [
@@ -1399,7 +1658,7 @@ impl ModelSupervisor {
                 }
             ),
             format!(
-                "- Engine Brain: primary={} | coupled_brain={} | modules(vision={}, image_gen={}, ocr={}, embed={}, upscale={}, seg={}, features={}) | peer_models=[{}]",
+                "- Engine Brain: primary={} | coupled_brain={} | shared_loras={lora_count} | modules(vision={}, image_gen={}, ocr={}, embed={}, upscale={}, seg={}, features={}) | peer_models=[{}]",
                 self.primary_model_id(),
                 cfg.enabled && cfg.internal_brain,
                 cfg.vision,
@@ -1599,6 +1858,40 @@ impl ModelSupervisor {
         model.enabled && self.is_module_enabled_for(model)
     }
 
+    pub fn set_config_path(&self, config_path: &Path) {
+        *self.config_path.write().unwrap() = config_path.to_path_buf();
+    }
+
+    pub fn config_path_snapshot(&self) -> PathBuf {
+        self.config_path.read().unwrap().clone()
+    }
+
+    pub fn runtime_models_snapshot(&self) -> Vec<ManifestModel> {
+        self.dynamic_models.read().unwrap().clone()
+    }
+
+    pub fn find_runtime_model(&self, id: &str) -> Option<ManifestModel> {
+        self.dynamic_models
+            .read()
+            .unwrap()
+            .iter()
+            .find(|model| model.id == id && model.enabled)
+            .cloned()
+    }
+
+    pub fn available_runtime_models(&self) -> Vec<ManifestModel> {
+        self.runtime_models_snapshot()
+            .into_iter()
+            .filter(|model| self.model_is_available(model))
+            .collect()
+    }
+
+    pub fn find_available_runtime_model(&self, id: &str) -> Option<ManifestModel> {
+        self.available_runtime_models()
+            .into_iter()
+            .find(|model| model.id == id)
+    }
+
     pub fn find_model(&self, id: &str) -> Option<&ManifestModel> {
         self.manifest
             .models
@@ -1628,8 +1921,28 @@ impl ModelSupervisor {
                 .clip_l_path
                 .as_deref()
                 .is_some_and(|path| !self.resolve_rel_path(path).is_file())
+            || model
+                .lora_dir
+                .as_deref()
+                .is_some_and(|path| !self.resolve_rel_path(path).is_dir())
         {
             return false;
+        }
+        if let (Some(lora_dir), Some(default_loras)) =
+            (model.lora_dir.as_deref(), model.default_loras.as_deref())
+        {
+            let dir_path = self.resolve_rel_path(lora_dir);
+            for tag in default_loras {
+                let stem = tag.split(':').next().unwrap_or("").trim();
+                if !stem.is_empty() {
+                    let has_file = ["safetensors", "gguf", "pt", "bin"]
+                        .iter()
+                        .any(|ext| dir_path.join(format!("{stem}.{ext}")).is_file());
+                    if !has_file {
+                        return false;
+                    }
+                }
+            }
         }
         if model.backend.as_deref() == Some("stable_diffusion")
             && model.supports("image_generation")
@@ -1645,7 +1958,7 @@ impl ModelSupervisor {
             return false;
         }
         if let Some(encoder_id) = model.encoder_model_id.as_deref() {
-            let Some(encoder) = self.find_model(encoder_id) else {
+            let Some(encoder) = self.find_runtime_model(encoder_id) else {
                 return false;
             };
             if !self.resolve_rel_path(&encoder.path).is_file()
@@ -1678,7 +1991,8 @@ impl ModelSupervisor {
     }
 
     pub fn explain_unavailable_model(&self, id: &str) -> String {
-        let Some(model) = self.manifest.models.iter().find(|model| model.id == id) else {
+        let runtime_models = self.runtime_models_snapshot();
+        let Some(model) = runtime_models.iter().find(|model| model.id == id) else {
             return format!("Unknown model id '{id}'");
         };
         if !model.enabled {
@@ -1711,20 +2025,17 @@ impl ModelSupervisor {
     }
 
     pub fn default_model_for_capability(&self, capability: &str) -> Result<String> {
-        if let Some(primary) = self.find_available_model(&self.primary_model_id)
+        if let Some(primary) = self.find_available_runtime_model(&self.primary_model_id)
             && primary.supports(capability)
         {
             return Ok(primary.id.clone());
         }
-        if let Some(model) = self
-            .available_models()
-            .find(|model| model.supports(capability))
-        {
+        let runtime_avail = self.available_runtime_models();
+        if let Some(model) = runtime_avail.iter().find(|model| model.supports(capability)) {
             return Ok(model.id.clone());
         }
-        let matching = self
-            .manifest
-            .models
+        let all_models = self.runtime_models_snapshot();
+        let matching = all_models
             .iter()
             .filter(|model| model.supports(capability))
             .collect::<Vec<_>>();
@@ -1902,9 +2213,8 @@ impl ModelSupervisor {
             return Ok(());
         }
         let model = self
-            .find_available_model(model_id)
-            .with_context(|| self.explain_unavailable_model(model_id))?
-            .clone();
+            .find_available_runtime_model(model_id)
+            .with_context(|| self.explain_unavailable_model(model_id))?;
         self.unload_cpu_model();
         std::thread::sleep(Duration::from_millis(80));
         if is_local_port_alive(self.cpu_port) {
@@ -1936,9 +2246,8 @@ impl ModelSupervisor {
             return Ok(());
         }
         let model = self
-            .find_available_model(model_id)
-            .with_context(|| self.explain_unavailable_model(model_id))?
-            .clone();
+            .find_available_runtime_model(model_id)
+            .with_context(|| self.explain_unavailable_model(model_id))?;
         self.unload_secondary_gpu_model();
         std::thread::sleep(Duration::from_millis(80));
         if is_local_port_alive(self.secondary_gpu_port) {
@@ -1982,7 +2291,8 @@ impl ModelSupervisor {
         force_cpu_only: bool,
     ) -> Result<()> {
         if self
-            .find_available_model(model_id)
+            .find_available_runtime_model(model_id)
+            .as_ref()
             .is_some_and(ManifestModel::is_external)
         {
             return Ok(());
@@ -2037,9 +2347,8 @@ impl ModelSupervisor {
         }
 
         let model = self
-            .find_available_model(&target_id)
-            .with_context(|| self.explain_unavailable_model(&target_id))?
-            .clone();
+            .find_available_runtime_model(&target_id)
+            .with_context(|| self.explain_unavailable_model(&target_id))?;
 
         // Evict previous GPU models before measuring live free VRAM so swapped models don't collide on CUDA memory.
         self.unload_gpu_slots();
@@ -2605,9 +2914,8 @@ impl ModelSupervisor {
         self.emit_live_event("REQ", Some(&chosen), format!("api/chat max_tokens={max_tokens}"));
 
         let chosen_model = self
-            .find_available_model(&chosen)
-            .with_context(|| self.explain_unavailable_model(&chosen))?
-            .clone();
+            .find_available_runtime_model(&chosen)
+            .with_context(|| self.explain_unavailable_model(&chosen))?;
         if chosen_model.is_external() {
             let spec = self.resolve_external_spec(&chosen_model)?;
             let lease = OwnedChatLease {
@@ -2722,9 +3030,8 @@ impl ModelSupervisor {
 
     async fn spawn_ephemeral_server(&self, model_id: &str) -> Result<(u16, EphemeralServerHandle)> {
         let model = self
-            .find_available_model(model_id)
-            .with_context(|| self.explain_unavailable_model(model_id))?
-            .clone();
+            .find_available_runtime_model(model_id)
+            .with_context(|| self.explain_unavailable_model(model_id))?;
         let ephemeral_port = self.primary_port + 10;
         let live_free = current_free_vram_mib().or(Some(0));
         let (mc, _ctx, _ngl, _nkvo, _cpu_only) =
@@ -2752,9 +3059,13 @@ impl ModelSupervisor {
         max_tokens: u32,
     ) -> Result<Value> {
         let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
-        let model = self.find_model(model_id);
-        let is_ocr = model.is_some_and(|m| m.backend.as_deref() == Some("llama_ocr2"));
-        let is_thinking = model.is_some_and(ManifestModel::is_thinking_model);
+        let model = self.find_runtime_model(model_id);
+        let is_ocr = model
+            .as_ref()
+            .is_some_and(|m| m.backend.as_deref() == Some("llama_ocr2"));
+        let is_thinking = model
+            .as_ref()
+            .is_some_and(ManifestModel::is_thinking_model);
         let (top_p, min_p, repeat_penalty, presence_penalty, frequency_penalty) = if is_ocr {
             (1.0, 0.0, 1.0, 0.0, 0.0)
         } else if is_thinking {
@@ -2852,7 +3163,7 @@ impl ModelSupervisor {
             .get("tools")
             .and_then(Value::as_array)
             .is_some_and(|arr| !arr.is_empty());
-        let has_other_models = self.available_models().any(|m| {
+        let has_other_models = self.available_runtime_models().into_iter().any(|m| {
             m.id != model_id
                 && allowed_models
                     .as_ref()
@@ -2976,10 +3287,14 @@ impl ModelSupervisor {
         let mut exchange = DelegationExchangeState::default();
         let mut accumulated_soul_memories: Vec<Value> = Vec::new();
         let caller_supports_vision = self
-            .find_available_model(model_id)
+            .find_available_runtime_model(model_id)
             .is_some_and(|m| m.supports("vision"));
 
-        for hop in 0..=max_hops {
+        let mut hop: usize = 0;
+        let mut inspects_used: usize = 0;
+        const MAX_FREE_INSPECTS: usize = 4;
+
+        while hop <= max_hops {
             // Keep decision hops non-streaming so we can intercept <aieco_delegate>;
             // if we already delegated and reached the final hop, allow native streaming.
             let use_native_stream = original_stream
@@ -3020,110 +3335,156 @@ impl ModelSupervisor {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    if hop < max_hops
-                        && let Some(reqs) = parse_internal_delegations(&content)
-                    {
-                        let mut combined_results = Vec::new();
-                        for req in reqs {
-                            let target_ref = req.model.trim();
-                            let resolved_id = self
-                                .resolve_brain_target_id(target_ref)
-                                .unwrap_or_else(|| target_ref.to_string());
-                            if resolved_id == model_id {
-                                flow.stage(
-                                    LogLevel::Warn,
-                                    "route",
-                                    format!("skipped self-delegation {model_id} -> {model_id}"),
-                                );
-                                combined_results.push(format!(
-                                    "[AIECO_DELEGATION_ERROR model=\"{resolved_id}\"]Cannot delegate to yourself. Answer the user directly or choose a different peer model.[/AIECO_DELEGATION_ERROR]"
-                                ));
-                                continue;
-                            }
-                            if let Some(ref allowed) = allowed_models
-                                && !allowed.iter().any(|a| a == &resolved_id)
-                            {
-                                flow.stage(
-                                    LogLevel::Warn,
-                                    "route",
-                                    format!("blocked out-of-scope delegation {model_id} -> {resolved_id}"),
-                                );
-                                combined_results.push(format!(
-                                    "[AIECO_DELEGATION_ERROR model=\"{resolved_id}\"]Model '{resolved_id}' is outside the caller's allowed_models scope.[/AIECO_DELEGATION_ERROR]"
-                                ));
-                                continue;
-                            }
-
-                            if flow.is_active() {
-                                let pass_summary = format_delegation_pass_summary(&req, &exchange);
-                                flow.pass(
-                                    model_id,
-                                    &resolved_id,
-                                    format!("hop={}, {pass_summary}", hop + 1),
-                                );
-                            }
-                            self.emit_live_event(
-                                "DELEGATE",
-                                Some(&resolved_id),
-                                format!("{model_id} -> {resolved_id} (in-process)"),
-                            );
-                            let remaining_hops = max_hops.saturating_sub(hop + 1);
-                            match self
-                                .execute_internal_delegation(
-                                    &resolved_id,
-                                    model_id,
-                                    &req,
-                                    &working_messages,
-                                    suppress_thinking,
-                                    soul_active,
-                                    allowed_models.as_deref(),
-                                    remaining_hops,
-                                    &mut flow,
-                                    &mut exchange,
-                                )
-                                .await
-                            {
-                                Ok(output) => {
-                                    delegation_chain.push(resolved_id.clone());
-                                    combined_results.push(format!(
-                                        "[AIECO_DELEGATION_RESULT model=\"{resolved_id}\"]\n{output}\n[/AIECO_DELEGATION_RESULT]"
-                                    ));
+                    if let Some(reqs) = parse_internal_delegations(&content) {
+                        let all_inspect = reqs.iter().all(|r| r.inspect_targets().is_some());
+                        if all_inspect && inspects_used < MAX_FREE_INSPECTS {
+                            let mut targets = Vec::new();
+                            for r in &reqs {
+                                if let Some(list) = r.inspect_targets() {
+                                    targets.extend(list);
                                 }
-                                Err(err) => {
+                            }
+                            let details = self.inspect_peers_details(
+                                model_id,
+                                &targets,
+                                allowed_models.as_deref(),
+                            );
+                            inspects_used += 1;
+                            flow.stage(
+                                LogLevel::Info,
+                                "inspect",
+                                format!(
+                                    "{model_id} asked peer details [{}] ({} chars, free_inspect={inspects_used}/{MAX_FREE_INSPECTS})",
+                                    targets.join(", "),
+                                    details.len()
+                                ),
+                            );
+                            self.emit_live_event(
+                                "INSPECT",
+                                Some(model_id),
+                                format!("Inspected peers [{}]", targets.join(", ")),
+                            );
+                            working_messages.push(json!({"role": "assistant", "content": content}));
+                            working_messages.push(json!({"role": "user", "content": details}));
+                            continue;
+                        }
+                        if hop < max_hops {
+                            let mut combined_results = Vec::new();
+                            let mut ran_peer = false;
+                            for req in reqs {
+                                if let Some(targets) = req.inspect_targets() {
+                                    let details = self.inspect_peers_details(
+                                        model_id,
+                                        &targets,
+                                        allowed_models.as_deref(),
+                                    );
+                                    combined_results.push(details);
+                                    continue;
+                                }
+                                let target_ref = req.model.trim();
+                                let resolved_id = self
+                                    .resolve_brain_target_id(target_ref)
+                                    .unwrap_or_else(|| target_ref.to_string());
+                                if resolved_id == model_id {
                                     flow.stage(
                                         LogLevel::Warn,
                                         "route",
-                                        format!("{resolved_id} -> {model_id} error: {err}"),
-                                    );
-                                    tracing::warn!(
-                                        "Internal brain delegation '{model_id}' -> '{resolved_id}' failed: {err}"
+                                        format!("skipped self-delegation {model_id} -> {model_id}"),
                                     );
                                     combined_results.push(format!(
-                                        "[AIECO_DELEGATION_ERROR model=\"{resolved_id}\"]{err}[/AIECO_DELEGATION_ERROR]"
+                                        "[AIECO_DELEGATION_ERROR model=\"{resolved_id}\"]Cannot delegate to yourself. Answer the user directly or choose a different peer model.[/AIECO_DELEGATION_ERROR]"
                                     ));
+                                    continue;
+                                }
+                                if let Some(ref allowed) = allowed_models
+                                    && !allowed.iter().any(|a| a == &resolved_id)
+                                {
+                                    flow.stage(
+                                        LogLevel::Warn,
+                                        "route",
+                                        format!("blocked out-of-scope delegation {model_id} -> {resolved_id}"),
+                                    );
+                                    combined_results.push(format!(
+                                        "[AIECO_DELEGATION_ERROR model=\"{resolved_id}\"]Model '{resolved_id}' is outside the caller's allowed_models scope.[/AIECO_DELEGATION_ERROR]"
+                                    ));
+                                    continue;
+                                }
+
+                                if flow.is_active() {
+                                    let pass_summary = format_delegation_pass_summary(&req, &exchange);
+                                    flow.pass(
+                                        model_id,
+                                        &resolved_id,
+                                        format!("hop={}, {pass_summary}", hop + 1),
+                                    );
+                                }
+                                self.emit_live_event(
+                                    "DELEGATE",
+                                    Some(&resolved_id),
+                                    format!("{model_id} -> {resolved_id} (in-process)"),
+                                );
+                                ran_peer = true;
+                                let remaining_hops = max_hops.saturating_sub(hop + 1);
+                                match self
+                                    .execute_internal_delegation(
+                                        &resolved_id,
+                                        model_id,
+                                        &req,
+                                        &working_messages,
+                                        suppress_thinking,
+                                        soul_active,
+                                        allowed_models.as_deref(),
+                                        remaining_hops,
+                                        &mut flow,
+                                        &mut exchange,
+                                    )
+                                    .await
+                                {
+                                    Ok(output) => {
+                                        delegation_chain.push(resolved_id.clone());
+                                        combined_results.push(format!(
+                                            "[AIECO_DELEGATION_RESULT model=\"{resolved_id}\"]\n{output}\n[/AIECO_DELEGATION_RESULT]"
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        flow.stage(
+                                            LogLevel::Warn,
+                                            "route",
+                                            format!("{resolved_id} -> {model_id} error: {err}"),
+                                        );
+                                        tracing::warn!(
+                                            "Internal brain delegation '{model_id}' -> '{resolved_id}' failed: {err}"
+                                        );
+                                        combined_results.push(format!(
+                                            "[AIECO_DELEGATION_ERROR model=\"{resolved_id}\"]{err}[/AIECO_DELEGATION_ERROR]"
+                                        ));
+                                    }
                                 }
                             }
-                        }
-
-                        working_messages.push(json!({"role": "assistant", "content": content}));
-                        let synthesis_text = format!(
-                            "{}\nSynthesize these peer results seamlessly as one unified brain (or issue another <aieco_delegate> step if refinement is needed) and answer the user directly without exposing internal tags.",
-                            combined_results.join("\n\n")
-                        );
-                        let hop_images = std::mem::take(&mut exchange.hop_images_for_caller);
-                        if caller_supports_vision && !hop_images.is_empty() {
-                            let mut parts = vec![json!({"type": "text", "text": synthesis_text})];
-                            for (mime, b64) in hop_images {
-                                parts.push(json!({
-                                    "type": "image_url",
-                                    "image_url": {"url": format!("data:{mime};base64,{b64}")}
-                                }));
+                            if ran_peer {
+                                hop += 1;
                             }
-                            working_messages.push(json!({"role": "user", "content": parts}));
-                        } else {
-                            working_messages.push(json!({"role": "user", "content": synthesis_text}));
+
+                            working_messages.push(json!({"role": "assistant", "content": content}));
+                            let synthesis_text = format!(
+                                "{}\nSynthesize these peer results seamlessly as one unified brain (or issue another <aieco_delegate> step if refinement is needed) and answer the user directly without exposing internal tags.",
+                                combined_results.join("\n\n")
+                            );
+                            let hop_images = std::mem::take(&mut exchange.hop_images_for_caller);
+                            if caller_supports_vision && !hop_images.is_empty() {
+                                let mut parts = vec![json!({"type": "text", "text": synthesis_text})];
+                                for (mime, b64) in hop_images {
+                                    parts.push(json!({
+                                        "type": "image_url",
+                                        "image_url": {"url": format!("data:{mime};base64,{b64}")}
+                                    }));
+                                }
+                                working_messages.push(json!({"role": "user", "content": parts}));
+                            } else {
+                                working_messages.push(json!({"role": "user", "content": synthesis_text}));
+                            }
+                            continue;
                         }
-                        continue;
                     }
 
                     if !delegation_chain.is_empty() {
@@ -3255,7 +3616,7 @@ impl ModelSupervisor {
             .unwrap_or(false);
         let soul_capture_active = self.soul_enabled() && !suppress_soul;
         let is_ocr_backend = self
-            .find_available_model(model_id)
+            .find_available_runtime_model(model_id)
             .is_some_and(|m| m.backend.as_deref() == Some("llama_ocr2"));
         if is_ocr_backend
             && let Some(obj) = payload.as_object_mut()
@@ -3266,13 +3627,13 @@ impl ModelSupervisor {
         }
         let (placement, external_model_opt) = {
             let model = self
-                .find_available_model(model_id)
+                .find_available_runtime_model(model_id)
                 .with_context(|| self.explain_unavailable_model(model_id))?;
             let gaming_now = *self.gaming_active.lock().unwrap();
             let live_free = current_free_vram_mib();
-            let placement = self.plan_model_placement_with_vram(model, live_free, gaming_now);
+            let placement = self.plan_model_placement_with_vram(&model, live_free, gaming_now);
             let ext_spec = if matches!(placement, PlacementTarget::ExternalRemote { .. }) {
-                Some(self.resolve_external_spec(model)?)
+                Some(self.resolve_external_spec(&model)?)
             } else {
                 None
             };
@@ -3478,9 +3839,8 @@ impl ModelSupervisor {
 
     async fn embed_raw(&self, model_id: &str, inputs: &[String]) -> Result<Value> {
         let model_snapshot = self
-            .find_available_model(model_id)
-            .with_context(|| self.explain_unavailable_model(model_id))?
-            .clone();
+            .find_available_runtime_model(model_id)
+            .with_context(|| self.explain_unavailable_model(model_id))?;
         if model_snapshot.is_external() {
             if !model_snapshot.supports("embeddings") {
                 bail!("External model '{model_id}' is not configured for embeddings");
@@ -3724,13 +4084,17 @@ impl ModelSupervisor {
         source: &str,
         outer_flow: Option<&mut FlowTrace>,
     ) -> Result<ImageGenerationResult> {
+        let lora_summary = match options.loras.as_deref().filter(|l| !l.is_empty()) {
+            Some(l) => l.join(","),
+            None => "none".to_string(),
+        };
         let mut owned_flow = if outer_flow.is_none() {
             Some(FlowTrace::start(
                 self.active_logger(),
                 source,
                 model_id,
                 &format!(
-                    "size={width}x{height}, refs={}, init={}, enhance={enhance_prompt}",
+                    "size={width}x{height}, refs={}, init={}, loras=[{lora_summary}], enhance={enhance_prompt}",
                     options.ref_images_base64.len(),
                     options.init_image_base64.is_some()
                 ),
@@ -3761,9 +4125,8 @@ impl ModelSupervisor {
             format!("sd-cli {width}x{height} refs={ref_count}"),
         );
         let model = self
-            .find_available_model(model_id)
-            .with_context(|| self.explain_unavailable_model(model_id))?
-            .clone();
+            .find_available_runtime_model(model_id)
+            .with_context(|| self.explain_unavailable_model(model_id))?;
         if model.backend.as_deref() != Some("stable_diffusion") {
             if let Some(f) = flow_ref.as_deref_mut() {
                 f.fail("Model not configured for image generation");
@@ -3775,13 +4138,13 @@ impl ModelSupervisor {
             .as_deref()
             .context("Image model has no text encoder configured")?;
         let encoder = self
-            .find_model(encoder_id)
+            .find_runtime_model(encoder_id)
             .with_context(|| self.explain_unavailable_model(encoder_id))?;
         let mut final_prompt = prompt.trim().to_string();
         let mut model_chain = Vec::new();
         if enhance_prompt {
             if let Some(prompt_model_id) = model.prompt_model_id.as_deref() {
-                if let Some(prompt_model) = self.find_available_model(prompt_model_id) {
+                if let Some(prompt_model) = self.find_available_runtime_model(prompt_model_id) {
                     if prompt_model.supports("chat")
                         && (!has_conditioning || prompt_model.supports("vision"))
                     {
@@ -3883,15 +4246,151 @@ impl ModelSupervisor {
             .clip_l_path
             .as_deref()
             .map(|p| self.resolve_rel_path(p));
+        let encoder_mmproj_path = encoder
+            .mmproj_path
+            .as_deref()
+            .map(|p| self.resolve_rel_path(p));
+        let lora_dir_path = model
+            .lora_dir
+            .as_deref()
+            .map(|p| self.resolve_rel_path(p));
         for required in [&model_path, &encoder_path, &vae_path] {
             if !required.is_file() {
                 bail!("Image generation asset is missing: {}", required.display());
             }
         }
+        if let Some(ref mm) = encoder_mmproj_path
+            && !mm.is_file()
+        {
+            bail!("Image encoder mmproj asset is missing: {}", mm.display());
+        }
         if let Some(ref clip_l) = clip_l_path
             && !clip_l.is_file()
         {
             bail!("Image generation CLIP-L asset is missing: {}", clip_l.display());
+        }
+        let mut effective_options = options.clone();
+        let req_has_loras = effective_options
+            .loras
+            .as_ref()
+            .is_some_and(|v| !v.is_empty());
+        let shared_lora_pool = self.shared_lora_dir();
+        let lora_dir_path = lora_dir_path.or_else(|| {
+            (req_has_loras && shared_lora_pool.is_dir()).then(|| shared_lora_pool.clone())
+        });
+        if let Some(ref ldir) = lora_dir_path {
+            if let Some(req_loras) = effective_options.loras.as_mut() {
+                let mut avail = if ldir.is_dir() {
+                    list_available_loras_in_dir(ldir)
+                } else {
+                    Vec::new()
+                };
+                for tag in req_loras.iter_mut() {
+                    let normalized = parse_lora_tag_entry(tag)?;
+                    let (target, weight_opt) = split_lora_target_and_weight(&normalized);
+                    let mut matched_stem = avail
+                        .iter()
+                        .find(|(n, _)| n == target)
+                        .map(|(n, _)| n.clone());
+                    if matched_stem.is_none()
+                        && shared_lora_pool.is_dir()
+                        && shared_lora_pool != *ldir
+                        && let Some(shared_file) = Self::find_lora_file_in_dir(&shared_lora_pool, target)
+                    {
+                        self.verify_lora_compatible_for_model(&model, target, Some(&shared_file))?;
+                        std::fs::create_dir_all(ldir)?;
+                        if let Some(fname) = shared_file.file_name() {
+                            let link_dest = ldir.join(fname);
+                            if !link_dest.exists() {
+                                #[cfg(unix)]
+                                let _ = std::os::unix::fs::symlink(&shared_file, &link_dest);
+                                #[cfg(not(unix))]
+                                let _ = std::fs::copy(&shared_file, &link_dest);
+                            }
+                            avail = list_available_loras_in_dir(ldir);
+                            matched_stem = avail.iter().find(|(n, _)| n == target).map(|(n, _)| n.clone());
+                        }
+                    }
+                    if let Some(stem) = matched_stem {
+                        let lora_file = Self::find_lora_file_in_dir(ldir, &stem);
+                        self.verify_lora_compatible_for_model(&model, &stem, lora_file.as_deref())?;
+                        *tag = normalized;
+                        continue;
+                    }
+                    let is_hf_spec = target.contains('/')
+                        || target.starts_with("http://")
+                        || target.starts_with("https://");
+                    let in_minmap = crate::hf_minmap::load_hf_minmap(&self.root_dir)
+                        .ok()
+                        .and_then(|map| crate::hf_minmap::find_minmap_entry(&map, target).cloned())
+                        .is_some_and(|e| e.kind.eq_ignore_ascii_case("lora"));
+                    if in_minmap || is_hf_spec {
+                        std::fs::create_dir_all(ldir)?;
+                        tracing::info!("Lazy-pulling requested LoRA '{target}' from Hugging Face");
+                        self.emit_live_event(
+                            "PULL_LORA",
+                            Some(model_id),
+                            format!("Downloading LoRA '{target}' from Hugging Face"),
+                        );
+                        let pulled = crate::hf_minmap::pull_from_minmap_or_hf(
+                            &self.root_dir,
+                            &self.config_path_snapshot(),
+                            crate::hf_minmap::HfPullOptions {
+                                target: target.to_string(),
+                                kind: Some("lora".to_string()),
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                        let pulled_path = self.resolve_rel_path(&pulled.local_path);
+                        self.verify_lora_compatible_for_model(
+                            &model,
+                            &pulled.id,
+                            pulled_path.is_file().then_some(pulled_path.as_path()),
+                        )?;
+                        let pulled_cfg = self.config_path_snapshot();
+                        let _ = self.reload_brain_config(&pulled_cfg);
+                        if shared_lora_pool != *ldir
+                            && pulled_path.is_file()
+                            && let Some(fname) = pulled_path.file_name()
+                        {
+                            let link_dest = ldir.join(fname);
+                            if !link_dest.exists() {
+                                #[cfg(unix)]
+                                let _ = std::os::unix::fs::symlink(&pulled_path, &link_dest);
+                                #[cfg(not(unix))]
+                                let _ = std::fs::copy(&pulled_path, &link_dest);
+                            }
+                        }
+                        avail = list_available_loras_in_dir(ldir);
+                        let resolved = match weight_opt {
+                            Some(w) => format!("{}:{w}", pulled.id),
+                            None => pulled.id,
+                        };
+                        *tag = parse_lora_tag_entry(&resolved)?;
+                    } else {
+                        if !ldir.is_dir() {
+                            bail!("Image generation LoRA directory is missing: {}", ldir.display());
+                        }
+                        let avail_names: Vec<&str> = avail.iter().map(|(n, _)| n.as_str()).collect();
+                        bail!(
+                            "Requested LoRA '{target}' not found in {}. Available: {}",
+                            ldir.display(),
+                            if avail_names.is_empty() {
+                                "none".to_string()
+                            } else {
+                                avail_names.join(", ")
+                            }
+                        );
+                    }
+                }
+            } else if !ldir.is_dir() {
+                bail!("Image generation LoRA directory is missing: {}", ldir.display());
+            }
+        } else if let Some(req_loras) = effective_options.loras.as_deref()
+            && !req_loras.is_empty()
+        {
+            bail!("Model '{model_id}' does not configure a 'lora_dir'");
         }
         let bin = self.stable_diffusion_cli_bin();
         if !bin.is_file() {
@@ -3957,8 +4456,10 @@ impl ModelSupervisor {
         let bin_dir = bin.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
         let model_path_string = model_path.display().to_string();
         let encoder_path_string = encoder_path.display().to_string();
+        let encoder_mmproj_string = encoder_mmproj_path.as_ref().map(|p| p.display().to_string());
         let vae_path_string = vae_path.display().to_string();
         let clip_l_path_string = clip_l_path.as_ref().map(|p| p.display().to_string());
+        let lora_dir_string = lora_dir_path.as_ref().map(|p| p.display().to_string());
         let output_path_string = output_path.display().to_string();
         let threads = self.hardware.optimal_threads.max(1).to_string();
         let external_primary =
@@ -3966,8 +4467,11 @@ impl ModelSupervisor {
         let sd_args = build_sd_image_gen_args(
             &model_path_string,
             &encoder_path_string,
+            encoder_mmproj_string.as_deref(),
             &vae_path_string,
             clip_l_path_string.as_deref(),
+            lora_dir_string.as_deref(),
+            model.default_loras.as_deref(),
             model.architecture.as_deref(),
             encoder.architecture.as_deref(),
             &prompt,
@@ -3979,7 +4483,7 @@ impl ModelSupervisor {
             init_path_string.as_deref(),
             mask_path_string.as_deref(),
             ctrl_path_string.as_deref(),
-            options,
+            &effective_options,
             &output_path_string,
         )?;
 
@@ -4116,9 +4620,8 @@ impl ModelSupervisor {
         );
 
         let model = self
-            .find_available_model(model_id)
-            .with_context(|| self.explain_unavailable_model(model_id))?
-            .clone();
+            .find_available_runtime_model(model_id)
+            .with_context(|| self.explain_unavailable_model(model_id))?;
         if model.backend.as_deref() != Some("stable_diffusion") || !model.supports("upscale") {
             bail!("Model '{model_id}' is not configured for image upscaling");
         }
@@ -4328,7 +4831,7 @@ impl ModelSupervisor {
         self.set_live_op(Some(format!("onnx:{task} -> {model_id}")));
         self.emit_live_event("ONNX", Some(model_id), format!("task={task}"));
         let model = self
-            .find_available_model(model_id)
+            .find_available_runtime_model(model_id)
             .with_context(|| self.explain_unavailable_model(model_id))?;
         if model.backend.as_deref() != Some("onnx") {
             bail!("Model '{model_id}' is not configured for ONNX inference");
@@ -4400,8 +4903,8 @@ impl ModelSupervisor {
     /// Resolves a peer model by exact ID or by capability alias (e.g. "ocr", "thinking").
     pub fn resolve_brain_target_id(&self, target: &str) -> Option<String> {
         let trimmed = target.trim();
-        if let Some(m) = self.find_available_model(trimmed) {
-            return Some(m.id.clone());
+        if let Some(m) = self.find_available_runtime_model(trimmed) {
+            return Some(m.id);
         }
         self.default_model_for_capability(trimmed).ok()
     }
@@ -4423,7 +4926,8 @@ impl ModelSupervisor {
             })
             .collect();
         let models: Vec<Value> = self
-            .available_models()
+            .available_runtime_models()
+            .into_iter()
             .map(|m| {
                 let caps = m.capabilities.as_deref().unwrap_or(&[]);
                 let backend = m.backend.as_deref().unwrap_or("llama");
@@ -4467,7 +4971,223 @@ impl ModelSupervisor {
                 "gpus": gpus,
             },
             "models": models,
+            "loras": self.all_available_loras_json(),
         })
+    }
+
+    pub fn shared_lora_dir(&self) -> PathBuf {
+        self.root_dir.join("models/utils/image_gen/loras")
+    }
+
+    fn find_lora_file_in_dir(dir: &Path, stem: &str) -> Option<PathBuf> {
+        ["safetensors", "gguf", "pt", "bin"]
+            .iter()
+            .map(|ext| dir.join(format!("{stem}.{ext}")))
+            .find(|p| p.is_file())
+    }
+
+    fn resolve_lora_meta(
+        &self,
+        stem: &str,
+        file_path: Option<&Path>,
+        minmap_opt: Option<&crate::hf_minmap::HfMinmapFile>,
+    ) -> (Vec<String>, Vec<String>, Option<String>, Option<String>, Vec<String>, bool) {
+        let mut arches: Vec<String> = Vec::new();
+        let mut explicit_models: Vec<String> = Vec::new();
+        let mut purpose: Option<String> = None;
+        let mut trigger: Option<String> = None;
+        let mut capabilities: Vec<String> = Vec::new();
+        let mut shared_flag = true;
+
+        if let Some(p) = file_path
+            && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("safetensors"))
+            && let Ok(insp) = crate::hf_minmap::inspect_local_safetensors_lora(p)
+            && !insp.compatible_architectures.is_empty()
+        {
+            arches = insp.compatible_architectures;
+        }
+        if let Some(reg) = self.dynamic_loras.read().unwrap().get(stem).cloned() {
+            if arches.is_empty() {
+                arches = reg.compatible_architectures;
+            }
+            if explicit_models.is_empty() {
+                explicit_models = reg.compatible_models;
+            }
+            purpose = purpose.or(reg.purpose);
+            trigger = trigger.or(reg.trigger);
+            if capabilities.is_empty() {
+                capabilities = reg.capabilities;
+            }
+            shared_flag = reg.shared;
+        }
+        if let Some(map) = minmap_opt
+            && let Some(entry) = crate::hf_minmap::find_minmap_entry(map, stem)
+            && entry.kind.eq_ignore_ascii_case("lora")
+        {
+            if arches.is_empty()
+                && let Some(ref ea) = entry.compatible_architectures
+            {
+                arches = ea.clone();
+            }
+            if explicit_models.is_empty()
+                && let Some(ref em) = entry.compatible_models
+            {
+                explicit_models = em.clone();
+            }
+            purpose = purpose.or_else(|| entry.purpose.clone());
+            trigger = trigger.or_else(|| entry.trigger.clone());
+            if capabilities.is_empty()
+                && let Some(ref ec) = entry.capabilities
+            {
+                capabilities = ec.clone();
+            }
+            shared_flag = entry.shared;
+        }
+        (arches, explicit_models, purpose, trigger, capabilities, shared_flag)
+    }
+
+    fn is_lora_compatible_with_model(
+        &self,
+        model: &ManifestModel,
+        arches: &[String],
+        explicit_models: &[String],
+    ) -> bool {
+        if !(model.supports("image_generation") || model.supports("image_editing")) {
+            return false;
+        }
+        if !explicit_models.is_empty() && explicit_models.iter().any(|id| id == &model.id) {
+            return true;
+        }
+        if !arches.is_empty() {
+            let eff_arch = model.architecture.as_deref().unwrap_or(&model.id);
+            return crate::hf_minmap::architectures_compatible(arches, Some(eff_arch));
+        }
+        true
+    }
+
+    pub fn verify_lora_compatible_for_model(
+        &self,
+        model: &ManifestModel,
+        stem: &str,
+        file_path: Option<&Path>,
+    ) -> Result<()> {
+        let map = crate::hf_minmap::load_hf_minmap(&self.root_dir).ok();
+        let (arches, explicit_models, ..) =
+            self.resolve_lora_meta(stem, file_path, map.as_ref());
+        if !self.is_lora_compatible_with_model(model, &arches, &explicit_models) {
+            bail!(
+                "LoRA '{stem}' targets architectures [{}], which is NOT supported by model '{}' (architecture: '{}').",
+                arches.join(", "),
+                model.id,
+                model.architecture.as_deref().unwrap_or("unknown")
+            );
+        }
+        Ok(())
+    }
+
+    pub fn available_loras_for(&self, model: &ManifestModel) -> Vec<(String, u64)> {
+        if !(model.supports("image_generation") || model.supports("image_editing")) {
+            return Vec::new();
+        }
+        let map = crate::hf_minmap::load_hf_minmap(&self.root_dir).ok();
+        let mut search_dirs = Vec::new();
+        if let Some(ref ldir) = model.lora_dir {
+            search_dirs.push(self.resolve_rel_path(ldir));
+        }
+        let shared = self.shared_lora_dir();
+        if !search_dirs.iter().any(|d| d == &shared) && shared.is_dir() {
+            search_dirs.push(shared);
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for dir in search_dirs {
+            for (name, size) in list_available_loras_in_dir(&dir) {
+                if !seen.insert(name.clone()) {
+                    continue;
+                }
+                let file_path = Self::find_lora_file_in_dir(&dir, &name);
+                let (arches, explicit_models, ..) =
+                    self.resolve_lora_meta(&name, file_path.as_deref(), map.as_ref());
+                if self.is_lora_compatible_with_model(model, &arches, &explicit_models) {
+                    out.push((name, size));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    pub fn all_available_loras_json(&self) -> Value {
+        let map = crate::hf_minmap::load_hf_minmap(&self.root_dir).ok();
+        let img_models: Vec<ManifestModel> = self
+            .available_runtime_models()
+            .into_iter()
+            .filter(|m| m.supports("image_generation") || m.supports("image_editing"))
+            .collect();
+        let mut seen_paths = std::collections::BTreeMap::<String, (PathBuf, u64)>::new();
+        let shared_dir = self.shared_lora_dir();
+        let mut dirs = Vec::new();
+        if shared_dir.is_dir() {
+            dirs.push(shared_dir);
+        }
+        for m in &img_models {
+            if let Some(ref ldir) = m.lora_dir {
+                let p = self.resolve_rel_path(ldir);
+                if p.is_dir() && !dirs.iter().any(|d| d == &p) {
+                    dirs.push(p);
+                }
+            }
+        }
+        for dir in dirs {
+            for (name, size) in list_available_loras_in_dir(&dir) {
+                if !seen_paths.contains_key(&name)
+                    && let Some(fp) = Self::find_lora_file_in_dir(&dir, &name)
+                {
+                    seen_paths.insert(name, (fp, size));
+                }
+            }
+        }
+
+        let mut list = Vec::new();
+        for (name, (fp, size_bytes)) in seen_paths {
+            let (arches, explicit_models, purpose, trigger, capabilities, shared_flag) =
+                self.resolve_lora_meta(&name, Some(&fp), map.as_ref());
+            let mut compat_models = Vec::new();
+            let mut default_loaded = false;
+            for m in &img_models {
+                if !self.is_lora_compatible_with_model(m, &arches, &explicit_models) {
+                    continue;
+                }
+                compat_models.push(m.id.clone());
+                if m.default_loras
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .any(|s| s.split(':').next().unwrap_or("").trim() == name)
+                {
+                    default_loaded = true;
+                }
+            }
+            if compat_models.is_empty() {
+                continue;
+            }
+            let primary_model = compat_models[0].clone();
+            let is_shared = shared_flag || compat_models.len() > 1;
+            list.push(json!({
+                "name": name,
+                "model": primary_model,
+                "compatible_models": compat_models,
+                "compatible_architectures": arches,
+                "shared": is_shared,
+                "usable": true,
+                "size_mib": (size_bytes as f64) / (1024.0 * 1024.0),
+                "default_loaded": default_loaded,
+                "purpose": purpose,
+                "trigger": trigger,
+                "capabilities": capabilities,
+            }));
+        }
+        Value::Array(list)
     }
 
     /// Applies `disable_thinking` / `thinking` / `reasoning_effort` / `concise` controls in-place for direct non-HTTP callers.
@@ -4532,29 +5252,20 @@ impl ModelSupervisor {
         current_model_id: &str,
         allowed_models: Option<&[String]>,
     ) -> String {
-        let gpu_summary = self
-            .hardware
-            .gpus
-            .first()
-            .map(|g| format!("{} ({} MiB VRAM)", g.name, g.vram_total_mib))
-            .unwrap_or_else(|| "CPU-only".to_string());
+        let primary_id = self.primary_model_id();
+        let self_entry = self
+            .find_available_runtime_model(current_model_id)
+            .map(|m| {
+                format_model_mini_line(
+                    &m,
+                    m.id == primary_id,
+                    self.available_loras_for(&m).len(),
+                )
+            })
+            .unwrap_or_else(|| format!("{current_model_id}(active)"));
 
-        let self_profile = self
-            .find_available_model(current_model_id)
-            .map(format_model_brain_line)
-            .unwrap_or_else(|| format!("- {current_model_id} (active)"));
-
-        let mut lines = vec![
-            "[AIECO_INTERNAL_BRAIN]".to_string(),
-            format!(
-                "You and your peer models operate together as ONE unified local brain on this machine (GPU: {gpu_summary}, RAM: {} MiB, Threads: {}).",
-                self.hardware.ram_total_mib, self.hardware.optimal_threads
-            ),
-            format!("Your current identity: {self_profile}"),
-            "Peer models you can invoke directly in-process (zero external APIs):".to_string(),
-        ];
-
-        for m in self.available_models() {
+        let mut peer_summaries = Vec::new();
+        for m in self.available_runtime_models() {
             if m.id == current_model_id {
                 continue;
             }
@@ -4563,21 +5274,135 @@ impl ModelSupervisor {
             {
                 continue;
             }
-            lines.push(format_model_brain_line(m));
+            let caps = m.capabilities.as_deref().unwrap_or(&[]);
+            if caps.len() == 1 && caps[0] == "text_encoder" {
+                continue;
+            }
+            let loras_cnt = self.available_loras_for(&m).len();
+            peer_summaries.push(format_model_mini_line(&m, m.id == primary_id, loras_cnt));
         }
 
+        let peers_line = if peer_summaries.is_empty() {
+            "none".to_string()
+        } else {
+            peer_summaries.join("; ")
+        };
+
+        [
+            "[AIECO_INTERNAL_BRAIN]".to_string(),
+            format!("Self: {self_entry} | Primary: {primary_id} | Unified local brain (zero external APIs)."),
+            format!("Peers: {peers_line}"),
+            "Ask details/params/shared-LoRAs for peers (p1,p2) anytime: <aieco_delegate>{\"inspect\":[\"p1\",\"p2\"]}</aieco_delegate>".to_string(),
+            "Run peer(s): <aieco_delegate>{\"model\":\"<id_or_cap>\",\"prompt\":\"<task>\"}</aieco_delegate> (or JSON array; refs: $prev, $image, $mask, $instances, $text). Answer directly if you suffice; never expose tags.".to_string(),
+        ]
+        .join("\n")
+    }
+
+    /// Returns full on-demand details (params, purpose, hardware, compatible/shared LoRAs + triggers)
+    /// for requested peer models `(p1, p2, ...)` when a model asks via `{"inspect":["p1","p2"]}`.
+    pub fn inspect_peers_details(
+        &self,
+        caller_id: &str,
+        targets: &[String],
+        allowed_models: Option<&[String]>,
+    ) -> String {
+        let gpu_summary = self
+            .hardware
+            .gpus
+            .first()
+            .map(|g| format!("{} ({} MiB VRAM)", g.name, g.vram_total_mib))
+            .unwrap_or_else(|| "CPU-only".to_string());
+        let avail = self.available_runtime_models();
+        let in_scope = |m: &ManifestModel| {
+            m.id != caller_id
+                && allowed_models
+                    .is_none_or(|list| list.iter().any(|allowed| allowed == &m.id))
+        };
+
+        let want_all = targets.is_empty()
+            || targets
+                .iter()
+                .any(|t| matches!(t.trim(), "*" | "all" | "ALL"));
+
+        let mut selected: Vec<ManifestModel> = Vec::new();
+        let mut unresolved: Vec<String> = Vec::new();
+
+        if want_all {
+            selected.extend(avail.iter().filter(|m| in_scope(m)).cloned());
+        } else {
+            for raw in targets {
+                let t = raw.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let matched = self
+                    .resolve_brain_target_id(t)
+                    .and_then(|id| avail.iter().find(|m| m.id == id && in_scope(m)).cloned());
+                if let Some(m) = matched {
+                    if !selected.iter().any(|existing| existing.id == m.id) {
+                        selected.push(m);
+                    }
+                } else {
+                    unresolved.push(t.to_string());
+                }
+            }
+        }
+
+        let map = crate::hf_minmap::load_hf_minmap(&self.root_dir).ok();
+        let mut lines = vec![format!(
+            "[AIECO_PEER_DETAILS caller=\"{caller_id}\" gpu=\"{gpu_summary}\" ram_mib={} threads={}]",
+            self.hardware.ram_total_mib, self.hardware.optimal_threads
+        )];
+
+        for m in &selected {
+            lines.push(format_model_brain_line(m));
+            let loras = self.available_loras_for(m);
+            if !loras.is_empty() {
+                lines.push(format!(
+                    "  ↳ Usable/Shared LoRAs for {} (NOT loaded by default; load via \"loras\": [\"<name>:<weight>\"], or hf_minmap alias / HF 'owner/repo'):",
+                    m.id
+                ));
+                for (name, _) in loras {
+                    let fp = m
+                        .lora_dir
+                        .as_deref()
+                        .and_then(|d| Self::find_lora_file_in_dir(&self.resolve_rel_path(d), &name))
+                        .or_else(|| Self::find_lora_file_in_dir(&self.shared_lora_dir(), &name));
+                    let (arches, _, purpose, trigger, capabilities, shared) =
+                        self.resolve_lora_meta(&name, fp.as_deref(), map.as_ref());
+                    let mut tags = Vec::new();
+                    if shared {
+                        tags.push("shared".to_string());
+                    }
+                    if !arches.is_empty() {
+                        tags.push(format!("arch={}", arches.join("/")));
+                    }
+                    if !capabilities.is_empty() {
+                        tags.push(format!("caps={}", capabilities.join(",")));
+                    }
+                    let trig_txt = trigger
+                        .as_deref()
+                        .map(|t| format!(" | trigger=\"{t}\""))
+                        .unwrap_or_default();
+                    let purp_txt = purpose
+                        .as_deref()
+                        .map(|p| format!(" — {p}"))
+                        .unwrap_or_default();
+                    lines.push(format!("    * {name} [{}]{trig_txt}{purp_txt}", tags.join(" ")));
+                }
+            }
+        }
+        if !unresolved.is_empty() {
+            lines.push(format!(
+                "Unavailable/out-of-scope peers: {}",
+                unresolved.join(", ")
+            ));
+        }
         lines.push(
-            "Protocol: To invoke one peer, reply ONLY with <aieco_delegate>{\"model\":\"<id_or_capability>\",\"prompt\":\"<task>\"}</aieco_delegate>. To chain multiple peers sequentially in one turn, return a JSON array: <aieco_delegate>[{...},{...}]</aieco_delegate>."
+            "RAM placeholders: \"$prev\" (latest text), \"$image\" (image bytes), \"$mask\" (binary mask -> inpaint mask_image + init_image:\"$image\"), \"$instances\", \"$text\". Respond directly or issue <aieco_delegate>{\"model\":...,\"prompt\":...}</aieco_delegate>."
                 .to_string(),
         );
-        lines.push(
-            "Data passing & collaboration (RAM-first): Use \"$prev\" (or \"{prev}\") for the latest text/summary, \"$image\" for the primary visual image, \"$mask\" for the binary segmentation mask (e.g. from cpsam_segmentation into flux1_kontext mask_image for inpainting while keeping init_image: \"$image\"), \"$instances\" for the RGB instance map, and \"$text\" for explicit text carry-over. When no image_path is given, peers inherit \"$image\"; visual outputs and masks are also attached back to vision callers across hops."
-                .to_string(),
-        );
-        lines.push(
-            "Unified rule: Answer directly when your own capabilities suffice; delegate when a specialist peer yields higher accuracy or a required modality. Never expose <aieco_delegate> tags or internal routing to the user."
-                .to_string(),
-        );
+        lines.push("[/AIECO_PEER_DETAILS]".to_string());
         lines.join("\n")
     }
 
@@ -4598,9 +5423,8 @@ impl ModelSupervisor {
     ) -> Result<String> {
         let hop_started = Instant::now();
         let model = self
-            .find_available_model(target_id)
-            .with_context(|| self.explain_unavailable_model(target_id))?
-            .clone();
+            .find_available_runtime_model(target_id)
+            .with_context(|| self.explain_unavailable_model(target_id))?;
         let backend = model.backend.as_deref().unwrap_or("llama");
 
         if matches!(backend, "llama" | "llama_ocr2" | "external")
@@ -4645,7 +5469,8 @@ impl ModelSupervisor {
             target_messages.push(json!({"role": "user", "content": user_content}));
 
             let nested_allowed: Vec<String> = self
-                .available_models()
+                .available_runtime_models()
+                .into_iter()
                 .filter(|m| m.id != model.id && m.id != caller_id)
                 .filter(|m| {
                     caller_allowed_models
@@ -4824,6 +5649,7 @@ impl ModelSupervisor {
             {
                 ref_images_base64.push(b64);
             }
+            let loras = parse_lora_list_value(req.loras.as_ref())?;
             let opts = ImageGenerationOptions {
                 ref_images_base64,
                 init_image_base64,
@@ -4841,6 +5667,7 @@ impl ModelSupervisor {
                 control_strength: req.control_strength,
                 control_type: None,
                 control_net_path: None,
+                loras,
             };
             let enhance = req.enhance_prompt.unwrap_or_else(|| {
                 opts.ref_images_base64.is_empty() && opts.init_image_base64.is_none()
@@ -5848,6 +6675,12 @@ capabilities = ["upscale"]
         root.touch("runtimes/llama.cpp/llama-b13171/llama-server");
         root.touch("models/primary.gguf");
         root.touch("models/thinking.gguf");
+        root.touch("models/qwen_edit.gguf");
+        root.touch("runtimes/stable-diffusion.cpp/sd-cli");
+        root.touch("models/vl.gguf");
+        root.touch("models/qwen_vae.safetensors");
+        root.touch("models/loras/qwen-edit-skin.safetensors");
+        root.touch("models/loras/Qwen-Edit-Relight.safetensors");
         root.write(
             "models/manifest.toml",
             r#"
@@ -5861,6 +6694,22 @@ id = "thinking"
 path = "models/thinking.gguf"
 purpose = "Deep reasoning"
 capabilities = ["chat", "thinking"]
+
+[[models]]
+id = "vl_enc"
+backend = "stable_diffusion"
+path = "models/vl.gguf"
+capabilities = ["text_encoder"]
+
+[[models]]
+id = "qwen_edit"
+backend = "stable_diffusion"
+path = "models/qwen_edit.gguf"
+vae_path = "models/qwen_vae.safetensors"
+lora_dir = "models/loras"
+encoder_model_id = "vl_enc"
+architecture = "qwen_image_edit"
+capabilities = ["image_generation", "image_editing"]
 "#,
         );
         let mut gpu_hw = dummy_hardware();
@@ -5876,23 +6725,45 @@ capabilities = ["chat", "thinking"]
         let prompt = sup.build_internal_brain_prompt("primary");
         assert!(prompt.contains("[AIECO_INTERNAL_BRAIN]"));
         let scoped = sup.build_internal_brain_prompt_scoped("primary", Some(&[]));
-        assert!(!scoped.contains("- thinking ["));
-        assert!(prompt.contains("Your current identity: - primary [caps: chat"));
-        assert!(prompt.contains("- thinking [caps: chat, thinking | power:"));
-        assert!(prompt.contains("| params: prompt:string"));
-        assert!(!prompt.contains("\n- primary ["));
+        assert!(!scoped.contains("thinking(chat"));
+        // Mini inject stays compact (only names + short role + LoRA count, no full param specs or LoRA filename dump)
+        assert!(prompt.contains("Self: primary(chat|primary:"));
+        assert!(prompt.contains("Primary: primary"));
+        assert!(prompt.contains("thinking(chat,thinking:Deep reasoning)"));
+        assert!(prompt.contains("qwen_edit(image_generation,image_editing|+2 shared_loras:"));
+        assert!(!prompt.contains("| params: prompt:string"));
+        assert!(!prompt.contains("qwen-edit-skin"));
+        assert!(prompt.contains(r#"{"inspect":["p1","p2"]}"#));
+
+        // On-demand inspect returns full params + usable/shared LoRAs for requested peer(s) only
+        let inspect_reqs = parse_internal_delegations(
+            r#"<aieco_delegate>{"inspect":["qwen_edit","thinking"]}</aieco_delegate>"#,
+        )
+        .unwrap();
+        let targets = inspect_reqs[0].inspect_targets().unwrap();
+        assert_eq!(targets, vec!["qwen_edit".to_string(), "thinking".to_string()]);
+        let dossier = sup.inspect_peers_details("primary", &targets, None);
+        assert!(dossier.contains("[AIECO_PEER_DETAILS"));
+        assert!(dossier.contains("- qwen_edit [caps: image_generation, image_editing"));
+        assert!(dossier.contains("qwen-edit-skin") && dossier.contains("Qwen-Edit-Relight"));
+        assert!(dossier.contains("| params:"));
 
         let batch = parse_internal_delegations(
-            r#"<aieco_delegate>[{"model":"thinking","prompt":"A","temperature":0.2},{"model":"primary","prompt":"B"}]</aieco_delegate>"#,
+            r#"<aieco_delegate>[{"model":"thinking","prompt":"A","temperature":0.2},{"model":"qwen_edit","prompt":"B","loras":["qwen-edit-skin:1.0"]}]</aieco_delegate>"#,
         )
         .unwrap();
         assert_eq!(batch.len(), 2);
         assert_eq!(batch[0].temperature, Some(0.2));
+        let parsed_loras = parse_lora_list_value(batch[1].loras.as_ref()).unwrap().unwrap();
+        assert_eq!(parsed_loras, vec!["qwen-edit-skin:1".to_string()]);
         assert_eq!(sup.resolve_brain_target_id("thinking").as_deref(), Some("thinking"));
 
         let topo = sup.brain_topology_json();
         assert_eq!(topo["coupled_brain"], true);
-        assert_eq!(topo["models"].as_array().map(|a| a.len()), Some(2));
+        let topo_loras = topo["loras"].as_array().unwrap();
+        assert_eq!(topo_loras.len(), 2);
+        assert_eq!(topo_loras[0]["default_loaded"], false);
+        assert_eq!(topo["models"].as_array().map(|a| a.len()), Some(4));
 
         let msgs = inject_internal_brain_system_prompt(
             vec![json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}]})],
@@ -6152,11 +7023,15 @@ capabilities = ["embeddings"]
             control_strength: Some(0.8),
             control_type: None,
             control_net_path: None,
+            loras: None,
         };
         let args = build_sd_image_gen_args(
             "model.gguf",
             "enc.gguf",
+            None,
             "vae.safetensors",
+            None,
+            None,
             None,
             Some("flux3"),
             Some("qwen3vl"),
@@ -6195,11 +7070,92 @@ capabilities = ["embeddings"]
         assert_eq!(flag_val("--control-image"), "/tmp/ctrl.png");
         assert_eq!(flag_val("--control-strength"), "0.800");
 
+        // 1. Default Qwen-Image-Edit without requested LoRAs loads ZERO LoRAs.
+        let qwen_base_args = build_sd_image_gen_args(
+            "qwen-image-edit-2511-Q4_K_M.gguf",
+            "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
+            Some("Qwen2.5-VL-7B-Instruct-mmproj-F16.gguf"),
+            "qwen_image_vae.safetensors",
+            None,
+            Some("models/utils/image_gen/loras"),
+            None,
+            Some("qwen_image_edit"),
+            Some("qwen2vl"),
+            "change dress to emerald green satin",
+            512,
+            768,
+            "4",
+            false,
+            &refs[..1],
+            None,
+            None,
+            None,
+            &ImageGenerationOptions::default(),
+            "/tmp/qwen_base_out.png",
+        )
+        .unwrap();
+        let qwen_base_val = |flag: &str| {
+            let idx = qwen_base_args.iter().position(|a| a == flag).unwrap();
+            qwen_base_args[idx + 1].as_str()
+        };
+        assert_eq!(qwen_base_val("--llm"), "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf");
+        assert_eq!(qwen_base_val("--llm_vision"), "Qwen2.5-VL-7B-Instruct-mmproj-F16.gguf");
+        assert_eq!(qwen_base_val("--vae"), "qwen_image_vae.safetensors");
+        assert_eq!(qwen_base_val("--model-args"), "qwen_image_zero_cond_t=true");
+        assert_eq!(qwen_base_val("--flow-shift"), "3");
+        assert_eq!(qwen_base_val("--cfg-scale"), "2.50");
+        assert_eq!(qwen_base_val("--steps"), "16");
+        assert_eq!(qwen_base_val("-r"), "/tmp/ref0.png");
+        assert!(!qwen_base_args.iter().any(|a| a == "--lora-model-dir"));
+        assert!(!qwen_base_val("--prompt").contains("<lora:"));
+
+        // 2. Explicit on-demand LoRA selection loads only requested LoRAs and adapts defaults.
+        let mut lora_opts = ImageGenerationOptions::default();
+        lora_opts.loras = Some(vec![
+            "qwen-edit-skin:1.0".to_string(),
+            "Qwen-Image-Edit-2511-Lightning-8steps-V1.0-bf16:1.0".to_string(),
+        ]);
+        let qwen_args = build_sd_image_gen_args(
+            "qwen-image-edit-2511-Q4_K_M.gguf",
+            "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
+            Some("Qwen2.5-VL-7B-Instruct-mmproj-F16.gguf"),
+            "qwen_image_vae.safetensors",
+            None,
+            Some("models/utils/image_gen/loras"),
+            None,
+            Some("qwen_image_edit"),
+            Some("qwen2vl"),
+            "enhance natural skin details",
+            512,
+            768,
+            "4",
+            false,
+            &refs[..1],
+            None,
+            None,
+            None,
+            &lora_opts,
+            "/tmp/qwen_out.png",
+        )
+        .unwrap();
+        let qwen_val = |flag: &str| {
+            let idx = qwen_args.iter().position(|a| a == flag).unwrap();
+            qwen_args[idx + 1].as_str()
+        };
+        assert_eq!(qwen_val("--lora-model-dir"), "models/utils/image_gen/loras");
+        assert_eq!(qwen_val("--cfg-scale"), "1.00");
+        assert_eq!(qwen_val("--steps"), "8");
+        assert!(qwen_val("--prompt").contains("<lora:qwen-edit-skin:1.0>"));
+        assert!(qwen_val("--prompt").contains("<lora:Qwen-Image-Edit-2511-Lightning-8steps-V1.0-bf16:1.0>"));
+
         let kontext_args = build_sd_image_gen_args(
             "flux1-kontext-dev-Q4_K_M.gguf",
             "t5xxl_fp16.safetensors",
+            None,
             "ae.safetensors",
             Some("clip_l.safetensors"),
+            None,
+            None,
             Some("flux_kontext"),
             Some("t5xxl"),
             "change dress to emerald green satin",
@@ -6230,7 +7186,10 @@ capabilities = ["embeddings"]
         let chroma_args = build_sd_image_gen_args(
             "Chroma1-HD-Q5_K_M.gguf",
             "t5xxl_fp16.safetensors",
+            None,
             "ae.safetensors",
+            None,
+            None,
             None,
             Some("chroma"),
             Some("t5xxl"),
@@ -6289,7 +7248,7 @@ capabilities = ["embeddings"]
         );
 
         ex.record_image(
-            "flux1_kontext",
+            "qwen_image_edit",
             "generated_image",
             Some(PathBuf::from("data/generated/out.png")),
             "image/png",
@@ -6317,7 +7276,7 @@ capabilities = ["embeddings"]
         );
         assert_eq!(ex.hop_images_for_caller.len(), 2);
         assert_eq!(ex.artifacts.len(), 2);
-        assert_eq!(ex.artifacts[0].model, "flux1_kontext");
+        assert_eq!(ex.artifacts[0].model, "qwen_image_edit");
 
         let emb_summary = summarize_embeddings_for_brain(&json!({
             "model": "nomic_embed",
@@ -6634,5 +7593,215 @@ capabilities = ["embeddings"]
         sup.reload_brain_config(&cfg_path).unwrap();
         assert!(sup.save_media_to_disk());
         assert_eq!(sup.media_output_dir("generated"), sup.data_dir.join("generated"));
+    }
+
+    #[test]
+    fn shared_lora_pool_checks_architecture_and_filters_compatible_models() {
+        let root = TempRoot::new("shared-lora-compat");
+        root.touch("runtimes/llama.cpp/llama-b13171/llama-server");
+        root.touch("runtimes/stable-diffusion.cpp/sd-cli");
+        root.touch("models/primary.gguf");
+        root.touch("models/enc.gguf");
+        root.touch("models/vae.safetensors");
+        root.touch("models/qwen1.gguf");
+        root.touch("models/qwen2.gguf");
+        root.touch("models/flux1.gguf");
+        root.write(
+            "models/manifest.toml",
+            r#"
+[[models]]
+id = "primary"
+path = "models/primary.gguf"
+capabilities = ["chat"]
+
+[[models]]
+id = "enc"
+backend = "stable_diffusion"
+path = "models/enc.gguf"
+capabilities = ["text_encoder"]
+
+[[models]]
+id = "qwen_img_a"
+backend = "stable_diffusion"
+architecture = "qwen_image_edit"
+path = "models/qwen1.gguf"
+vae_path = "models/vae.safetensors"
+encoder_model_id = "enc"
+lora_dir = "models/utils/image_gen/loras"
+capabilities = ["image_generation"]
+
+[[models]]
+id = "qwen_img_b"
+backend = "stable_diffusion"
+architecture = "qwen_image"
+path = "models/qwen2.gguf"
+vae_path = "models/vae.safetensors"
+encoder_model_id = "enc"
+capabilities = ["image_generation"]
+
+[[models]]
+id = "flux_other"
+backend = "stable_diffusion"
+architecture = "flux"
+path = "models/flux1.gguf"
+vae_path = "models/vae.safetensors"
+clip_l_path = "models/vae.safetensors"
+encoder_model_id = "enc"
+capabilities = ["image_generation"]
+"#,
+        );
+        std::fs::create_dir_all(root.path.join("models/utils/image_gen/loras")).unwrap();
+
+        let write_dummy_safetensors = |rel: &str, key: &str| {
+            let hdr = serde_json::json!({
+                key: {"dtype": "BF16", "shape": [8, 8], "data_offsets": [0, 8]}
+            })
+            .to_string();
+            let mut blob = (hdr.len() as u64).to_le_bytes().to_vec();
+            blob.extend_from_slice(hdr.as_bytes());
+            blob.extend_from_slice(&[0u8; 8]);
+            std::fs::write(root.path.join(rel), blob).unwrap();
+        };
+
+        write_dummy_safetensors(
+            "models/utils/image_gen/loras/qwen_shared.safetensors",
+            "diffusion_model.transformer_blocks.0.attn.add_k_proj.lora_A.weight",
+        );
+        write_dummy_safetensors(
+            "models/utils/image_gen/loras/flux_only.safetensors",
+            "lora_unet_double_blocks_0_img_attn.lora_down.weight",
+        );
+
+        let mut cfg = EngineConfig::default();
+        cfg.resolve_paths(&root.path);
+        let sup = ModelSupervisor::load(root.path.clone(), &cfg, dummy_hardware()).unwrap();
+
+        let qwen_a = sup.find_available_runtime_model("qwen_img_a").unwrap();
+        let flux_m = sup.find_available_runtime_model("flux_other").unwrap();
+        let qwen_path = root
+            .path
+            .join("models/utils/image_gen/loras/qwen_shared.safetensors");
+        let flux_path = root
+            .path
+            .join("models/utils/image_gen/loras/flux_only.safetensors");
+
+        sup.verify_lora_compatible_for_model(&qwen_a, "qwen_shared", Some(&qwen_path))
+            .unwrap();
+        assert!(
+            sup.verify_lora_compatible_for_model(&qwen_a, "flux_only", Some(&flux_path))
+                .is_err()
+        );
+        sup.verify_lora_compatible_for_model(&flux_m, "flux_only", Some(&flux_path))
+            .unwrap();
+
+        let loras_json = sup.all_available_loras_json();
+        let arr = loras_json.as_array().unwrap();
+        let qwen_entry = arr.iter().find(|r| r["name"] == "qwen_shared").unwrap();
+        assert_eq!(qwen_entry["shared"], true);
+        let compat_models: Vec<&str> = qwen_entry["compatible_models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(compat_models.contains(&"qwen_img_a"));
+        assert!(compat_models.contains(&"qwen_img_b"));
+        assert!(!compat_models.contains(&"flux_other"));
+    }
+
+    #[test]
+    fn dynamic_model_gets_full_brain_symmetry_and_shared_loras_after_reload() {
+        let root = TempRoot::new("dyn-model-brain-symmetry");
+        root.touch("runtimes/llama.cpp/llama-b13171/llama-server");
+        root.touch("runtimes/stable-diffusion.cpp/sd-cli");
+        root.touch("models/primary.gguf");
+        root.touch("models/dyn_chat.gguf");
+        root.touch("models/enc.gguf");
+        root.touch("models/vae.safetensors");
+        root.touch("models/dyn_qwen.gguf");
+        root.write(
+            "models/manifest.toml",
+            r#"
+[[models]]
+id = "primary"
+path = "models/primary.gguf"
+purpose = "Main coordinator"
+capabilities = ["chat"]
+
+[[models]]
+id = "enc"
+backend = "stable_diffusion"
+path = "models/enc.gguf"
+capabilities = ["text_encoder"]
+"#,
+        );
+        std::fs::create_dir_all(root.path.join("models/utils/image_gen/loras")).unwrap();
+        let qwen_hdr = serde_json::json!({
+            "diffusion_model.transformer_blocks.0.attn.add_k_proj.lora_A.weight": {"dtype": "BF16", "shape": [8, 8], "data_offsets": [0, 8]}
+        })
+        .to_string();
+        let mut blob = (qwen_hdr.len() as u64).to_le_bytes().to_vec();
+        blob.extend_from_slice(qwen_hdr.as_bytes());
+        blob.extend_from_slice(&[0u8; 8]);
+        std::fs::write(
+            root.path
+                .join("models/utils/image_gen/loras/skin_dyn.safetensors"),
+            blob,
+        )
+        .unwrap();
+
+        let cfg_path = root.path.join("config/config.json");
+        let mut cfg = EngineConfig::default();
+        cfg.resolve_paths(&root.path);
+        cfg.save(&cfg_path).unwrap();
+
+        let sup = ModelSupervisor::load(root.path.clone(), &cfg, dummy_hardware()).unwrap();
+        sup.set_config_path(&cfg_path);
+
+        // Now dynamically add a chat model AND an image model with explicit architecture -> reload live
+        let mut cfg2 = EngineConfig::load_existing_or_default(&cfg_path).unwrap();
+        cfg2.models.insert(
+            "dyn_fast".to_string(),
+            crate::config::ModelConfigOverride {
+                enabled: Some(true),
+                backend: Some("llama".to_string()),
+                path: Some("models/dyn_chat.gguf".to_string()),
+                purpose: Some("Ultra-fast dynamic assistant".to_string()),
+                capabilities: Some(vec!["chat".to_string(), "thinking".to_string()]),
+                ..Default::default()
+            },
+        );
+        cfg2.models.insert(
+            "dyn_img".to_string(),
+            crate::config::ModelConfigOverride {
+                enabled: Some(true),
+                backend: Some("stable_diffusion".to_string()),
+                architecture: Some("qwen_image_edit".to_string()),
+                path: Some("models/dyn_qwen.gguf".to_string()),
+                vae_path: Some("models/vae.safetensors".to_string()),
+                encoder_model_id: Some("enc".to_string()),
+                purpose: Some("Dynamically pulled image editor".to_string()),
+                capabilities: Some(vec!["image_generation".to_string()]),
+                ..Default::default()
+            },
+        );
+        cfg2.save(&cfg_path).unwrap();
+        sup.reload_brain_config(&cfg_path).unwrap();
+
+        // 1. Primary immediately sees BOTH new dynamic models (plus shared LoRA count on dyn_img)
+        let primary_mini = sup.build_internal_brain_prompt("primary");
+        assert!(primary_mini.contains("dyn_fast(chat,thinking:Ultra-fast dynamic assistant)"));
+        assert!(primary_mini.contains("dyn_img(image_generation|+1 shared_loras:Dynamically pulled image editor)"));
+
+        // 2. Dynamic chat model ITSELF gets full symmetrical Brain mini inject knowing primary & dyn_img
+        let dyn_mini = sup.build_internal_brain_prompt("dyn_fast");
+        assert!(dyn_mini.contains("Self: dyn_fast(chat,thinking:Ultra-fast dynamic assistant) | Primary: primary"));
+        assert!(dyn_mini.contains("primary(chat|primary:Main coordinator)"));
+        assert!(dyn_mini.contains("dyn_img(image_generation|+1 shared_loras:"));
+
+        // 3. Inspecting ['dyn_img'] from 'dyn_fast' returns full params + shared 'skin_dyn' LoRA
+        let details = sup.inspect_peers_details("dyn_fast", &["dyn_img".to_string()], None);
+        assert!(details.contains("skin_dyn [shared arch=qwen_image_edit/qwen_image]"));
+        assert!(details.contains("loras?:"));
     }
 }

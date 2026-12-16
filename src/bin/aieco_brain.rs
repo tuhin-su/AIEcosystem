@@ -2,7 +2,8 @@ use aiecosystem::config::{EngineConfig, resolve_engine_home};
 use aiecosystem::hardware::HardwareProfile;
 use aiecosystem::logging;
 use aiecosystem::runtime::{
-    EmbeddingOptions, ImageGenerationOptions, ModelSupervisor, OnnxTaskOptions, OpenAiChatResponse,
+    parse_lora_list_value, EmbeddingOptions, ImageGenerationOptions, ModelSupervisor,
+    OnnxTaskOptions, OpenAiChatResponse,
 };
 use aiecosystem::security;
 use anyhow::Result;
@@ -49,6 +50,7 @@ async fn main() -> Result<()> {
     config.ensure_dirs()?;
     let hardware = HardwareProfile::load_or_probe(&config.hardware_profile_path, cli.hardware_update)?;
     let supervisor = ModelSupervisor::load(home, &config, hardware)?;
+    supervisor.set_config_path(&config_path);
 
     if !cli.no_model_boot && supervisor.always_load_when_idle {
         let gaming = supervisor.poll_lifecycle_tick();
@@ -158,6 +160,104 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
     match req.get("action").and_then(Value::as_str).unwrap_or("") {
         "ps" => json!({"ok": true, "ps": sup.live_ps_snapshot()}),
         "topology" => json!({"ok": true, "topology": sup.brain_topology_json()}),
+        "loras" => json!({"ok": true, "loras": sup.all_available_loras_json()}),
+        "import_lora" => {
+            let Some(source) = req
+                .get("source")
+                .or_else(|| req.get("path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return json!({"ok": false, "error": "import_lora requires 'source' path"});
+            };
+            let id = req.get("id").and_then(Value::as_str);
+            let purpose = req.get("purpose").and_then(Value::as_str);
+            let force = req.get("force").and_then(Value::as_bool).unwrap_or(false);
+            match aiecosystem::model_package::import_lora_file(
+                &sup.root_dir,
+                cfg_path,
+                std::path::Path::new(source),
+                id,
+                purpose,
+                force,
+            ) {
+                Ok(lora) => {
+                    let _ = sup.reload_brain_config(cfg_path);
+                    json!({"ok": true, "lora": lora})
+                }
+                Err(err) => json!({"ok": false, "error": err.to_string()}),
+            }
+        }
+        "minmap" => match aiecosystem::hf_minmap::minmap_status_json(&sup.root_dir, cfg_path) {
+            Ok(minmap) => json!({"ok": true, "minmap": minmap}),
+            Err(err) => json!({"ok": false, "error": err.to_string()}),
+        },
+        "pull" | "download" => {
+            let Some(target) = req
+                .get("target")
+                .or_else(|| req.get("model"))
+                .or_else(|| req.get("repo"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return json!({"ok": false, "error": "pull requires 'target' (minmap alias or HF repo)"});
+            };
+            let norm_target = target.to_ascii_lowercase();
+            if matches!(
+                norm_target.as_str(),
+                "default" | "defaults" | "all-default" | "all_default" | "all-loras" | "all_loras"
+            ) {
+                let force = req.get("force").and_then(Value::as_bool).unwrap_or(false);
+                return match aiecosystem::hf_minmap::pull_batch_from_minmap(
+                    &sup.root_dir,
+                    cfg_path,
+                    &norm_target,
+                    force,
+                )
+                .await
+                {
+                    Ok(results) => {
+                        let _ = sup.reload_brain_config(cfg_path);
+                        json!({"ok": true, "results": results, "result": results.first()})
+                    }
+                    Err(err) => json!({"ok": false, "error": err.to_string()}),
+                };
+            }
+            let capabilities = req
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .filter(|v| !v.is_empty());
+            let opts = aiecosystem::hf_minmap::HfPullOptions {
+                target: target.to_string(),
+                file: req.get("file").and_then(Value::as_str).map(str::to_string),
+                id: req.get("id").and_then(Value::as_str).map(str::to_string),
+                kind: req.get("kind").and_then(Value::as_str).map(str::to_string),
+                quant: req.get("quant").and_then(Value::as_str).map(str::to_string),
+                purpose: req.get("purpose").and_then(Value::as_str).map(str::to_string),
+                capabilities,
+                ctx: req.get("ctx").and_then(Value::as_u64).map(|v| v as u32),
+                gpu_layers: req.get("gpu_layers").and_then(Value::as_i64).map(|v| v as i32),
+                primary: req.get("primary").and_then(Value::as_bool).unwrap_or(false),
+                force: req.get("force").and_then(Value::as_bool).unwrap_or(false),
+            };
+            match aiecosystem::hf_minmap::pull_from_minmap_or_hf(&sup.root_dir, cfg_path, opts).await
+            {
+                Ok(result) => {
+                    let _ = sup.reload_brain_config(cfg_path);
+                    json!({"ok": true, "result": result})
+                }
+                Err(err) => json!({"ok": false, "error": err.to_string()}),
+            }
+        }
         "soul_get" => json!({"ok": true, "soul": sup.soul_snapshot_json()}),
         "soul_set" => {
             let Some(content) = req
@@ -300,7 +400,7 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
                 None | Some("default") | Some("primary") => sup.primary_model_id(),
                 Some(id) => id.to_string(),
             };
-            let Some(model) = sup.find_available_model(&model_id).cloned() else {
+            let Some(model) = sup.find_available_runtime_model(&model_id) else {
                 return json!({"ok": false, "error": sup.explain_unavailable_model(&model_id)});
             };
             if explicit_named {
@@ -427,6 +527,10 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let loras = match parse_lora_list_value(req.get("loras")) {
+                Ok(v) => v,
+                Err(err) => return json!({"ok": false, "error": err.to_string()}),
+            };
             let opts = ImageGenerationOptions {
                 ref_images_base64,
                 init_image_base64,
@@ -479,6 +583,7 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
                     .and_then(Value::as_str)
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty()),
+                loras,
             };
             let enhance = req
                 .get("enhance_prompt")
@@ -692,7 +797,7 @@ async fn handle_ipc_chat_stream<W: tokio::io::AsyncWrite + Unpin>(
         None | Some("default") | Some("primary") => sup.primary_model_id(),
         Some(id) => id.to_string(),
     };
-    let Some(model) = sup.find_available_model(&model_id).cloned() else {
+    let Some(model) = sup.find_available_runtime_model(&model_id) else {
         let msg = json!({"ok": false, "error": sup.explain_unavailable_model(&model_id)});
         let _ = writer.write_all(format!("{msg}\n").as_bytes()).await;
         return;

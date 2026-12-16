@@ -26,6 +26,7 @@ class ModelInfo:
     mmproj_path: str | None = None
     vae_path: str | None = None
     size_mib: float = 0.0
+    architecture: str | None = None
     recommended_ctx: int | None = None
     gpu_layers: int | None = None
     kv_in_ram: bool | None = None
@@ -418,3 +419,73 @@ def normalize_image_list(
     if isinstance(images, (list, tuple)):
         return list(images)
     return [images]
+
+
+def normalize_lora_list(loras: Any) -> list[str]:
+    """Normalize str, (name, weight), {name: weight}, {'name': ..., 'weight': ...}, or lists thereof into ['stem[:weight]']."""
+    if loras is None:
+        return []
+    if isinstance(loras, dict):
+        if "name" in loras or "id" in loras:
+            name = str(loras.get("name") or loras.get("id") or "").strip()
+            w = loras.get("weight", loras.get("scale"))
+            return [f"{name}:{float(w)}" if w is not None else name] if name else []
+        return [f"{str(k).strip()}:{float(v)}" for k, v in loras.items() if str(k).strip()]
+    items = list(loras) if isinstance(loras, (list, tuple)) else [loras]
+    out: list[str] = []
+    for item in items:
+        if item is None:
+            continue
+        if isinstance(item, str):
+            for part in item.split(","):
+                t = part.strip()
+                if t:
+                    out.append(t)
+        elif isinstance(item, (list, tuple)) and len(item) >= 1:
+            name = str(item[0]).strip()
+            if name:
+                out.append(f"{name}:{float(item[1])}" if len(item) > 1 and item[1] is not None else name)
+        elif isinstance(item, dict):
+            out.extend(normalize_lora_list(item))
+        else:
+            raise AIEcosystemError(f"Unsupported LoRA specification: {item!r}")
+    return out
+
+
+def build_hf_pull_payload(
+    target: str,
+    *,
+    file: str | None = None,
+    id: str | None = None,
+    kind: str | None = None,
+    quant: str | None = None,
+    purpose: str | None = None,
+    capabilities: list[str] | None = None,
+    ctx: int | None = None,
+    gpu_layers: int | None = None,
+    primary: bool = False,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Build a request payload for runtime `hf_minmap.toml` or arbitrary Hugging Face pulls."""
+    clean_target = str(target or "").strip()
+    if not clean_target:
+        raise AIEcosystemError("'target' (minmap alias or Hugging Face owner/repo) must not be empty")
+    payload: dict[str, Any] = {"target": clean_target}
+    optional: dict[str, Any] = {
+        "file": file,
+        "id": id,
+        "kind": kind,
+        "quant": quant,
+        "purpose": purpose,
+        "capabilities": list(capabilities) if capabilities else None,
+        "ctx": ctx,
+        "gpu_layers": gpu_layers,
+    }
+    for k, v in optional.items():
+        if v is not None:
+            payload[k] = v
+    if primary:
+        payload["primary"] = True
+    if force:
+        payload["force"] = True
+    return payload

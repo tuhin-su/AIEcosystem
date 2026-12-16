@@ -14,7 +14,7 @@ pub fn generate_bash_completion() -> String {
     cur="${{COMP_WORDS[COMP_CWORD]}}"
     prev="${{COMP_WORDS[COMP_CWORD-1]}}"
 
-    local subcommands="serve status ls ps debug log config enable disable external export-model import-model set-primary completions build-ocr-runtime prepare-onnx-runtime prepare-install write-service-unit"
+    local subcommands="serve status ls ps debug log config enable disable external hf minmap pull download import-lora export-model import-model set-primary completions build-ocr-runtime prepare-onnx-runtime prepare-install write-service-unit"
     local top_flags="--home --config --hardware-update --register --help --version"
     local config_keys="{keys_joined}"
     local ext_providers="nvidia openrouter anthropic google openai groq together deepseek mistral custom"

@@ -201,12 +201,14 @@ capabilities = ["embeddings"]
 missing_components = []
 
 [[models]]
-id = "t5xxl_encoder"
+id = "qwen25_vl_7b_encoder"
 backend = "stable_diffusion"
-path = "models/utils/image_gen/text_encoder/t5xxl_fp16.safetensors"
-size_mib = 9334.4
-architecture = "t5xxl"
-purpose = "Official FP16 T5-XXL text encoder for FLUX.1-Kontext-dev image generation and editing"
+path = "models/utils/image_gen/text_encoder/Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf"
+mmproj_path = "models/utils/image_gen/text_encoder/Qwen2.5-VL-7B-Instruct-mmproj-F16.gguf"
+size_mib = 4466.1
+mmproj_size_mib = 1291.4
+architecture = "qwen2vl"
+purpose = "Qwen2.5-VL-7B text+vision encoder for Qwen-Image-Edit-2511"
 tier = "on_demand"
 device = "cpu"
 recommended_ctx = 0
@@ -214,20 +216,20 @@ capabilities = ["text_encoder"]
 missing_components = []
 
 [[models]]
-id = "flux1_kontext"
+id = "qwen_image_edit"
 backend = "stable_diffusion"
-path = "models/utils/image_gen/diffusion/flux1-kontext-dev-Q4_K_M.gguf"
-vae_path = "models/utils/image_gen/vae/ae.safetensors"
-clip_l_path = "models/utils/image_gen/text_encoder/clip_l.safetensors"
-encoder_model_id = "t5xxl_encoder"
+path = "models/utils/image_gen/diffusion/qwen-image-edit-2511-Q4_K_M.gguf"
+vae_path = "models/utils/image_gen/vae/qwen_image_vae.safetensors"
+lora_dir = "models/utils/image_gen/loras"
+encoder_model_id = "qwen25_vl_7b_encoder"
 prompt_model_id = "qwen3_vl_8b_thinking"
-size_mib = 6610.7
-architecture = "flux_kontext"
-purpose = "12B FLUX.1-Kontext-dev GGUF image generation and identity-preserving reference editing"
+size_mib = 12247.9
+architecture = "qwen_image_edit"
+purpose = "Qwen-Image-Edit-2511 GGUF instruction editing with on-demand LoRA adapters (speed, portrait realism, camera angles, relight, style, NSFW)"
 tier = "on_demand"
 device = "hybrid_gpu_cpu"
 recommended_ctx = 0
-capabilities = ["image_generation", "image_editing"]
+capabilities = ["image_generation", "image_editing", "nsfw"]
 missing_components = []
 
 [[models]]
