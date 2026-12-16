@@ -53,13 +53,14 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "files": ["models/utils/embedding/nomic-embed-text-v1.5.Q8_0.gguf"],
         "capabilities": ["embeddings"],
     },
-    "chroma1_hd": {
+    "flux1_kontext": {
         "files": [
-            "models/utils/image_gen/diffusion/Chroma1-HD-Q5_K_M.gguf",
-            "models/utils/image_gen/text_encoder/t5-v1_1-xxl-encoder-Q5_K_M.gguf",
+            "models/utils/image_gen/diffusion/flux1-kontext-dev-Q4_K_M.gguf",
+            "models/utils/image_gen/text_encoder/clip_l.safetensors",
+            "models/utils/image_gen/text_encoder/t5xxl_fp16.safetensors",
             "models/utils/image_gen/vae/ae.safetensors",
         ],
-        "capabilities": ["image_generation", "nsfw"],
+        "capabilities": ["image_generation", "image_editing"],
     },
     "ultrasharp_upscale": {
         "files": ["models/utils/upscale/4x-UltraSharp.pth"],

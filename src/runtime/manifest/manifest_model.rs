@@ -15,6 +15,7 @@ pub struct ManifestModel {
     pub path: String,
     pub mmproj_path: Option<String>,
     pub vae_path: Option<String>,
+    pub clip_l_path: Option<String>,
     pub encoder_model_id: Option<String>,
     pub prompt_model_id: Option<String>,
     pub purpose: Option<String>,
@@ -34,6 +35,11 @@ pub struct ManifestModel {
     pub gpu_layers: Option<i32>,
     pub kv_in_ram: Option<bool>,
     pub kv_cache_type: Option<String>,
+    pub flash_attn: Option<bool>,
+    pub runner: Option<String>,
+    pub launch_args: Option<Vec<String>>,
+    pub long_ctx_args: Option<Vec<String>>,
+    pub missing_components: Option<Vec<String>>,
 }
 
 fn enabled_by_default() -> bool {
@@ -53,6 +59,11 @@ impl ManifestModel {
 
     pub fn is_external(&self) -> bool {
         self.backend.as_deref() == Some("external")
+    }
+
+    pub fn is_helper_encoder(&self) -> bool {
+        self.supports("text_encoder")
+            && self.capabilities.as_deref().is_some_and(|caps| caps.len() == 1)
     }
 
     pub fn is_thinking_model(&self) -> bool {

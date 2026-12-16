@@ -10,11 +10,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from client import OUT_DIR, post_json, print_model_header
 
-MODEL_ID = "chroma1_hd"
+MODEL_ID = "flux1_kontext"
 
 
 def main() -> int:
-    print_model_header(MODEL_ID, "Image Generation (Chroma1-HD 8.9B)")
+    print_model_header(MODEL_ID, "Image Generation (FLUX.1-Kontext-dev)")
     prompt = " ".join(sys.argv[1:]).strip() or "A sleek ginger cat sitting on a sunlit wooden table, sharp fur detail"
     print(f"Prompt      : {prompt}")
 

@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 from aiecosystem import (
+    AIEcosystemError,
     Brain,
     BrainConfigManager,
     ChatModel,
@@ -64,7 +65,7 @@ path = "models/primary.gguf"
 capabilities = ["visual_features"]
 
 [[models]]
-id = "chroma1_hd"
+id = "flux1_kontext"
 backend = "stable_diffusion"
 path = "models/primary.gguf"
 capabilities = ["image_generation", "nsfw"]
@@ -106,8 +107,8 @@ class _UnixMockServer:
         self.log_level = "info"
         self.log_lines = [
             "2026-12-15 16:10:01.102 [INFO ] flow       | REQ#0001 request -> primary_chat",
-            "2026-12-15 16:10:02.310 [INFO ] route      | REQ#0001 primary_chat -> chroma1_hd (pass: prompt)",
-            "2026-12-15 16:10:04.115 [INFO ] flow       | REQ#0001 DONE request -> primary_chat -> chroma1_hd -> response (3.01s)",
+            "2026-12-15 16:10:02.310 [INFO ] route      | REQ#0001 primary_chat -> flux1_kontext (pass: prompt)",
+            "2026-12-15 16:10:04.115 [INFO ] flow       | REQ#0001 DONE request -> primary_chat -> flux1_kontext -> response (3.01s)",
         ]
         self._stop = False
         self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -226,6 +227,24 @@ class _UnixMockServer:
                 elif action == "logs_clear":
                     self.log_lines.clear()
                     resp = {"ok": True, "cleared": True}
+                elif action == "ocr":
+                    imgs = req.get("images") or ([req["image"]] if req.get("image") else [])
+                    resp = {
+                        "ok": True,
+                        "response": {
+                            "model": req.get("model", "unlimited_ocr_2"),
+                            "choices": [
+                                {
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": f"[ocr:{len(imgs)}] {req.get('prompt', '')}",
+                                    },
+                                    "finish_reason": "stop",
+                                }
+                            ],
+                            "usage": {"completion_tokens": 4},
+                        },
+                    }
                 elif action == "chat":
                     p = req.get("payload") or {}
                     model = p.get("model") or req.get("model") or "primary_chat"
@@ -237,6 +256,12 @@ class _UnixMockServer:
                         ).strip()
                     else:
                         prompt_txt = raw_content
+                    if req.get("stream") or p.get("stream"):
+                        c1 = json.dumps({"ok": True, "event": "chunk", "data": {"choices": [{"delta": {"content": f"[{model}] "}}]}})
+                        c2 = json.dumps({"ok": True, "event": "chunk", "data": {"choices": [{"delta": {"content": prompt_txt}}]}})
+                        c3 = json.dumps({"ok": True, "event": "done"})
+                        conn.sendall((c1 + "\n" + c2 + "\n" + c3 + "\n").encode("utf-8"))
+                        continue
                     resp = {
                         "ok": True,
                         "response": {
@@ -276,7 +301,7 @@ class _UnixMockServer:
                             "b64_json": base64.b64encode(payload_bytes).decode("ascii"),
                             "stored_in": "ram",
                             "persisted_to_disk": False,
-                            "model_chain": [req.get("model", "chroma1_hd")],
+                            "model_chain": [req.get("model", "flux1_kontext")],
                         }
                     else:
                         out_file = self.sock_path.parent / "generated.png"
@@ -284,7 +309,7 @@ class _UnixMockServer:
                         resp = {
                             "ok": True,
                             "output_path": str(out_file),
-                            "model_chain": [req.get("model", "chroma1_hd")],
+                            "model_chain": [req.get("model", "flux1_kontext")],
                         }
                 elif action == "upscale":
                     payload_bytes = b"UP_PNG_BYTES:" + req.get("image", "").encode("ascii")
@@ -313,10 +338,13 @@ class _UnixMockServer:
                         "response": {
                             "mask_area": 42,
                             "image_b64": req.get("image"),
+                            "mask_png_base64": base64.b64encode(b"MASK_PNG").decode("ascii"),
+                            "instance_mask_png_base64": base64.b64encode(b"INST_PNG").decode("ascii"),
                             "instance_count": 2,
                             "instances": [{"id": 1, "area_px": 100}, {"id": 2, "area_px": 80}],
                             "embedding": [0.5, 0.5],
                             "cellprob_threshold": req.get("cellprob_threshold"),
+                            "flow_threshold": req.get("flow_threshold"),
                             "include_flows": req.get("include_flows", False),
                         },
                     }
@@ -564,12 +592,12 @@ class TestPythonSdk(unittest.TestCase):
             srv = _UnixMockServer(sock_path)
             try:
                 brain = Brain(home=home)
-                image = ImageGenModel(brain, "chroma1_hd").generate("neon city")
+                image = ImageGenModel(brain, "flux1_kontext").generate("neon city")
                 self.assertIsInstance(image, ImageResult)
                 self.assertEqual(bytes(image), b"GEN_PNG_BYTES")
 
                 # Simulate an in-memory-only ImageResult (no file on disk at all)
-                mem_only = ImageResult(model="chroma1_hd", bytes_data=b"MEM_ONLY_PNG")
+                mem_only = ImageResult(model="flux1_kontext", bytes_data=b"MEM_ONLY_PNG")
 
                 upscaled = UpscaleModel(brain).upscale(mem_only)
                 self.assertIsInstance(upscaled, UpscaleResult)
@@ -589,9 +617,9 @@ class TestPythonSdk(unittest.TestCase):
                 self.assertEqual(feat_res["image_b64"], expected_b64)
 
                 # ModelSet.pipeline passes ImageResult / UpscaleResult directly across steps
-                pool = brain.use(["chroma1_hd", "ultrasharp_upscale", "unlimited_ocr_2", "primary_chat"])
+                pool = brain.use(["flux1_kontext", "ultrasharp_upscale", "unlimited_ocr_2", "primary_chat"])
                 pipe = pool.pipeline([
-                    {"model": "chroma1_hd", "prompt": "cyberpunk skyline"},
+                    {"model": "flux1_kontext", "prompt": "cyberpunk skyline"},
                     {"model": "ultrasharp_upscale"},
                     {"model": "unlimited_ocr_2", "prompt": "Read signs"},
                     {"model": "primary_chat", "prompt": "Summarize: {prev}"},
@@ -602,7 +630,7 @@ class TestPythonSdk(unittest.TestCase):
                 self.assertIn("[unlimited_ocr_2] Read signs [image]", pipe[3].text)
 
                 # ImageGenModel.edit / ref_images passes ImageResult directly for ref image2image
-                gen_model = ImageGenModel(brain, "chroma1_hd")
+                gen_model = ImageGenModel(brain, "flux1_kontext")
                 edited = gen_model.edit(mem_only, "make it rainy midnight neon")
                 self.assertEqual(bytes(edited), f"EDITED:1:{expected_b64}".encode("ascii"))
 
@@ -617,14 +645,14 @@ class TestPythonSdk(unittest.TestCase):
 
                 # Pipeline chaining ImageResult -> ImageGenModel (ref_images=[prev])
                 pipe_edit = pool.pipeline([
-                    {"model": "chroma1_hd", "prompt": "daylight city"},
-                    {"model": "chroma1_hd", "prompt": "turn into rainy night"},
+                    {"model": "flux1_kontext", "prompt": "daylight city"},
+                    {"model": "flux1_kontext", "prompt": "turn into rainy night"},
                 ])
                 self.assertTrue(bytes(pipe_edit[1]).startswith(b"EDITED:1:"))
 
                 # Pipeline feeding an ImageResult directly into a vision chat model
                 pipe_vision = pool.pipeline([
-                    {"model": "chroma1_hd", "prompt": "mountain"},
+                    {"model": "flux1_kontext", "prompt": "mountain"},
                     {"model": "primary_chat", "prompt": "What is in this picture?"},
                 ])
                 self.assertEqual(pipe_vision[1].text, "[primary_chat] What is in this picture? [image]")
@@ -646,7 +674,7 @@ class TestPythonSdk(unittest.TestCase):
                     refs = req.get("ref_images") or []
                     out_bytes = b"HTTP_GEN_PNG" if not refs else f"HTTP_EDITED:{refs[0]['data']}".encode("ascii")
                     body = json.dumps({
-                        "model": "chroma1_hd",
+                        "model": "flux1_kontext",
                         "data": [{"b64_json": base64.b64encode(out_bytes).decode("ascii")}],
                     }).encode("utf-8")
                 elif self.path == "/v1/images/upscale":
@@ -678,9 +706,9 @@ class TestPythonSdk(unittest.TestCase):
             try:
                 port = httpd.server_address[1]
                 client = APIClient(base_url=f"http://127.0.0.1:{port}", token="tok", home=home)
-                img = ImageGenModel(client, "chroma1_hd").generate("city")
+                img = ImageGenModel(client, "flux1_kontext").generate("city")
                 self.assertIsNone(img.output_path)
-                edited_http = ImageGenModel(client, "chroma1_hd").edit(img, "turn into rainy night")
+                edited_http = ImageGenModel(client, "flux1_kontext").edit(img, "turn into rainy night")
                 expected_http_b64 = base64.b64encode(b"HTTP_GEN_PNG").decode("ascii")
                 self.assertEqual(bytes(edited_http), f"HTTP_EDITED:{expected_http_b64}".encode("ascii"))
                 up = UpscaleModel(client).upscale(img)
@@ -740,8 +768,8 @@ class TestPythonSdk(unittest.TestCase):
                 emb_m.embed_documents(["doc one", "doc two"], dimensions=128)
                 self.assertEqual(srv.requests[-1]["task_type"], "search_document")
 
-                # 4. Chroma1-HD: full sampling controls + inpaint
-                gen = ImageGenModel(brain, "chroma1_hd")
+                # 4. FLUX.1-Kontext-dev: full sampling controls + inpaint
+                gen = ImageGenModel(brain, "flux1_kontext")
                 img = gen.generate(
                     "neon bridge",
                     steps=24,
@@ -791,11 +819,11 @@ class TestPythonSdk(unittest.TestCase):
 
                 # 6. Omitted or empty model_id auto-selects the default model per capability
                 default_gen = ImageGenModel(brain)
-                self.assertEqual(default_gen.model_id, "chroma1_hd")
+                self.assertEqual(default_gen.model_id, "flux1_kontext")
                 self.assertEqual(bytes(default_gen.generate("default gen")), b"GEN_PNG_BYTES")
 
                 empty_gen = ImageGenModel(brain, model_id="")
-                self.assertEqual(empty_gen.model_id, "chroma1_hd")
+                self.assertEqual(empty_gen.model_id, "flux1_kontext")
                 self.assertEqual(bytes(empty_gen.generate("empty gen")), b"GEN_PNG_BYTES")
 
                 self.assertEqual(OcrModel(brain).model_id, "unlimited_ocr_2")
@@ -936,7 +964,7 @@ class TestPythonSdk(unittest.TestCase):
                 self.assertTrue(snap.enabled)
                 self.assertTrue(snap.loaded)
                 self.assertEqual(snap.level_num, 3)
-                self.assertTrue(any("primary_chat -> chroma1_hd" in l for l in brain.logs.tail()))
+                self.assertTrue(any("primary_chat -> flux1_kontext" in l for l in brain.logs.tail()))
 
                 lvl5 = brain.logs.set_level(5)
                 self.assertEqual(lvl5.level, "trace")
@@ -1108,6 +1136,77 @@ class TestPythonSdk(unittest.TestCase):
                 # Toggle config flag explicitly when user opts into disk persistence.
                 brain.config.enable("storage.save_media_to_disk")
                 self.assertTrue(brain.config.get_flag("storage.save_media_to_disk"))
+            finally:
+                srv.close()
+
+    def test_tight_cross_model_ram_handoffs_streaming_and_companion_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _make_fake_home(home)
+            # Add companion t5xxl_encoder + unlimited_ocr_2 to manifest for full-ecosystem coverage check.
+            manifest_path = home / "models/manifest.toml"
+            manifest_path.write_text(
+                manifest_path.read_text(encoding="utf-8")
+                + """
+[[models]]
+id = "t5xxl_encoder"
+backend = "stable_diffusion"
+path = "models/t5xxl.safetensors"
+capabilities = ["text_encoder"]
+
+[[models]]
+id = "ocr_reader"
+backend = "llama_ocr2"
+path = "models/ocr.gguf"
+capabilities = ["ocr", "vision"]
+""",
+                encoding="utf-8",
+            )
+            (home / "models/t5xxl.safetensors").write_bytes(b"T5")
+            (home / "models/ocr.gguf").write_bytes(b"OCR")
+
+            srv = _UnixMockServer(home / "data/brain.sock")
+            try:
+                brain = Brain(home=home)
+
+                # Native Unix IPC streaming matches APIClient.stream
+                chunks = list(brain.stream("hello stream", model="primary_chat"))
+                self.assertEqual("".join(chunks), "[primary_chat] hello stream")
+
+                # Companion text_encoder gives an explicit actionable error if run directly
+                with self.assertRaises(AIEcosystemError):
+                    brain.model("t5xxl_encoder").run("test")
+
+                # Dedicated IPC 'ocr' action + Brain.ocr() chat route + Embedding cosine matrix
+                img = brain.generate_image("ram_only portrait", scheduler="karras", vae_tiling=True)
+                ocr_res = brain.ocr(img, model="ocr_reader")
+                self.assertEqual(ocr_res.text, "[ocr_reader] Extract all text accurately as markdown. [image]")
+                direct_ocr = brain.transport.request("ocr", {"image": "AA==", "model": "ocr_reader", "prompt": "read"})
+                self.assertEqual(direct_ocr["response"]["choices"][0]["message"]["content"], "[ocr:1] read")
+
+                emb = brain.model("nomic_embed").embed(["a", "b"])
+                self.assertEqual(len(emb.cosine_matrix()), 2)
+
+                # Tight SegmentResult -> FLUX.1-Kontext-dev inpaint + control handoff purely in RAM
+                seg = brain.segment(img, point=(0.5, 0.5), flow_threshold=0.4)
+                mask_img = seg.mask_image()
+                self.assertGreater(len(mask_img.to_bytes()), 0)
+                inpainted = ImageGenModel(backend=brain, model_id="flux1_kontext").inpaint(img, seg, "replace background")
+                self.assertEqual(inpainted.to_bytes(), b"GEN_PNG_BYTES")
+                ctrl = ImageGenModel(backend=brain, model_id="flux1_kontext").control(seg, "edge guided", control_type="canny")
+                self.assertEqual(ctrl.to_bytes(), b"GEN_PNG_BYTES")
+
+                # Full ModelSet multi-model pipeline: ImageGen -> Segment -> Inpaint(RAM mask + init)
+                mset = brain.use(["flux1_kontext", "cpsam_segmentation"])
+                chain_out = mset.pipeline(
+                    [
+                        {"model": "flux1_kontext", "prompt": "ram_only base scene"},
+                        {"model": "cpsam_segmentation"},
+                        {"model": "flux1_kontext", "prompt": "ram_only filled region"},
+                    ]
+                )
+                self.assertEqual(len(chain_out), 3)
+                self.assertTrue(any("mask_image" in r and "init_image" in r for r in srv.requests if r.get("action") == "generate_image"))
             finally:
                 srv.close()
 

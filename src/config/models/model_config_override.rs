@@ -24,6 +24,8 @@ pub struct ModelConfigOverride {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vae_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_l_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub encoder_model_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_model_id: Option<String>,

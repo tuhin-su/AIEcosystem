@@ -51,9 +51,11 @@ pub(crate) fn build_router(state: ApiState) -> Router {
             .route("/v1/chat/completions", post(openai_chat_completions_endpoint))
             .route("/v1/embeddings", post(openai_embeddings_endpoint))
             .route("/v1/images/generations", post(images_generate_endpoint))
+            .route("/v1/images/edits", post(images_generate_endpoint))
             .route("/v1/images/upscale", post(images_upscale_endpoint))
             .route("/v1/images/segment", post(images_segment_endpoint))
-            .route("/v1/images/features", post(images_features_endpoint));
+            .route("/v1/images/features", post(images_features_endpoint))
+            .route("/v1/ocr", post(images_ocr_endpoint));
     }
     if state.api_config.ollama_enabled {
         router = router
@@ -1103,6 +1105,102 @@ async fn images_upscale_endpoint(
     }
 }
 
+async fn images_ocr_endpoint(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<Value>,
+) -> Response {
+    if !authorized(&headers, &state.token) {
+        return unauthorized_response();
+    }
+    let requested_model = request.get("model").and_then(Value::as_str);
+    let model = match resolve_capability_model(&state.supervisor, requested_model, "ocr") {
+        Ok(m) => m.clone(),
+        Err(resp) => return resp,
+    };
+    let prompt = request
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Extract all text accurately as markdown.");
+    let mut img_parts = Vec::new();
+    if let Some(arr) = request.get("images").and_then(Value::as_array) {
+        for item in arr {
+            match decode_image_value(item) {
+                Ok(img) => img_parts.push(img),
+                Err(err) => {
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "invalid_image",
+                        err.to_string(),
+                    );
+                }
+            }
+        }
+    }
+    if img_parts.is_empty() {
+        match parse_image(&request) {
+            Ok(img) => img_parts.push(img),
+            Err(err) => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "invalid_image",
+                    err.to_string(),
+                );
+            }
+        }
+    }
+    let mut parts = vec![json!({"type": "text", "text": prompt})];
+    for img in img_parts {
+        parts.push(json!({
+            "type": "image_url",
+            "image_url": {"url": format!("data:{};base64,{}", img.mime_type, img.base64)}
+        }));
+    }
+    let mut payload = json!({
+        "model": model.id,
+        "messages": [{"role": "user", "content": parts}],
+        "stream": false,
+        "top_p": request.get("top_p").cloned().unwrap_or_else(|| json!(1.0)),
+        "min_p": request.get("min_p").cloned().unwrap_or_else(|| json!(0.0)),
+        "repeat_penalty": request.get("repeat_penalty").cloned().unwrap_or_else(|| json!(1.0)),
+        "_aieco_source": "API /v1/ocr",
+    });
+    if let Some(temp) = request.get("temperature") {
+        payload["temperature"] = temp.clone();
+    }
+    if let Some(max_tok) = request.get("max_tokens") {
+        payload["max_tokens"] = max_tok.clone();
+    }
+    if let Some(soul) = request.get("soul") {
+        payload["soul"] = soul.clone();
+    }
+    if let Some(brain) = request.get("internal_brain") {
+        payload["internal_brain"] = brain.clone();
+    }
+    match state.supervisor.openai_chat_completions(&model.id, payload).await {
+        Ok(OpenAiChatResponse::Json(body)) => (StatusCode::OK, Json(body)).into_response(),
+        Ok(OpenAiChatResponse::UpstreamError { status, body }) => {
+            (StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), Json(body)).into_response()
+        }
+        Ok(_) => api_error(
+            StatusCode::BAD_GATEWAY,
+            "server_error",
+            "ocr_failed",
+            "Unexpected streaming response for OCR endpoint",
+        ),
+        Err(err) => api_error(
+            StatusCode::BAD_GATEWAY,
+            "server_error",
+            "ocr_failed",
+            err.to_string(),
+        ),
+    }
+}
+
 async fn images_segment_endpoint(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -1167,7 +1265,7 @@ async fn run_onnx_api_endpoint(
         );
     }
     let onnx_opts = parse_onnx_options(request, point);
-    let source = if task == "segmentation" {
+    let source = if task == "segment" || task == "segmentation" {
         "API /v1/images/segment"
     } else {
         "API /v1/images/features"
@@ -1424,12 +1522,37 @@ async fn run_ollama_completion(
     if let Some(concise) = request.get("concise") {
         openai_req["concise"] = concise.clone();
     }
+    if let Some(tools) = request.get("tools") {
+        openai_req["tools"] = tools.clone();
+    }
+    if let Some(tc) = request.get("tool_choice") {
+        openai_req["tool_choice"] = tc.clone();
+    }
+    if let Some(fmt) = request.get("format") {
+        if fmt.is_string() {
+            openai_req["response_format"] = json!({"type": "json_object"});
+        } else if fmt.is_object() {
+            openai_req["response_format"] = json!({"type": "json_schema", "json_schema": fmt});
+        }
+    }
     if let Some(opts) = request.get("options").and_then(Value::as_object) {
         if let Some(temp) = opts.get("temperature") {
             openai_req["temperature"] = temp.clone();
         }
         if let Some(num_predict) = opts.get("num_predict") {
             openai_req["max_tokens"] = num_predict.clone();
+        }
+        for (src_key, dst_key) in [
+            ("top_p", "top_p"),
+            ("top_k", "top_k"),
+            ("min_p", "min_p"),
+            ("repeat_penalty", "repeat_penalty"),
+            ("seed", "seed"),
+            ("stop", "stop"),
+        ] {
+            if let Some(val) = opts.get(src_key) {
+                openai_req[dst_key] = val.clone();
+            }
         }
     }
     if let Some(temp) = request.get("temperature") {
@@ -1881,6 +2004,22 @@ fn parse_image_generation_options(request: &Value) -> Result<ImageGenerationOpti
         .and_then(Value::as_str)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let scheduler = request
+        .get("scheduler")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let vae_tiling = request.get("vae_tiling").and_then(Value::as_bool);
+    let control_type = request
+        .get("control_type")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let control_net_path = request
+        .get("control_net_path")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let seed = request.get("seed").and_then(Value::as_i64);
     let negative_prompt = request
         .get("negative_prompt")
@@ -1895,11 +2034,15 @@ fn parse_image_generation_options(request: &Value) -> Result<ImageGenerationOpti
         cfg_scale,
         guidance,
         sampling_method,
+        scheduler,
+        vae_tiling,
         seed,
         negative_prompt,
         mask_image_base64,
         control_image_base64,
         control_strength,
+        control_type,
+        control_net_path,
     })
 }
 
@@ -2032,8 +2175,8 @@ fn parse_generation_size(args: &Value) -> Result<(u32, u32)> {
 }
 
 fn validate_dim(value: u32) -> Result<()> {
-    if !(256..=1024).contains(&value) || value % 64 != 0 {
-        bail!("Image dimensions must be from 256 to 1024 and divisible by 64");
+    if !(128..=2048).contains(&value) || value % 64 != 0 {
+        bail!("Image dimensions must be from 128 to 2048 and divisible by 64");
     }
     Ok(())
 }
@@ -2051,18 +2194,30 @@ fn dimension(args: &Value, key: &str, default: u32) -> Result<u32> {
 }
 
 fn parse_point(args: &Value) -> Result<Option<(f32, f32)>> {
-    let Some(point) = args.get("point") else {
+    let Some(point) = args.get("point").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
-    let x = point
-        .get("x")
-        .and_then(Value::as_f64)
-        .context("point.x must be between 0 and 1")?;
-    let y = point
-        .get("y")
-        .and_then(Value::as_f64)
-        .context("point.y must be between 0 and 1")?;
-    if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+    let (x, y) = if let Some(arr) = point.as_array() {
+        if arr.len() != 2 {
+            bail!("point array must contain [x, y]");
+        }
+        (
+            arr[0].as_f64().context("point[0] must be numeric")?,
+            arr[1].as_f64().context("point[1] must be numeric")?,
+        )
+    } else {
+        (
+            point
+                .get("x")
+                .and_then(Value::as_f64)
+                .context("point.x must be between 0 and 1")?,
+            point
+                .get("y")
+                .and_then(Value::as_f64)
+                .context("point.y must be between 0 and 1")?,
+        )
+    };
+    if !x.is_finite() || !y.is_finite() || !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
         bail!("Segmentation point x and y values must be normalized from 0 to 1");
     }
     Ok(Some((x as f32, y as f32)))
@@ -2113,22 +2268,38 @@ async fn process_sse_chunk_for_ollama(
             *sent_done = true;
             return true;
         }
-        if let Ok(ev) = serde_json::from_str::<Value>(data)
-            && let Some(delta_text) = ev.pointer("/choices/0/delta/content").and_then(Value::as_str)
-            && !delta_text.is_empty()
-        {
+        if let Ok(ev) = serde_json::from_str::<Value>(data) {
+            let delta_text = ev
+                .pointer("/choices/0/delta/content")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let delta_thinking = ev
+                .pointer("/choices/0/delta/reasoning_content")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if delta_text.is_empty() && delta_thinking.is_empty() {
+                continue;
+            }
             let chunk_obj = if is_generate {
-                json!({
+                let mut obj = json!({
                     "model": stream_model,
                     "created_at": chrono::Utc::now().to_rfc3339(),
                     "response": delta_text,
                     "done": false,
-                })
+                });
+                if !delta_thinking.is_empty() {
+                    obj["thinking"] = json!(delta_thinking);
+                }
+                obj
             } else {
+                let mut msg = json!({"role": "assistant", "content": delta_text});
+                if !delta_thinking.is_empty() {
+                    msg["thinking"] = json!(delta_thinking);
+                }
                 json!({
                     "model": stream_model,
                     "created_at": chrono::Utc::now().to_rfc3339(),
-                    "message": {"role": "assistant", "content": delta_text},
+                    "message": msg,
                     "done": false,
                 })
             };

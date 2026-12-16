@@ -25,6 +25,8 @@ pub struct ModelProfile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vae_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_l_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub encoder_model_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_model_id: Option<String>,
@@ -64,6 +66,7 @@ impl Default for ModelProfile {
             path: String::new(),
             mmproj_path: None,
             vae_path: None,
+            clip_l_path: None,
             encoder_model_id: None,
             prompt_model_id: None,
             purpose: None,
@@ -93,6 +96,7 @@ impl From<&ModelProfile> for ModelConfigOverride {
             path: Some(profile.path.clone()),
             mmproj_path: profile.mmproj_path.clone(),
             vae_path: profile.vae_path.clone(),
+            clip_l_path: profile.clip_l_path.clone(),
             encoder_model_id: profile.encoder_model_id.clone(),
             prompt_model_id: profile.prompt_model_id.clone(),
             purpose: profile.purpose.clone(),

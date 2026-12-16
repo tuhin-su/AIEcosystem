@@ -14,6 +14,8 @@ pub struct ManifestFile {
 pub struct ManifestRuntimes {
     pub llama_dir: Option<String>,
     pub llama_server: Option<String>,
+    pub llama_cli: Option<String>,
+    pub llama_mtmd_cli: Option<String>,
     pub llama_ocr2_dir: Option<String>,
     pub llama_ocr2_server: Option<String>,
     pub stable_diffusion_cli: Option<String>,

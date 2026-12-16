@@ -279,6 +279,26 @@ class Brain:
         resp = self.transport.request("chat", req)
         return ChatResult.from_openai_json(resp["response"], default_model=model or "")
 
+    def stream(
+        self,
+        prompt_or_messages: str | list[dict[str, Any]],
+        *,
+        model: str | None = None,
+        **params: Any,
+    ) -> Iterator[str]:
+        """Streams assistant token chunks directly over Brain Unix IPC (zero HTTP/API)."""
+        payload = _build_chat_payload(prompt_or_messages, model=model, **params)
+        payload["stream"] = True
+        req: dict[str, Any] = {"payload": payload, "stream": True}
+        if model:
+            req["model"] = model
+        for ev in self.transport.stream_request("chat", req):
+            data = ev.get("data") or {}
+            delta = (data.get("choices") or [{}])[0].get("delta") or {}
+            text = delta.get("content") or ""
+            if text:
+                yield text
+
     def ocr(
         self,
         image: ImageInput | list[ImageInput] | tuple[ImageInput, ...],
@@ -333,11 +353,14 @@ class Brain:
         cfg_scale: float | None = None,
         guidance: float | None = None,
         sampling_method: str | None = None,
+        scheduler: str | None = None,
+        vae_tiling: bool | None = None,
         seed: int | None = None,
         negative_prompt: str | None = None,
         mask_image: ImageInput | None = None,
         control_image: ImageInput | None = None,
         control_strength: float | None = None,
+        control_type: str | None = None,
         model: str | None = None,
     ) -> ImageResult:
         req: dict[str, Any] = {
@@ -362,6 +385,10 @@ class Brain:
             req["guidance"] = float(guidance)
         if sampling_method is not None:
             req["sampling_method"] = sampling_method
+        if scheduler is not None:
+            req["scheduler"] = scheduler
+        if vae_tiling is not None:
+            req["vae_tiling"] = bool(vae_tiling)
         if seed is not None:
             req["seed"] = int(seed)
         if negative_prompt is not None:
@@ -372,6 +399,8 @@ class Brain:
             req["control_image"] = encode_image_input(control_image)[1]
         if control_strength is not None:
             req["control_strength"] = float(control_strength)
+        if control_type is not None:
+            req["control_type"] = control_type
         if model:
             req["model"] = model
         resp = self.transport.request("generate_image", req)

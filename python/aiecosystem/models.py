@@ -110,6 +110,10 @@ class ModelHandle:
         info = self.info()
         caps = set(info.capabilities) if info else set()
         merged = {**self.defaults, **params}
+        if "text_encoder" in caps and len(caps) == 1:
+            raise AIEcosystemError(
+                f"'{self.model_id}' is a companion text encoder bound to image generation models; invoke ImageGenModel instead."
+            )
         if "embeddings" in caps:
             return self._backend.embed(input_data, model=self.model_id, **merged)
         if "image_generation" in caps:
@@ -122,6 +126,9 @@ class ModelHandle:
             return self._backend.features(input_data, model=self.model_id, **merged)
         if "ocr" in caps and "chat" not in caps:
             return self._backend.ocr(input_data, model=self.model_id, **merged)
+        if isinstance(input_data, (ImageResult, UpscaleResult, SegmentResult)) and "images" not in merged:
+            merged["images"] = [input_data]
+            return self._backend.chat("Analyze or describe this image.", model=self.model_id, **merged)
         return self._backend.chat(input_data, model=self.model_id, **merged)
 
 
@@ -217,12 +224,28 @@ class ImageGenModel(ModelHandle):
         strength: float = 0.85,
         **params: Any,
     ) -> ImageResult:
-        """Masked image-to-image inpainting using init_image + mask_image."""
+        """Masked image-to-image inpainting using init_image + mask_image (accepts SegmentResult directly)."""
         return self.generate(
             prompt,
             init_image=image,
             mask_image=mask_image,
             strength=strength,
+            **params,
+        )
+
+    def control(
+        self,
+        control_image: ImageInput,
+        prompt: str,
+        *,
+        control_strength: float = 0.9,
+        **params: Any,
+    ) -> ImageResult:
+        """Conditioned generation using a control guide image (or SegmentResult mask)."""
+        return self.generate(
+            prompt,
+            control_image=control_image,
+            control_strength=control_strength,
             **params,
         )
 
@@ -329,9 +352,10 @@ class ModelSet:
         )
 
     def pipeline(self, steps: list[dict[str, Any]], initial_input: Any = None) -> list[Any]:
-        """Execute a deterministic multi-model chain; step dicts use {'model': ..., 'prompt': ...}."""
+        """Execute a deterministic multi-model chain passing text, images, masks, features, and embeddings in RAM."""
         outputs: list[Any] = []
         prev: Any = initial_input
+        last_visual: Any = initial_input if isinstance(initial_input, (ImageResult, UpscaleResult)) else None
         for step in steps:
             mid = step["model"]
             handle = self.handles.get(mid) or self._backend.model(mid)
@@ -339,9 +363,17 @@ class ModelSet:
             caps = set(info.capabilities) if info else set()
             params = {k: v for k, v in step.items() if k not in ("model", "input", "prompt")}
             is_image_prev = isinstance(prev, (ImageResult, UpscaleResult))
+            is_seg_prev = isinstance(prev, SegmentResult)
             is_ocr_only = "ocr" in caps and "chat" not in caps
 
-            if is_image_prev and is_ocr_only and "input" not in step:
+            if is_seg_prev and "image_generation" in caps and "input" not in step:
+                raw_input = step.get("prompt", "")
+                params.setdefault("mask_image", prev.mask_image())
+                if last_visual is not None:
+                    params.setdefault("init_image", last_visual)
+            elif is_seg_prev and ("upscale" in caps or "image_upscale" in caps) and "input" not in step:
+                raw_input = prev.instance_image()
+            elif is_image_prev and is_ocr_only and "input" not in step:
                 raw_input = prev
                 if "prompt" in step:
                     params["prompt"] = step["prompt"]
@@ -354,9 +386,23 @@ class ModelSet:
             else:
                 raw_input = step.get("prompt", step.get("input", prev))
                 if isinstance(raw_input, str) and "{prev}" in raw_input:
-                    raw_input = raw_input.replace("{prev}", str(prev if prev is not None else ""))
+                    if isinstance(prev, FeaturesResult):
+                        prev_repr = f"dim={len(prev.features)}, patch_grid={prev.patch_grid}"
+                    elif isinstance(prev, EmbeddingResult):
+                        prev_repr = f"count={len(prev.vectors)}, dimensions={prev.dimensions}"
+                    elif isinstance(prev, SegmentResult):
+                        prev_repr = f"instances={prev.instance_count}, foreground_ratio={prev.get('foreground_ratio')}"
+                    else:
+                        prev_repr = str(prev if prev is not None else "")
+                    raw_input = raw_input.replace("{prev}", prev_repr)
 
             res = handle.run(raw_input, **params)
             outputs.append(res)
+            if isinstance(res, (ImageResult, UpscaleResult)):
+                last_visual = res
+            elif isinstance(res, ChatResult):
+                art_img = res.to_image()
+                if art_img is not None:
+                    last_visual = art_img
             prev = res.text if isinstance(res, ChatResult) else res
         return outputs

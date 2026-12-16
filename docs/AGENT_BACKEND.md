@@ -17,7 +17,7 @@ This guide covers running AIEcosystem as a local OpenAI-compatible (`/v1/*`) and
 - `GET /v1/models`
 - `POST /v1/chat/completions` (chat, vision, OCR via `unlimited_ocr_2`, SSE streaming, in-process `<aieco_delegate>` internal brain)
 - `POST /v1/embeddings` (`nomic_embed`, RAM-resident `cpu_port = 18082`)
-- `POST /v1/images/generations` (`chroma1_hd`)
+- `POST /v1/images/generations` (`flux1_kontext`)
 - `POST /v1/images/upscale` (`ultrasharp_upscale`, up to 8K)
 - `POST /v1/images/segment` (`cpsam_segmentation`)
 - `POST /v1/images/features` (`dinov2_features`)

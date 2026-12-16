@@ -66,11 +66,15 @@ pub struct ImageGenerationOptions {
     pub cfg_scale: Option<f32>,
     pub guidance: Option<f32>,
     pub sampling_method: Option<String>,
+    pub scheduler: Option<String>,
+    pub vae_tiling: Option<bool>,
     pub seed: Option<i64>,
     pub negative_prompt: Option<String>,
     pub mask_image_base64: Option<String>,
     pub control_image_base64: Option<String>,
     pub control_strength: Option<f32>,
+    pub control_type: Option<String>,
+    pub control_net_path: Option<String>,
 }
 
 const KNOWN_EMBED_PREFIXES: [&str; 4] = [
@@ -176,6 +180,7 @@ fn build_sd_image_gen_args(
     model_path: &str,
     encoder_path: &str,
     vae_path: &str,
+    clip_l_path: Option<&str>,
     model_architecture: Option<&str>,
     encoder_architecture: Option<&str>,
     prompt: &str,
@@ -191,12 +196,23 @@ fn build_sd_image_gen_args(
     output_path: &str,
 ) -> Result<Vec<String>> {
     let is_chroma = matches!(model_architecture, Some("chroma"));
+    let is_kontext = matches!(
+        model_architecture,
+        Some("flux_kontext" | "kontext" | "flux1_kontext")
+    );
     let uses_t5xxl = is_chroma
+        || is_kontext
         || matches!(model_architecture, Some("flux1" | "flux"))
         || matches!(encoder_architecture, Some("t5xxl"));
     let steps = options
         .steps
-        .unwrap_or(if is_chroma { 24 } else { 16 })
+        .unwrap_or(if is_chroma {
+            24
+        } else if is_kontext {
+            20
+        } else {
+            16
+        })
         .clamp(1, 100);
     let cfg_scale = options
         .cfg_scale
@@ -234,13 +250,28 @@ fn build_sd_image_gen_args(
         "--threads".to_string(),
         threads.to_string(),
     ];
+    if let Some(clip_l) = clip_l_path.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--clip_l".to_string());
+        args.push(clip_l.to_string());
+    }
     if let Some(neg) = options.negative_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         args.push("-n".to_string());
         args.push(neg.to_string());
     }
-    if !is_chroma && let Some(guidance) = options.guidance {
+    if is_chroma {
+        args.push("--model-args".to_string());
+        args.push("chroma_use_dit_mask=false".to_string());
+    }
+    if let Some(guidance) = options.guidance.or_else(|| is_kontext.then_some(2.5)) {
         args.push("--guidance".to_string());
         args.push(format!("{:.2}", guidance.clamp(0.0, 30.0)));
+    }
+    if let Some(sched) = options.scheduler.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--scheduler".to_string());
+        args.push(sched.to_string());
+    }
+    if options.vae_tiling == Some(true) {
+        args.push("--vae-tiling".to_string());
     }
     if let Some(seed) = options.seed {
         args.push("--seed".to_string());
@@ -270,6 +301,14 @@ fn build_sd_image_gen_args(
         args.push(mask_path.to_string());
     }
     if let Some(ctrl_path) = control_image_path {
+        if let Some(cn_path) = options.control_net_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            args.push("--control-net".to_string());
+            args.push(cn_path.to_string());
+        }
+        if let Some(ct) = options.control_type.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            args.push("--control-type".to_string());
+            args.push(ct.to_string());
+        }
         args.push("--control-image".to_string());
         args.push(ctrl_path.to_string());
         if let Some(cs) = options.control_strength {
@@ -388,6 +427,9 @@ pub fn load_effective_manifest(
             if let Some(ref vae_path) = override_cfg.vae_path {
                 model.vae_path = (!vae_path.trim().is_empty()).then(|| vae_path.clone());
             }
+            if let Some(ref clip_l_path) = override_cfg.clip_l_path {
+                model.clip_l_path = (!clip_l_path.trim().is_empty()).then(|| clip_l_path.clone());
+            }
             if let Some(ref encoder_id) = override_cfg.encoder_model_id {
                 model.encoder_model_id =
                     (!encoder_id.trim().is_empty()).then(|| encoder_id.clone());
@@ -469,6 +511,11 @@ pub fn load_effective_manifest(
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_string),
+                clip_l_path: override_cfg
+                    .clip_l_path
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string),
                 encoder_model_id: override_cfg
                     .encoder_model_id
                     .as_deref()
@@ -496,6 +543,11 @@ pub fn load_effective_manifest(
                 gpu_layers: override_cfg.gpu_layers,
                 kv_in_ram: override_cfg.kv_in_ram,
                 kv_cache_type: override_cfg.kv_cache_type.clone(),
+                flash_attn: None,
+                runner: None,
+                launch_args: None,
+                long_ctx_args: None,
+                missing_components: None,
             });
         } else {
             tracing::warn!(
@@ -595,6 +647,14 @@ struct DelegationExchangeState {
     last_image_path: Option<PathBuf>,
     last_image_mime: Option<String>,
     last_image_base64: Option<String>,
+    last_mask_mime: Option<String>,
+    last_mask_base64: Option<String>,
+    last_mask_path: Option<PathBuf>,
+    last_instances_mime: Option<String>,
+    last_instances_base64: Option<String>,
+    last_instances_path: Option<PathBuf>,
+    last_embeddings: Option<Vec<Vec<f32>>>,
+    last_visual_features: Option<Vec<f32>>,
     hop_images_for_caller: Vec<(String, String)>,
     artifacts: Vec<DelegationArtifact>,
 }
@@ -616,6 +676,34 @@ impl DelegationExchangeState {
         if attach_to_caller {
             self.hop_images_for_caller.push((mime.to_string(), b64));
         }
+        self.artifacts.push(DelegationArtifact {
+            model: model_id.to_string(),
+            kind: kind.to_string(),
+            path: path
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| format!("ram://{model_id}/{kind}")),
+        });
+    }
+
+    fn record_mask_or_instances(
+        &mut self,
+        model_id: &str,
+        kind: &str,
+        path: Option<PathBuf>,
+        mime: &str,
+        b64: String,
+        is_instances: bool,
+    ) {
+        if is_instances {
+            self.last_instances_path = path.clone();
+            self.last_instances_mime = Some(mime.to_string());
+            self.last_instances_base64 = Some(b64.clone());
+        } else {
+            self.last_mask_path = path.clone();
+            self.last_mask_mime = Some(mime.to_string());
+            self.last_mask_base64 = Some(b64.clone());
+        }
+        self.hop_images_for_caller.push((mime.to_string(), b64));
         self.artifacts.push(DelegationArtifact {
             model: model_id.to_string(),
             kind: kind.to_string(),
@@ -680,6 +768,17 @@ fn substitute_prev_placeholder(raw: &str, exchange: &DelegationExchangeState) ->
         .as_ref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| text_repl.to_string());
+    let mask_repl = exchange
+        .last_mask_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| {
+            if exchange.last_mask_base64.is_some() {
+                "ram://segmentation_mask".to_string()
+            } else {
+                String::new()
+            }
+        });
     let trimmed = raw.trim();
     if trimmed == "$prev" || trimmed == "{prev}" {
         return if exchange.last_text.is_some() {
@@ -688,7 +787,19 @@ fn substitute_prev_placeholder(raw: &str, exchange: &DelegationExchangeState) ->
             path_repl
         };
     }
-    raw.replace("$prev", text_repl).replace("{prev}", text_repl)
+    if trimmed == "$text" || trimmed == "{text}" {
+        return text_repl.to_string();
+    }
+    if trimmed == "$image" || trimmed == "{image}" {
+        return path_repl;
+    }
+    if trimmed == "$mask" || trimmed == "{mask}" {
+        return mask_repl;
+    }
+    raw.replace("$prev", text_repl)
+        .replace("{prev}", text_repl)
+        .replace("$text", text_repl)
+        .replace("{text}", text_repl)
 }
 
 fn cosine_similarity_slice(a: &[f32], b: &[f32]) -> f32 {
@@ -748,12 +859,29 @@ fn summarize_embeddings_for_brain(res: &Value) -> String {
     .to_string()
 }
 
-fn summarize_features_for_brain(res: &Value) -> String {
+fn summarize_features_for_brain(res: &Value, prev_features: Option<&[f32]>) -> (String, Option<Vec<f32>>) {
     let mut summary = res.clone();
+    let mut extracted_vec: Option<Vec<f32>> = None;
     if let Some(obj) = summary.as_object_mut() {
         if let Some(feats) = obj.remove("features").and_then(|v| v.as_array().cloned()) {
+            let full: Vec<f32> = feats
+                .iter()
+                .filter_map(|v| v.as_f64().map(|n| n as f32))
+                .collect();
+            if let Some(prev) = prev_features
+                && !prev.is_empty()
+                && prev.len() == full.len()
+            {
+                obj.insert(
+                    "cosine_vs_previous_image".to_string(),
+                    json!(cosine_similarity_slice(prev, &full)),
+                );
+            }
             let preview: Vec<Value> = feats.into_iter().take(8).collect();
             obj.insert("features_preview_8".to_string(), json!(preview));
+            if !full.is_empty() {
+                extracted_vec = Some(full);
+            }
         }
         if let Some(patches) = obj.remove("patches").and_then(|v| v.as_array().map(|a| a.len())) {
             obj.insert("patches_extracted".to_string(), json!(patches));
@@ -773,7 +901,7 @@ fn summarize_features_for_brain(res: &Value) -> String {
             obj.insert("top_salient_patches".to_string(), json!(top));
         }
     }
-    summary.to_string()
+    (summary.to_string(), extracted_vec)
 }
 
 impl ModelSupervisor {
@@ -960,6 +1088,7 @@ impl ModelSupervisor {
             path: model.path.clone(),
             mmproj_path: model.mmproj_path.clone(),
             vae_path: model.vae_path.clone(),
+            clip_l_path: model.clip_l_path.clone(),
             encoder_model_id: model.encoder_model_id.clone(),
             prompt_model_id: model.prompt_model_id.clone(),
             purpose: model.purpose.clone(),
@@ -1495,12 +1624,23 @@ impl ModelSupervisor {
                 .vae_path
                 .as_deref()
                 .is_some_and(|path| !self.resolve_rel_path(path).is_file())
+            || model
+                .clip_l_path
+                .as_deref()
+                .is_some_and(|path| !self.resolve_rel_path(path).is_file())
         {
             return false;
         }
         if model.backend.as_deref() == Some("stable_diffusion")
             && model.supports("image_generation")
             && (model.vae_path.is_none() || model.encoder_model_id.is_none())
+        {
+            return false;
+        }
+        if matches!(
+            model.architecture.as_deref(),
+            Some("flux_kontext" | "kontext" | "flux1_kontext" | "flux1" | "flux")
+        ) && model.clip_l_path.is_none()
         {
             return false;
         }
@@ -2724,10 +2864,8 @@ impl ModelSupervisor {
                 None => !has_external_tools && has_other_models,
             };
 
-        let is_ocr_only = self
-            .find_available_model(model_id)
-            .is_some_and(|m| m.backend.as_deref() == Some("llama_ocr2"));
-        let soul_active = self.soul_enabled() && explicit_soul.unwrap_or(true) && !is_ocr_only;
+        // Keep Soul and Self-State active across all Brain-coupled chat/OCR models unless disabled.
+        let soul_active = self.soul_enabled() && explicit_soul.unwrap_or(true);
 
         let logger = self.active_logger();
         let mut flow = if logger.is_some() {
@@ -2929,6 +3067,7 @@ impl ModelSupervisor {
                                 Some(&resolved_id),
                                 format!("{model_id} -> {resolved_id} (in-process)"),
                             );
+                            let remaining_hops = max_hops.saturating_sub(hop + 1);
                             match self
                                 .execute_internal_delegation(
                                     &resolved_id,
@@ -2937,6 +3076,8 @@ impl ModelSupervisor {
                                     &working_messages,
                                     suppress_thinking,
                                     soul_active,
+                                    allowed_models.as_deref(),
+                                    remaining_hops,
                                     &mut flow,
                                     &mut exchange,
                                 )
@@ -3112,11 +3253,17 @@ impl ModelSupervisor {
             .and_then(|obj| obj.remove("_aieco_suppress_soul"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let soul_capture_active = self.soul_enabled()
-            && !suppress_soul
-            && self
-                .find_available_model(model_id)
-                .is_some_and(|m| m.backend.as_deref() != Some("llama_ocr2"));
+        let soul_capture_active = self.soul_enabled() && !suppress_soul;
+        let is_ocr_backend = self
+            .find_available_model(model_id)
+            .is_some_and(|m| m.backend.as_deref() == Some("llama_ocr2"));
+        if is_ocr_backend
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.entry("top_p".to_string()).or_insert_with(|| json!(1.0));
+            obj.entry("min_p".to_string()).or_insert_with(|| json!(0.0));
+            obj.entry("repeat_penalty".to_string()).or_insert_with(|| json!(1.0));
+        }
         let (placement, external_model_opt) = {
             let model = self
                 .find_available_model(model_id)
@@ -3663,7 +3810,7 @@ impl ModelSupervisor {
                             vec![
                                 json!({
                                     "role": "system",
-                                    "content": "Turn the user's edit instruction and reference image into one concise, vivid image-editing prompt for Chroma1-HD. Preserve unchanged subjects/composition unless asked to change them. Return only the prompt, with no explanation, preamble, or markdown."
+                                    "content": "Turn the user's edit instruction and reference image into one concise, vivid image-editing prompt for FLUX.1-Kontext-dev. Preserve unchanged subjects, face identity, and composition unless asked to change them. Return only the prompt, with no explanation, preamble, or markdown."
                                 }),
                                 json!({
                                     "role": "user",
@@ -3677,7 +3824,7 @@ impl ModelSupervisor {
                             vec![
                                 json!({
                                     "role":"system",
-                                    "content":"Turn the user's image idea into one concise, vivid image-generation prompt for Chroma1-HD. Preserve the requested subject, action, setting, and style. Add useful composition, lighting, color, and detail. Return only the prompt, with no explanation, preamble, markdown, or analysis. Do not add text or lettering unless requested."
+                                    "content":"Turn the user's image idea into one concise, vivid image-generation prompt for FLUX.1-Kontext-dev. Preserve the requested subject, action, setting, and style. Add useful composition, lighting, color, and detail. Return only the prompt, with no explanation, preamble, markdown, or analysis. Do not add text or lettering unless requested."
                                 }),
                                 json!({"role":"user", "content":prompt}),
                             ]
@@ -3687,13 +3834,9 @@ impl ModelSupervisor {
                             .await
                         {
                             Ok(response) => {
-                                if let Some(refined) = response
-                                    .pointer("/choices/0/message/content")
-                                    .and_then(Value::as_str)
-                                    .map(str::trim)
-                                    .filter(|text| !text.is_empty())
-                                {
-                                    final_prompt = refined.to_string();
+                                let refined = extract_chat_completion_text(&response);
+                                if !refined.is_empty() {
+                                    final_prompt = refined;
                                     model_chain.push(prompt_model_id.to_string());
                                     if let Some(f) = flow_ref.as_deref_mut() {
                                         f.return_to(
@@ -3736,10 +3879,19 @@ impl ModelSupervisor {
                 .as_deref()
                 .context("Image model has no VAE configured")?,
         );
+        let clip_l_path = model
+            .clip_l_path
+            .as_deref()
+            .map(|p| self.resolve_rel_path(p));
         for required in [&model_path, &encoder_path, &vae_path] {
             if !required.is_file() {
                 bail!("Image generation asset is missing: {}", required.display());
             }
+        }
+        if let Some(ref clip_l) = clip_l_path
+            && !clip_l.is_file()
+        {
+            bail!("Image generation CLIP-L asset is missing: {}", clip_l.display());
         }
         let bin = self.stable_diffusion_cli_bin();
         if !bin.is_file() {
@@ -3806,6 +3958,7 @@ impl ModelSupervisor {
         let model_path_string = model_path.display().to_string();
         let encoder_path_string = encoder_path.display().to_string();
         let vae_path_string = vae_path.display().to_string();
+        let clip_l_path_string = clip_l_path.as_ref().map(|p| p.display().to_string());
         let output_path_string = output_path.display().to_string();
         let threads = self.hardware.optimal_threads.max(1).to_string();
         let external_primary =
@@ -3814,6 +3967,7 @@ impl ModelSupervisor {
             &model_path_string,
             &encoder_path_string,
             &vae_path_string,
+            clip_l_path_string.as_deref(),
             model.architecture.as_deref(),
             encoder.architecture.as_deref(),
             &prompt,
@@ -4049,6 +4203,11 @@ impl ModelSupervisor {
                 .arg(threads);
             if external_primary {
                 command.arg("--backend").arg("cpu");
+            } else {
+                command
+                    .arg("--offload-to-cpu")
+                    .arg("--max-vram")
+                    .arg("5");
             }
             let output = command
                 .env("LD_LIBRARY_PATH", bin_dir)
@@ -4218,7 +4377,7 @@ impl ModelSupervisor {
         self.emit_live_event("DONE", None, format!("onnx {}ms", started.elapsed().as_millis()));
         self.set_live_op(None);
         if let Some(f) = owned_flow.as_mut() {
-            let extra = if task == "segmentation" {
+            let extra = if task == "segment" || task == "segmentation" {
                 format!(
                     "task={task}, instances={}",
                     result.get("instance_count").and_then(Value::as_u64).unwrap_or(0)
@@ -4226,7 +4385,11 @@ impl ModelSupervisor {
             } else {
                 format!(
                     "task={task}, dim={}",
-                    result.get("dim").and_then(Value::as_u64).unwrap_or(0)
+                    result
+                        .get("dimensions")
+                        .or_else(|| result.get("dim"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
                 )
             };
             f.finish(&extra);
@@ -4408,7 +4571,7 @@ impl ModelSupervisor {
                 .to_string(),
         );
         lines.push(
-            "Data passing & collaboration: Use \"$prev\" (or \"{prev}\") in prompt, inputs, image_path, ref_images, init_image, or mask_image to feed the previous step's text or generated/upscaled/segmented image directly into the next model (e.g. chat -> chroma1_hd -> ultrasharp_upscale -> cpsam_segmentation, or ocr -> thinking -> nomic_embed). When no image_path is given, peers automatically inherit the latest produced or conversation image; generated/upscaled/mask images are also shown back to vision callers so you can inspect and refine results across hops."
+            "Data passing & collaboration (RAM-first): Use \"$prev\" (or \"{prev}\") for the latest text/summary, \"$image\" for the primary visual image, \"$mask\" for the binary segmentation mask (e.g. from cpsam_segmentation into flux1_kontext mask_image for inpainting while keeping init_image: \"$image\"), \"$instances\" for the RGB instance map, and \"$text\" for explicit text carry-over. When no image_path is given, peers inherit \"$image\"; visual outputs and masks are also attached back to vision callers across hops."
                 .to_string(),
         );
         lines.push(
@@ -4428,6 +4591,8 @@ impl ModelSupervisor {
         conversation_messages: &[Value],
         suppress_thinking: bool,
         soul_active: bool,
+        caller_allowed_models: Option<&[String]>,
+        remaining_hops: usize,
         flow: &mut FlowTrace,
         exchange: &mut DelegationExchangeState,
     ) -> Result<String> {
@@ -4463,7 +4628,7 @@ impl ModelSupervisor {
             {
                 img_urls.push(format!("data:{mime};base64,{b64}"));
             }
-            let user_content = if !img_urls.is_empty() && model.supports("vision") {
+            let user_content = if !img_urls.is_empty() && (model.supports("vision") || model.supports("ocr")) {
                 let mut parts = vec![json!({"type": "text", "text": prompt_text})];
                 for url in img_urls {
                     parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
@@ -4479,13 +4644,28 @@ impl ModelSupervisor {
             }
             target_messages.push(json!({"role": "user", "content": user_content}));
 
-            let peer_soul_active = soul_active && backend != "llama_ocr2";
-            if peer_soul_active {
-                let soul_block = self.build_soul_prompt_block(&model.id);
-                target_messages = inject_soul_system_prompt(target_messages, &soul_block);
-            }
+            let nested_allowed: Vec<String> = self
+                .available_models()
+                .filter(|m| m.id != model.id && m.id != caller_id)
+                .filter(|m| {
+                    caller_allowed_models
+                        .is_none_or(|list| list.iter().any(|allowed| allowed == &m.id))
+                })
+                .map(|m| m.id.clone())
+                .collect();
+            let allow_nested_brain = remaining_hops > 0
+                && self.brain_config().internal_brain
+                && !nested_allowed.is_empty()
+                && backend != "llama_ocr2";
 
-            let effective_suppress = req.disable_thinking.unwrap_or(suppress_thinking);
+            let effective_suppress = req
+                .disable_thinking
+                .or_else(|| {
+                    req.reasoning_effort
+                        .as_deref()
+                        .map(|e| matches!(e.trim().to_ascii_lowercase().as_str(), "none" | "minimal" | "off" | "disabled"))
+                })
+                .unwrap_or(suppress_thinking);
             apply_concise_and_thinking_controls(
                 &mut target_messages,
                 model.is_thinking_model(),
@@ -4496,11 +4676,20 @@ impl ModelSupervisor {
                 "model": model.id,
                 "messages": target_messages,
                 "stream": false,
-                "internal_brain": false,
+                "internal_brain": allow_nested_brain,
+                "soul": soul_active,
+                "_aieco_source": format!("delegation:{caller_id}->{}", model.id),
                 "_aieco_suppress_thinking": effective_suppress,
             });
-            if !peer_soul_active {
-                target_payload["_aieco_suppress_soul"] = json!(true);
+            if allow_nested_brain {
+                target_payload["allowed_models"] = json!(nested_allowed);
+                target_payload["max_hops"] = json!(remaining_hops);
+            }
+            if let Some(ref fmt) = req.response_format {
+                target_payload["response_format"] = fmt.clone();
+            }
+            if let Some(ref effort) = req.reasoning_effort {
+                target_payload["reasoning_effort"] = json!(effort);
             }
             if let Some(temp) = req.temperature {
                 target_payload["temperature"] = json!(temp);
@@ -4508,16 +4697,28 @@ impl ModelSupervisor {
             if let Some(max_tok) = req.max_tokens {
                 target_payload["max_tokens"] = json!(max_tok);
             }
-            return match self
-                .run_single_chat_completion_with_flow(&model.id, &mut target_payload, Some(flow))
-                .await?
-            {
+            let chat_res = if allow_nested_brain {
+                Box::pin(self.openai_chat_completions(&model.id, target_payload)).await?
+            } else {
+                if soul_active {
+                    let soul_block = self.build_soul_prompt_block(&model.id);
+                    if let Some(Value::Array(msgs)) = target_payload.get_mut("messages") {
+                        let updated = inject_soul_system_prompt(std::mem::take(msgs), &soul_block);
+                        *msgs = updated;
+                    }
+                } else {
+                    target_payload["_aieco_suppress_soul"] = json!(true);
+                }
+                if let Some(Value::Array(msgs)) = target_payload.get_mut("messages") {
+                    let peer_prompt = self.build_internal_brain_prompt_scoped(&model.id, caller_allowed_models);
+                    *msgs = inject_internal_brain_system_prompt(std::mem::take(msgs), &peer_prompt);
+                }
+                self.run_single_chat_completion_with_flow(&model.id, &mut target_payload, Some(flow))
+                    .await?
+            };
+            return match chat_res {
                 OpenAiChatResponse::Json(body) => {
-                    let text = body
-                        .pointer("/choices/0/message/content")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
+                    let text = extract_chat_completion_text(&body);
                     exchange.last_text = Some(text.clone());
                     exchange.last_text_model = Some(model.id.clone());
                     flow.return_to(
@@ -4559,6 +4760,17 @@ impl ModelSupervisor {
             let res = self
                 .embed_texts_with_flow(&model.id, &inputs, &emb_opts, "delegation", Some(flow))
                 .await?;
+            if let Some(arr) = res.get("embeddings").and_then(Value::as_array) {
+                exchange.last_embeddings = Some(
+                    arr.iter()
+                        .map(|row| {
+                            row.as_array()
+                                .map(|nums| nums.iter().filter_map(|v| v.as_f64().map(|n| n as f32)).collect())
+                                .unwrap_or_default()
+                        })
+                        .collect(),
+                );
+            }
             let summary = summarize_embeddings_for_brain(&res);
             exchange.last_text = Some(summary.clone());
             exchange.last_text_model = Some(model.id.clone());
@@ -4620,11 +4832,15 @@ impl ModelSupervisor {
                 cfg_scale: req.cfg_scale,
                 guidance: req.guidance,
                 sampling_method: req.sampling_method.clone(),
+                scheduler: req.scheduler.clone(),
+                vae_tiling: req.vae_tiling,
                 seed: req.seed,
                 negative_prompt: req.negative_prompt.clone(),
                 mask_image_base64,
                 control_image_base64,
                 control_strength: req.control_strength,
+                control_type: None,
+                control_net_path: None,
             };
             let enhance = req.enhance_prompt.unwrap_or_else(|| {
                 opts.ref_images_base64.is_empty() && opts.init_image_base64.is_none()
@@ -4679,10 +4895,10 @@ impl ModelSupervisor {
         if model.supports("image_upscale") || model.supports("upscale") {
             let (_, image_b64) = self
                 .resolve_delegation_image_with_exchange(req, exchange, conversation_messages)?
-                .context("Upscale delegation requires 'image_base64', 'image_path', '$prev', or a prior image")?;
+                .context("Upscale delegation requires 'image_base64', 'image_path', '$image', '$prev', or a prior image")?;
             let scale = req.scale.unwrap_or(4);
-            let target_8k = scale >= 8;
-            let repeats = if scale >= 8 { 2 } else { 1 };
+            let target_8k = req.target_8k.unwrap_or(scale >= 8);
+            let repeats = req.repeats.unwrap_or(1).clamp(1, 2);
             let tile_size = req.tile_size.unwrap_or(256);
             let out_dir = self.media_output_dir("upscaled");
             let res = self
@@ -4745,7 +4961,7 @@ impl ModelSupervisor {
             let onnx_opts = OnnxTaskOptions {
                 point: req.point.map(|p| (p[0], p[1])),
                 cellprob_threshold: req.cellprob_threshold,
-                flow_threshold: None,
+                flow_threshold: req.flow_threshold,
                 min_size: req.min_size,
                 include_flows: req.include_flows.unwrap_or(false),
                 include_patches: req.include_patches.unwrap_or(false),
@@ -4765,7 +4981,12 @@ impl ModelSupervisor {
             let summary = if task == "segmentation" {
                 self.summarize_segmentation_for_brain(&model.id, &res, exchange)?
             } else {
-                summarize_features_for_brain(&res)
+                let (feat_summary, feat_vec) =
+                    summarize_features_for_brain(&res, exchange.last_visual_features.as_deref());
+                if feat_vec.is_some() {
+                    exchange.last_visual_features = feat_vec;
+                }
+                feat_summary
             };
             exchange.last_text = Some(summary.clone());
             exchange.last_text_model = Some(model.id.clone());
@@ -4795,10 +5016,32 @@ impl ModelSupervisor {
         if trimmed.is_empty() {
             return Ok(None);
         }
-        if trimmed == "$prev" || trimmed == "{prev}" {
+        if trimmed == "$mask" || trimmed == "{mask}" {
+            if let (Some(mime), Some(b64)) = (
+                exchange.last_mask_mime.as_deref(),
+                exchange.last_mask_base64.as_deref(),
+            ) {
+                return Ok(Some((mime.to_string(), b64.to_string())));
+            }
+        }
+        if trimmed == "$instances" || trimmed == "{instances}" {
+            if let (Some(mime), Some(b64)) = (
+                exchange.last_instances_mime.as_deref(),
+                exchange.last_instances_base64.as_deref(),
+            ) {
+                return Ok(Some((mime.to_string(), b64.to_string())));
+            }
+        }
+        if trimmed == "$prev" || trimmed == "{prev}" || trimmed == "$image" || trimmed == "{image}" {
             if let (Some(mime), Some(b64)) = (
                 exchange.last_image_mime.as_deref(),
                 exchange.last_image_base64.as_deref(),
+            ) {
+                return Ok(Some((mime.to_string(), b64.to_string())));
+            }
+            if let (Some(mime), Some(b64)) = (
+                exchange.last_mask_mime.as_deref(),
+                exchange.last_mask_base64.as_deref(),
             ) {
                 return Ok(Some((mime.to_string(), b64.to_string())));
             }
@@ -4900,7 +5143,14 @@ impl ModelSupervisor {
                 } else {
                     None
                 };
-                exchange.record_image(model_id, "segmentation_mask", persisted, "image/png", mask_b64, true);
+                exchange.record_mask_or_instances(
+                    model_id,
+                    "segmentation_mask",
+                    persisted,
+                    "image/png",
+                    mask_b64,
+                    false,
+                );
             }
             if let Some(inst_b64) = obj
                 .remove("instance_mask_png_base64")
@@ -4915,7 +5165,7 @@ impl ModelSupervisor {
                 } else {
                     None
                 };
-                exchange.record_image(
+                exchange.record_mask_or_instances(
                     model_id,
                     "segmentation_instances",
                     persisted,
@@ -5042,7 +5292,6 @@ fn clean_openai_chat_response(body: &mut Value, suppress_thinking: bool) {
 
 /// Extracts final assistant text from an OpenAI chat completion response: strips completed
 /// inline `<think>...</think>` blocks and falls back to `reasoning_content` if `content` is empty.
-#[cfg(test)]
 fn extract_chat_completion_text(body: &Value) -> String {
     let content = body
         .pointer("/choices/0/message/content")
@@ -5894,16 +6143,21 @@ capabilities = ["embeddings"]
             cfg_scale: Some(2.5),
             guidance: Some(4.0),
             sampling_method: Some("dpm++2m".to_string()),
+            scheduler: Some("karras".to_string()),
+            vae_tiling: Some(true),
             seed: Some(12345),
             negative_prompt: Some("blurry".to_string()),
             mask_image_base64: None,
             control_image_base64: None,
             control_strength: Some(0.8),
+            control_type: None,
+            control_net_path: None,
         };
         let args = build_sd_image_gen_args(
             "model.gguf",
             "enc.gguf",
             "vae.safetensors",
+            None,
             Some("flux3"),
             Some("qwen3vl"),
             "make it rainy night",
@@ -5941,10 +6195,43 @@ capabilities = ["embeddings"]
         assert_eq!(flag_val("--control-image"), "/tmp/ctrl.png");
         assert_eq!(flag_val("--control-strength"), "0.800");
 
+        let kontext_args = build_sd_image_gen_args(
+            "flux1-kontext-dev-Q4_K_M.gguf",
+            "t5xxl_fp16.safetensors",
+            "ae.safetensors",
+            Some("clip_l.safetensors"),
+            Some("flux_kontext"),
+            Some("t5xxl"),
+            "change dress to emerald green satin",
+            512,
+            768,
+            "4",
+            false,
+            &refs[..1],
+            None,
+            None,
+            None,
+            &ImageGenerationOptions::default(),
+            "/tmp/kontext_out.png",
+        )
+        .unwrap();
+        let kontext_val = |flag: &str| {
+            let idx = kontext_args.iter().position(|a| a == flag).unwrap();
+            kontext_args[idx + 1].as_str()
+        };
+        assert_eq!(kontext_val("--t5xxl"), "t5xxl_fp16.safetensors");
+        assert_eq!(kontext_val("--clip_l"), "clip_l.safetensors");
+        assert_eq!(kontext_val("--steps"), "20");
+        assert_eq!(kontext_val("--cfg-scale"), "1.00");
+        assert_eq!(kontext_val("--guidance"), "2.50");
+        assert_eq!(kontext_val("-r"), "/tmp/ref0.png");
+        assert!(!kontext_args.iter().any(|a| a == "--llm" || a == "-i" || a == "--model-args"));
+
         let chroma_args = build_sd_image_gen_args(
             "Chroma1-HD-Q5_K_M.gguf",
-            "t5-v1_1-xxl-encoder-Q5_K_M.gguf",
+            "t5xxl_fp16.safetensors",
             "ae.safetensors",
+            None,
             Some("chroma"),
             Some("t5xxl"),
             "cinematic portrait",
@@ -5964,9 +6251,10 @@ capabilities = ["embeddings"]
             let idx = chroma_args.iter().position(|a| a == flag).unwrap();
             chroma_args[idx + 1].as_str()
         };
-        assert_eq!(chroma_val("--t5xxl"), "t5-v1_1-xxl-encoder-Q5_K_M.gguf");
+        assert_eq!(chroma_val("--t5xxl"), "t5xxl_fp16.safetensors");
         assert_eq!(chroma_val("--steps"), "24");
         assert_eq!(chroma_val("--cfg-scale"), "3.80");
+        assert_eq!(chroma_val("--model-args"), "chroma_use_dit_mask=false");
         assert_eq!(chroma_val("-i"), "/tmp/ref0.png");
         assert!(!chroma_args.iter().any(|a| a == "--llm" || a == "--guidance"));
     }
@@ -6001,16 +6289,35 @@ capabilities = ["embeddings"]
         );
 
         ex.record_image(
-            "chroma1_hd",
+            "flux1_kontext",
             "generated_image",
             Some(PathBuf::from("data/generated/out.png")),
             "image/png",
             "QUJD".to_string(),
             true,
         );
-        assert_eq!(ex.hop_images_for_caller.len(), 1);
-        assert_eq!(ex.artifacts.len(), 1);
-        assert_eq!(ex.artifacts[0].model, "chroma1_hd");
+        // Segmentation masks/instances stay in dedicated $mask/$instances RAM slots without clobbering $image.
+        ex.record_mask_or_instances(
+            "cpsam_segmentation",
+            "segmentation_mask",
+            None,
+            "image/png",
+            "TVNL".to_string(),
+            false,
+        );
+        assert_eq!(ex.last_image_base64.as_deref(), Some("QUJD"));
+        assert_eq!(ex.last_mask_base64.as_deref(), Some("TVNL"));
+        assert_eq!(
+            substitute_prev_placeholder("$image", &ex),
+            "data/generated/out.png"
+        );
+        assert_eq!(
+            substitute_prev_placeholder("$mask", &ex),
+            "ram://segmentation_mask"
+        );
+        assert_eq!(ex.hop_images_for_caller.len(), 2);
+        assert_eq!(ex.artifacts.len(), 2);
+        assert_eq!(ex.artifacts[0].model, "flux1_kontext");
 
         let emb_summary = summarize_embeddings_for_brain(&json!({
             "model": "nomic_embed",

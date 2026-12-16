@@ -543,6 +543,17 @@ pub fn export_model_xz(
                 profile.vae_path = Some(format!("weights/{vae_name}"));
             }
         }
+        if let Some(ref clip_rel) = profile.clip_l_path.clone() {
+            let clip_src = supervisor.resolve_asset(clip_rel);
+            if clip_src.is_file() {
+                let clip_name = clip_src
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("clip_l.safetensors");
+                fs::copy(&clip_src, weights_dir.join(clip_name))?;
+                profile.clip_l_path = Some(format!("weights/{clip_name}"));
+            }
+        }
     }
 
     fs::write(
@@ -684,6 +695,19 @@ pub fn import_model_xz(
                 .unwrap_or("vae.bin");
             fs::copy(&src_vae, dest_dir.join(vae_name))?;
             profile.vae_path = Some(format!("models/imported/{}/{vae_name}", profile.id));
+        }
+    }
+    if let Some(ref clip_rel) = profile.clip_l_path.clone() {
+        let src_clip = safe_bundle_join(&extract_dir, clip_rel).inspect_err(|_| {
+            let _ = fs::remove_dir_all(&extract_dir);
+        })?;
+        if src_clip.is_file() {
+            let clip_name = src_clip
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("clip_l.safetensors");
+            fs::copy(&src_clip, dest_dir.join(clip_name))?;
+            profile.clip_l_path = Some(format!("models/imported/{}/{clip_name}", profile.id));
         }
     }
 

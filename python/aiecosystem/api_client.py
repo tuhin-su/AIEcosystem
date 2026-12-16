@@ -320,11 +320,14 @@ class APIClient:
         cfg_scale: float | None = None,
         guidance: float | None = None,
         sampling_method: str | None = None,
+        scheduler: str | None = None,
+        vae_tiling: bool | None = None,
         seed: int | None = None,
         negative_prompt: str | None = None,
         mask_image: ImageInput | None = None,
         control_image: ImageInput | None = None,
         control_strength: float | None = None,
+        control_type: str | None = None,
         model: str | None = None,
     ) -> ImageResult:
         payload: dict[str, Any] = {
@@ -352,6 +355,10 @@ class APIClient:
             payload["guidance"] = float(guidance)
         if sampling_method is not None:
             payload["sampling_method"] = sampling_method
+        if scheduler is not None:
+            payload["scheduler"] = scheduler
+        if vae_tiling is not None:
+            payload["vae_tiling"] = bool(vae_tiling)
         if seed is not None:
             payload["seed"] = int(seed)
         if negative_prompt is not None:
@@ -364,6 +371,8 @@ class APIClient:
             payload["control_image"] = {"mime_type": mime, "data": b64}
         if control_strength is not None:
             payload["control_strength"] = float(control_strength)
+        if control_type is not None:
+            payload["control_type"] = control_type
         if model:
             payload["model"] = model
         resp = self.post_json("/v1/images/generations", payload)

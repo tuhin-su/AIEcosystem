@@ -83,30 +83,41 @@ async fn main() -> Result<()> {
                 let (reader, mut writer) = stream.into_split();
                 let mut lines = BufReader::new(reader).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    if let Ok(req) = serde_json::from_str::<Value>(&line)
-                        && req.get("action").and_then(Value::as_str) == Some("debug_stream")
-                    {
-                        let mut rx = sup.subscribe_debug();
-                        let mut ticker = tokio::time::interval(Duration::from_secs(1));
-                        loop {
-                            tokio::select! {
-                                _ = ticker.tick() => {
-                                    let msg = json!({"event": "tick", "data": sup.live_ps_snapshot()});
-                                    if writer.write_all(format!("{msg}\n").as_bytes()).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                ev = rx.recv() => {
-                                    if let Ok(ev) = ev {
-                                        let msg = json!({"event": "trace", "data": ev});
+                    if let Ok(req) = serde_json::from_str::<Value>(&line) {
+                        let act = req.get("action").and_then(Value::as_str);
+                        if act == Some("debug_stream") {
+                            let mut rx = sup.subscribe_debug();
+                            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+                            loop {
+                                tokio::select! {
+                                    _ = ticker.tick() => {
+                                        let msg = json!({"event": "tick", "data": sup.live_ps_snapshot()});
                                         if writer.write_all(format!("{msg}\n").as_bytes()).await.is_err() {
                                             break;
                                         }
                                     }
+                                    ev = rx.recv() => {
+                                        if let Ok(ev) = ev {
+                                            let msg = json!({"event": "trace", "data": ev});
+                                            if writer.write_all(format!("{msg}\n").as_bytes()).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
                                 }
                             }
+                            break;
                         }
-                        break;
+                        let wants_stream = act == Some("chat")
+                            && (req.get("stream").and_then(Value::as_bool) == Some(true)
+                                || req
+                                    .pointer("/payload/stream")
+                                    .and_then(Value::as_bool)
+                                    == Some(true));
+                        if wants_stream {
+                            handle_ipc_chat_stream(&sup, &req, &mut writer).await;
+                            continue;
+                        }
                     }
                     let resp = handle_ipc_line(&sup, &cfg_p, &line).await;
                     let _ = writer.write_all(format!("{resp}\n").as_bytes()).await;
@@ -214,6 +225,68 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
             Ok(brain) => json!({"ok": true, "brain": brain}),
             Err(err) => json!({"ok": false, "error": err.to_string()}),
         },
+        "ocr" => {
+            let model_id = match requested_model_id(&req) {
+                Some(id) => id.to_string(),
+                None => match sup.default_model_for_capability("ocr") {
+                    Ok(id) => id,
+                    Err(err) => return json!({"ok": false, "error": err.to_string()}),
+                },
+            };
+            let prompt = req
+                .get("prompt")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Extract all text accurately as markdown.");
+            let mut img_list = Vec::new();
+            if let Some(arr) = req.get("images").and_then(Value::as_array) {
+                for v in arr {
+                    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        img_list.push(s.to_string());
+                    }
+                }
+            }
+            if img_list.is_empty()
+                && let Some(s) = req.get("image").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+            {
+                img_list.push(s.to_string());
+            }
+            if img_list.is_empty() {
+                return json!({"ok": false, "error": "ocr requires base64 'image' or 'images'"});
+            }
+            let mut parts = vec![json!({"type": "text", "text": prompt})];
+            for raw in img_list {
+                let url = if raw.starts_with("data:") {
+                    raw
+                } else {
+                    format!("data:image/png;base64,{raw}")
+                };
+                parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
+            }
+            let mut payload = json!({
+                "model": model_id,
+                "messages": [{"role": "user", "content": parts}],
+                "stream": false,
+                "top_p": req.get("top_p").cloned().unwrap_or_else(|| json!(1.0)),
+                "min_p": req.get("min_p").cloned().unwrap_or_else(|| json!(0.0)),
+                "repeat_penalty": req.get("repeat_penalty").cloned().unwrap_or_else(|| json!(1.0)),
+                "_aieco_source": "IPC ocr",
+            });
+            for k in ["temperature", "max_tokens", "soul", "internal_brain"] {
+                if let Some(v) = req.get(k) {
+                    payload[k] = v.clone();
+                }
+            }
+            match sup.openai_chat_completions(&model_id, payload).await {
+                Ok(OpenAiChatResponse::Json(body)) => json!({"ok": true, "response": body}),
+                Ok(OpenAiChatResponse::UpstreamError { status, body }) => {
+                    json!({"ok": false, "status": status, "error": body})
+                }
+                Ok(_) => json!({"ok": false, "error": "unexpected_stream_for_ocr"}),
+                Err(err) => json!({"ok": false, "error": err.to_string()}),
+            }
+        }
         "chat" => {
             let mut payload = req.get("payload").cloned().unwrap_or_else(|| req.clone());
             let requested = req
@@ -377,6 +450,12 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
                     .and_then(Value::as_str)
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty()),
+                scheduler: req
+                    .get("scheduler")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                vae_tiling: req.get("vae_tiling").and_then(Value::as_bool),
                 seed: req.get("seed").and_then(Value::as_i64),
                 negative_prompt: req
                     .get("negative_prompt")
@@ -390,6 +469,16 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
                     .and_then(Value::as_f64)
                     .filter(|v| v.is_finite())
                     .map(|v| (v as f32).clamp(0.0, 2.0)),
+                control_type: req
+                    .get("control_type")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                control_net_path: req
+                    .get("control_net_path")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
             };
             let enhance = req
                 .get("enhance_prompt")
@@ -558,6 +647,118 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
             }
         }
         other => json!({"ok": false, "error": format!("unknown action '{other}'")}),
+    }
+}
+
+async fn write_sse_bytes_as_ipc_chunks<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    sse_buf: &mut String,
+    chunk: &[u8],
+) -> bool {
+    sse_buf.push_str(&String::from_utf8_lossy(chunk));
+    while let Some(pos) = sse_buf.find('\n') {
+        let line = sse_buf[..pos].trim_end_matches('\r').trim().to_string();
+        sse_buf.drain(..=pos);
+        if let Some(data) = line.strip_prefix("data:") {
+            let trimmed = data.trim();
+            if trimmed == "[DONE]" {
+                continue;
+            }
+            if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                let msg = json!({"ok": true, "event": "chunk", "data": parsed});
+                if writer.write_all(format!("{msg}\n").as_bytes()).await.is_err() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+async fn handle_ipc_chat_stream<W: tokio::io::AsyncWrite + Unpin>(
+    sup: &Arc<ModelSupervisor>,
+    req: &Value,
+    writer: &mut W,
+) {
+    let mut payload = req.get("payload").cloned().unwrap_or_else(|| req.clone());
+    let requested = req
+        .get("model")
+        .or_else(|| payload.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let explicit_named = requested.is_some_and(|m| !matches!(m, "default" | "primary"));
+    let model_id = match requested {
+        None | Some("default") | Some("primary") => sup.primary_model_id(),
+        Some(id) => id.to_string(),
+    };
+    let Some(model) = sup.find_available_model(&model_id).cloned() else {
+        let msg = json!({"ok": false, "error": sup.explain_unavailable_model(&model_id)});
+        let _ = writer.write_all(format!("{msg}\n").as_bytes()).await;
+        return;
+    };
+    if explicit_named {
+        sup.activate_request_primary(&model_id);
+    }
+    if let Some(obj) = payload.as_object_mut() {
+        obj.remove("action");
+        obj.insert("model".to_string(), json!(model_id));
+        obj.insert("stream".to_string(), json!(true));
+        obj.insert("_aieco_source".to_string(), json!("IPC chat (stream)"));
+    }
+    sup.normalize_chat_controls(&model, &mut payload);
+    match sup.openai_chat_completions(&model_id, payload).await {
+        Ok(OpenAiChatResponse::Json(body)) => {
+            let text = body
+                .pointer("/choices/0/message/content")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !text.is_empty() {
+                let chunk = json!({
+                    "ok": true,
+                    "event": "chunk",
+                    "data": {
+                        "id": body.get("id").cloned().unwrap_or_else(|| json!("ipc-stream")),
+                        "model": model_id,
+                        "choices": [{"index": 0, "delta": {"content": text}}]
+                    }
+                });
+                let _ = writer.write_all(format!("{chunk}\n").as_bytes()).await;
+            }
+            let done = json!({"ok": true, "event": "done", "response": body});
+            let _ = writer.write_all(format!("{done}\n").as_bytes()).await;
+        }
+        Ok(OpenAiChatResponse::Stream { mut response, lease: _lease }) => {
+            let mut sse_buf = String::new();
+            while let Ok(Some(bytes)) = response.chunk().await {
+                if !write_sse_bytes_as_ipc_chunks(writer, &mut sse_buf, &bytes).await {
+                    return;
+                }
+            }
+            let done = json!({"ok": true, "event": "done"});
+            let _ = writer.write_all(format!("{done}\n").as_bytes()).await;
+        }
+        Ok(OpenAiChatResponse::SseChannel { mut rx, lease: _lease }) => {
+            let mut sse_buf = String::new();
+            while let Some(res) = rx.recv().await {
+                let Ok(bytes) = res else {
+                    break;
+                };
+                if !write_sse_bytes_as_ipc_chunks(writer, &mut sse_buf, &bytes).await {
+                    return;
+                }
+            }
+            let done = json!({"ok": true, "event": "done"});
+            let _ = writer.write_all(format!("{done}\n").as_bytes()).await;
+        }
+        Ok(OpenAiChatResponse::UpstreamError { status, body }) => {
+            let err = json!({"ok": false, "status": status, "error": body});
+            let _ = writer.write_all(format!("{err}\n").as_bytes()).await;
+        }
+        Err(err) => {
+            let err = json!({"ok": false, "error": err.to_string()});
+            let _ = writer.write_all(format!("{err}\n").as_bytes()).await;
+        }
     }
 }
 

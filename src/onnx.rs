@@ -619,6 +619,7 @@ fn cellpose_flows_to_instances(
     w: usize,
     h: usize,
     prob_threshold: f32,
+    flow_threshold: Option<f32>,
     min_size: usize,
 ) -> (Vec<u32>, Vec<InstanceSummary>) {
     let n = w * h;
@@ -700,22 +701,62 @@ fn cellpose_flows_to_instances(
 
     let mut raw_labels = vec![0u32; n];
     let mut counts: HashMap<u32, usize> = HashMap::new();
-    for (src, dest) in end_coords {
+    let mut sink_accum: HashMap<u32, (f64, f64)> = HashMap::new();
+    for &(src, dest) in &end_coords {
         let lbl = bin_label[dest];
         if lbl > 0 {
             raw_labels[src] = lbl;
             *counts.entry(lbl).or_insert(0) += 1;
+            let entry = sink_accum.entry(lbl).or_insert((0.0, 0.0));
+            entry.0 += (dest / w) as f64;
+            entry.1 += (dest % w) as f64;
         }
     }
 
-    // Filter tiny fragments and re-index instance IDs sequentially 1..K
+    // Filter tiny fragments and optional flow-consistency errors, then re-index IDs 1..K.
+    let flow_thresh = flow_threshold.filter(|t| t.is_finite() && *t > 0.0);
+    let mut flow_err_accum: HashMap<u32, (f64, usize)> = HashMap::new();
+    if flow_thresh.is_some() {
+        for (idx, &lbl) in raw_labels.iter().enumerate() {
+            if lbl == 0 {
+                continue;
+            }
+            if let Some(&(sy_sum, sx_sum)) = sink_accum.get(&lbl) {
+                let cnt = counts.get(&lbl).copied().unwrap_or(1).max(1) as f64;
+                let cy = (sy_sum / cnt) as f32;
+                let cx = (sx_sum / cnt) as f32;
+                let py = (idx / w) as f32;
+                let px = (idx % w) as f32;
+                let vy = cy - py;
+                let vx = cx - px;
+                let vmag = (vy * vy + vx * vx).sqrt();
+                if vmag > 1.0 {
+                    let ey = unit_dy[idx] - vy / vmag;
+                    let ex = unit_dx[idx] - vx / vmag;
+                    let err = (ey * ey + ex * ex).sqrt() as f64;
+                    let acc = flow_err_accum.entry(lbl).or_insert((0.0, 0));
+                    acc.0 += err;
+                    acc.1 += 1;
+                }
+            }
+        }
+    }
+
     let mut remap: HashMap<u32, u32> = HashMap::new();
     let mut final_id = 1u32;
     for (&old_id, &cnt) in &counts {
-        if cnt >= min_size {
-            remap.insert(old_id, final_id);
-            final_id += 1;
+        if cnt < min_size {
+            continue;
         }
+        if let Some(thresh) = flow_thresh
+            && let Some(&(err_sum, err_cnt)) = flow_err_accum.get(&old_id)
+            && err_cnt > 0
+            && (err_sum / err_cnt as f64) > thresh as f64
+        {
+            continue;
+        }
+        remap.insert(old_id, final_id);
+        final_id += 1;
     }
 
     let mut final_labels = vec![0u32; n];
@@ -789,6 +830,7 @@ fn run_segment(
                 *out_w,
                 *out_h,
                 prob_thresh,
+                opts.flow_threshold,
                 min_size,
             );
 
@@ -840,6 +882,7 @@ fn run_segment(
                 "instance_count": inst_json.len(),
                 "instances": inst_json,
                 "cellprob_threshold": prob_thresh,
+                "flow_threshold": opts.flow_threshold,
                 "cellprob_mean": (cellprob_mean * 10_000.0).round() / 10_000.0,
                 "foreground_ratio": ((fg_count as f32 / plane.max(1) as f32) * 10_000.0).round() / 10_000.0,
             });
@@ -852,6 +895,12 @@ fn run_segment(
             }
             if opts.include_flows {
                 result["flow_grid"] = json!([*out_w, *out_h]);
+                result["flow_dy"] = json!(
+                    dy.iter().map(|v| (v * 1000.0).round() / 1000.0).collect::<Vec<_>>()
+                );
+                result["flow_dx"] = json!(
+                    dx.iter().map(|v| (v * 1000.0).round() / 1000.0).collect::<Vec<_>>()
+                );
                 result["cellprob"] = json!(
                     probs
                         .iter()
@@ -1076,11 +1125,17 @@ mod tests {
                 }
             }
         }
-        let (labels, summaries) = cellpose_flows_to_instances(&dy, &dx, &probs, w, h, 0.5, 10);
+        let (labels, summaries) = cellpose_flows_to_instances(&dy, &dx, &probs, w, h, 0.5, Some(0.4), 10);
         assert_eq!(summaries.len(), 2);
         assert_ne!(labels[8 * w + 8], 0);
         assert_ne!(labels[24 * w + 24], 0);
         assert_ne!(labels[8 * w + 8], labels[24 * w + 24]);
+
+        // Opposite outward flows violate strict flow_threshold and are filtered out.
+        let neg_dy: Vec<f32> = dy.iter().map(|v| -v).collect();
+        let neg_dx: Vec<f32> = dx.iter().map(|v| -v).collect();
+        let (_, filtered) = cellpose_flows_to_instances(&neg_dy, &neg_dx, &probs, w, h, 0.5, Some(0.4), 10);
+        assert!(filtered.is_empty());
     }
 
     #[test]

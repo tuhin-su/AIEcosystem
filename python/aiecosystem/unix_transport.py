@@ -166,6 +166,26 @@ class UnixBrainTransport:
             raise AIEcosystemError(f"Brain IPC '{action}' failed: {resp.get('error', resp)}")
         return resp
 
+    def stream_request(self, action: str, payload: dict[str, Any] | None = None) -> Iterator[dict[str, Any]]:
+        body = dict(payload or {})
+        body["action"] = action
+        raw_line = (json.dumps(body) + "\n").encode("utf-8")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(self.timeout)
+            sock.connect(str(self.sock_path))
+            sock.sendall(raw_line)
+            f = sock.makefile("r", encoding="utf-8", errors="replace")
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                msg = json.loads(line)
+                if not msg.get("ok", True):
+                    raise AIEcosystemError(f"Brain IPC stream '{action}' failed: {msg.get('error', msg)}")
+                if msg.get("event") == "done":
+                    break
+                yield msg
+
     def stream_events(self, action: str = "debug_stream") -> Iterator[DebugEvent]:
         raw_line = (json.dumps({"action": action}) + "\n").encode("utf-8")
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:

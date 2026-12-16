@@ -10,6 +10,8 @@ pub struct InternalDelegationRequest {
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub disable_thinking: Option<bool>,
+    pub reasoning_effort: Option<String>,
+    pub response_format: Option<Value>,
     pub inputs: Option<Vec<String>>,
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -23,18 +25,23 @@ pub struct InternalDelegationRequest {
     pub seed: Option<i64>,
     pub negative_prompt: Option<String>,
     pub sampling_method: Option<String>,
+    pub scheduler: Option<String>,
+    pub vae_tiling: Option<bool>,
     pub mask_image: Option<String>,
     pub control_image: Option<String>,
     pub control_strength: Option<f32>,
     pub dimensions: Option<usize>,
     pub task_type: Option<String>,
     pub scale: Option<u32>,
+    pub target_8k: Option<bool>,
+    pub repeats: Option<u32>,
     pub tile_size: Option<u32>,
     pub image_base64: Option<String>,
     pub image_path: Option<String>,
     pub images: Option<Vec<String>>,
     pub point: Option<[f32; 2]>,
     pub cellprob_threshold: Option<f32>,
+    pub flow_threshold: Option<f32>,
     pub min_size: Option<usize>,
     pub include_flows: Option<bool>,
     pub include_patches: Option<bool>,
@@ -43,25 +50,31 @@ pub struct InternalDelegationRequest {
 
 pub(crate) fn model_delegation_param_spec(backend: &str, caps: &[String]) -> String {
     let has = |c: &str| caps.iter().any(|x| x == c);
+    if has("text_encoder") && caps.len() == 1 {
+        return "internal_helper_only (bound automatically by image_generation --t5xxl; delegate to an image_generation model instead)".to_string();
+    }
     if has("embeddings") {
-        return "inputs:string[] | prompt:string, dimensions?:usize, task_type?:'search_query'|'search_document'|'clustering'|'classification'".to_string();
+        return "inputs:string[] | prompt:string | \"$prev\", dimensions?:usize, task_type?:'search_query'|'search_document'|'clustering'|'classification'".to_string();
     }
     if has("image_generation") {
-        return "prompt:string, width?:u32, height?:u32, enhance_prompt?:bool, ref_images?:string[], init_image?:string, strength?:f32, steps?:u32, cfg_scale?:f32, guidance?:f32, seed?:i64, negative_prompt?:string, sampling_method?:string, mask_image?:string, control_image?:string, control_strength?:f32".to_string();
+        return "prompt:string, width?:u32, height?:u32, enhance_prompt?:bool, ref_images?:(string|\"$image\"|\"$prev\")[], init_image?:string|\"$image\", mask_image?:string|\"$mask\", strength?:f32, steps?:u32, cfg_scale?:f32, guidance?:f32, seed?:i64, negative_prompt?:string, sampling_method?:string, scheduler?:string, vae_tiling?:bool, control_image?:string, control_strength?:f32".to_string();
     }
     if has("image_upscale") || has("upscale") {
-        return "image_base64|image_path, scale?:4|8, tile_size?:u32".to_string();
+        return "image_base64|image_path|\"$image\"|\"$prev\", target_8k?:bool, repeats?:1|2, scale?:4|8, tile_size?:u32".to_string();
     }
     if backend == "onnx" {
         if has("segmentation") {
-            return "image_base64|image_path, cellprob_threshold?:f32, min_size?:usize, include_flows?:bool".to_string();
+            return "image_base64|image_path|\"$image\"|\"$prev\", point?:[f32,f32], cellprob_threshold?:f32, flow_threshold?:f32, min_size?:usize, include_flows?:bool, image_size?:u32".to_string();
         }
-        return "image_base64|image_path, include_patches?:bool, image_size?:u32".to_string();
+        return "image_base64|image_path|\"$image\"|\"$prev\", include_patches?:bool, image_size?:u32".to_string();
+    }
+    if has("ocr") && !has("chat") {
+        return "prompt?:string, image_base64?|image_path?|\"$image\"|\"$prev\"|images?:string[], temperature?:f32, max_tokens?:u32".to_string();
     }
     if has("vision") || has("ocr") {
-        return "prompt:string, system?:string, temperature?:f32, max_tokens?:u32, disable_thinking?:bool, image_base64?|image_path?|images?:string[]".to_string();
+        return "prompt:string, system?:string, temperature?:f32, max_tokens?:u32, disable_thinking?:bool, reasoning_effort?:string, response_format?:object, image_base64?|image_path?|\"$image\"|\"$mask\"|images?:string[]".to_string();
     }
-    "prompt:string, system?:string, temperature?:f32, max_tokens?:u32, disable_thinking?:bool".to_string()
+    "prompt:string, system?:string, temperature?:f32, max_tokens?:u32, disable_thinking?:bool, reasoning_effort?:string, response_format?:object".to_string()
 }
 
 pub(crate) fn format_model_brain_line(m: &ManifestModel) -> String {

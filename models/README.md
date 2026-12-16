@@ -11,8 +11,8 @@ Model weights are **not stored in Git**. Download them manually from their upstr
 | `qwen3_14b_heavy` | Larger reasoning and coding model | `brain/heavy/huihui-ai_Qwen3-14B-abliterated-Q4_K_M.gguf` | Optional; needed for this specialist route |
 | `unlimited_ocr_2` | OCR and document reading | `utils/ocr/Unlimited-OCR-2-BF16.gguf`; `utils/ocr/mmproj-Unlimited-OCR-2-F16.gguf` | Needed for OCR and its image-reading route |
 | `nomic_embed` | Text embeddings | `utils/embedding/nomic-embed-text-v1.5.Q8_0.gguf` | Needed for the `embed` operation |
-| `t5xxl_encoder` | T5-XXL text encoder | `utils/image_gen/text_encoder/t5-v1_1-xxl-encoder-Q5_K_M.gguf` | Needed as the text encoder for `chroma1_hd` |
-| `chroma1_hd` | Uncensored 8.9B image generation (`nsfw`) | `utils/image_gen/diffusion/Chroma1-HD-Q5_K_M.gguf`; `utils/image_gen/vae/ae.safetensors`; `t5xxl_encoder` above | Needed for image generation |
+| `t5xxl_encoder` | T5-XXL text encoder | `utils/image_gen/text_encoder/t5xxl_fp16.safetensors` | Needed as the T5-XXL encoder for `flux1_kontext` |
+| `flux1_kontext` | 12B FLUX.1-Kontext-dev image generation & editing | `utils/image_gen/diffusion/flux1-kontext-dev-Q4_K_M.gguf`; `utils/image_gen/text_encoder/clip_l.safetensors`; `utils/image_gen/vae/ae.safetensors`; `t5xxl_encoder` above | Needed for image generation and reference editing |
 | `ultrasharp_upscale` | Image upscaling (up to 8K) | `utils/upscale/4x-UltraSharp.pth` | Needed for the `upscale` operation |
 | `cpsam_segmentation` | Image segmentation | `utils/segmentation/cpsam_fp16.onnx` | Needed for the `segment` operation |
 | `dinov2_features` | Visual feature extraction | `utils/vision_features/DINOv2.onnx` | Needed for the `visual_features` operation |

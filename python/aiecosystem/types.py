@@ -75,6 +75,22 @@ class ChatResult:
             raw=data,
         )
 
+    def to_image(self) -> "ImageResult | None":
+        """Returns the latest persisted image artifact emitted by this Brain run, if any."""
+        for art in reversed(self.artifacts):
+            p = art.get("path")
+            if p and not str(p).startswith("ram://"):
+                path = Path(p)
+                if path.is_file():
+                    return ImageResult(
+                        model=str(art.get("model") or self.model),
+                        output_path=path,
+                        bytes_data=path.read_bytes(),
+                        model_chain=list(self.delegation_chain),
+                        raw=art,
+                    )
+        return None
+
 
 @dataclass
 class SoulMemoryEntry:
@@ -171,6 +187,12 @@ class EmbeddingResult:
 
     def cosine(self, i: int = 0, j: int = 1) -> float:
         return _cosine_vectors(self.vectors[i], self.vectors[j])
+
+    def cosine_matrix(self) -> list[list[float]]:
+        return [
+            [_cosine_vectors(a, b) for b in self.vectors]
+            for a in self.vectors
+        ]
 
 
 def _resolve_result_bytes(bytes_data: bytes, output_path: Path | None, label: str) -> bytes:
@@ -272,6 +294,34 @@ class SegmentResult(dict):
         target.write_bytes(raw)
         return target
 
+    def mask_image(self) -> ImageResult:
+        """Wraps the binary segmentation mask PNG in RAM as an ImageResult for inpainting/upscaling."""
+        raw = self.mask_bytes
+        if not raw:
+            raise AIEcosystemError("SegmentResult contains no mask_png_base64")
+        return ImageResult(
+            model=str(self.get("model") or "cpsam_segmentation"),
+            output_path=None,
+            bytes_data=raw,
+            width=int(self.get("mask_width") or 0),
+            height=int(self.get("mask_height") or 0),
+            raw=dict(self),
+        )
+
+    def instance_image(self) -> ImageResult:
+        """Wraps the colorized RGB instance mask PNG in RAM as an ImageResult."""
+        raw = self.instance_mask_bytes
+        if not raw:
+            raise AIEcosystemError("SegmentResult contains no instance_mask_png_base64")
+        return ImageResult(
+            model=str(self.get("model") or "cpsam_segmentation"),
+            output_path=None,
+            bytes_data=raw,
+            width=int(self.get("mask_width") or 0),
+            height=int(self.get("mask_height") or 0),
+            raw=dict(self),
+        )
+
 
 class FeaturesResult(dict):
     """Visual features output dict with CLS, patch grid, and cosine similarity helpers."""
@@ -298,7 +348,7 @@ class FeaturesResult(dict):
         return _cosine_vectors(self.features, other_vec)
 
 
-ImageInput = str | Path | bytes | bytearray | memoryview | ImageResult | UpscaleResult
+ImageInput = str | Path | bytes | bytearray | memoryview | ImageResult | UpscaleResult | SegmentResult
 
 
 @dataclass
@@ -323,7 +373,12 @@ def _mime_from_path(path: Path | None, default: str = "image/png") -> str:
 
 
 def encode_image_input(image: Any, mime_type: str = "image/png") -> tuple[str, str]:
-    """Convert a path, bytes, ImageResult, UpscaleResult, PIL image, or data URL into (mime_type, base64_str)."""
+    """Convert a path, bytes, ImageResult, UpscaleResult, SegmentResult, PIL image, or data URL into (mime_type, base64_str)."""
+    if isinstance(image, SegmentResult):
+        raw = image.mask_bytes or image.instance_mask_bytes
+        if not raw:
+            raise AIEcosystemError("SegmentResult contains neither mask_png_base64 nor instance_mask_png_base64")
+        return "image/png", base64.b64encode(raw).decode("ascii")
     if isinstance(image, (ImageResult, UpscaleResult)):
         detected = _mime_from_path(image.output_path, mime_type)
         return detected, base64.b64encode(image.to_bytes()).decode("ascii")
