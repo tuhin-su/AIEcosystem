@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Iterable
 
-from .catalog import CapabilityName, ModelName
+from .catalog import CapabilityName, LoraSpec, ModelName, SchedulerName
 
 from .types import (
     AIEcosystemError,
@@ -214,19 +214,150 @@ class ImageGenModel(ModelHandle):
             return self._backend.suggest("loras", prefix, model=self.model_id or None).get("loras", [])
         return [row["name"] for row in self.loras() if not prefix or prefix.lower() in row["name"].lower()]
 
-    def generate(self, prompt: str, **params: Any) -> ImageResult:
-        """Generate an image; pass loras=['name:weight'] or loras={'name': weight} to load LoRAs on demand."""
-        merged = {**self.defaults, **params}
+    def with_params(
+        self,
+        *,
+        width: int | None = None,
+        height: int | None = None,
+        enhance_prompt: bool | None = None,
+        ref_images: ImageInput | list[ImageInput] | tuple[ImageInput, ...] | None = None,
+        init_image: ImageInput | None = None,
+        strength: float | None = None,
+        steps: int | None = None,
+        cfg_scale: float | None = None,
+        guidance: float | None = None,
+        sampling_method: str | None = None,
+        scheduler: SchedulerName | None = None,
+        vae_tiling: bool | None = None,
+        seed: int | None = None,
+        negative_prompt: str | None = None,
+        mask_image: ImageInput | None = None,
+        control_image: ImageInput | None = None,
+        control_strength: float | None = None,
+        control_type: str | None = None,
+        loras: LoraSpec | None = None,
+        **extra_params: Any,
+    ) -> ImageGenModel:
+        """Return a new handle with default generation/LoRA parameters pinned."""
+        explicit = {
+            k: v
+            for k, v in {
+                "width": width,
+                "height": height,
+                "enhance_prompt": enhance_prompt,
+                "ref_images": ref_images,
+                "init_image": init_image,
+                "strength": strength,
+                "steps": steps,
+                "cfg_scale": cfg_scale,
+                "guidance": guidance,
+                "sampling_method": sampling_method,
+                "scheduler": scheduler,
+                "vae_tiling": vae_tiling,
+                "seed": seed,
+                "negative_prompt": negative_prompt,
+                "mask_image": mask_image,
+                "control_image": control_image,
+                "control_strength": control_strength,
+                "control_type": control_type,
+                "loras": loras,
+            }.items()
+            if v is not None
+        }
+        return super().with_params(**explicit, **extra_params)  # type: ignore[return-value]
+
+    def generate(
+        self,
+        prompt: str,
+        *,
+        width: int | None = None,
+        height: int | None = None,
+        enhance_prompt: bool | None = None,
+        ref_images: ImageInput | list[ImageInput] | tuple[ImageInput, ...] | None = None,
+        init_image: ImageInput | None = None,
+        strength: float | None = None,
+        steps: int | None = None,
+        cfg_scale: float | None = None,
+        guidance: float | None = None,
+        sampling_method: str | None = None,
+        scheduler: SchedulerName | None = None,
+        vae_tiling: bool | None = None,
+        seed: int | None = None,
+        negative_prompt: str | None = None,
+        mask_image: ImageInput | None = None,
+        control_image: ImageInput | None = None,
+        control_strength: float | None = None,
+        control_type: str | None = None,
+        loras: LoraSpec | None = None,
+        **extra_params: Any,
+    ) -> ImageResult:
+        """Generate an image; pass loras=[LoRAs.LIGHTNING_4STEPS] or loras={LoRAs.SKIN: 0.7} to load LoRAs on demand."""
+        merged = dict(self.defaults)
+        for k, v in (
+            ("width", width),
+            ("height", height),
+            ("enhance_prompt", enhance_prompt),
+            ("ref_images", ref_images),
+            ("init_image", init_image),
+            ("strength", strength),
+            ("steps", steps),
+            ("cfg_scale", cfg_scale),
+            ("guidance", guidance),
+            ("sampling_method", sampling_method),
+            ("scheduler", scheduler),
+            ("vae_tiling", vae_tiling),
+            ("seed", seed),
+            ("negative_prompt", negative_prompt),
+            ("mask_image", mask_image),
+            ("control_image", control_image),
+            ("control_strength", control_strength),
+            ("control_type", control_type),
+            ("loras", loras),
+        ):
+            if v is not None:
+                merged[k] = v
+        merged.update(extra_params)
         return self._backend.generate_image(prompt, model=self.model_id or None, **merged)
 
     def edit(
         self,
         image: ImageInput | list[ImageInput] | tuple[ImageInput, ...],
         prompt: str,
-        **params: Any,
+        *,
+        width: int | None = None,
+        height: int | None = None,
+        enhance_prompt: bool | None = None,
+        strength: float | None = None,
+        steps: int | None = None,
+        cfg_scale: float | None = None,
+        guidance: float | None = None,
+        sampling_method: str | None = None,
+        scheduler: SchedulerName | None = None,
+        vae_tiling: bool | None = None,
+        seed: int | None = None,
+        negative_prompt: str | None = None,
+        loras: LoraSpec | None = None,
+        **extra_params: Any,
     ) -> ImageResult:
         """Reference-guided image-to-image editing with one or more reference images."""
-        return self.generate(prompt, ref_images=image, **params)
+        return self.generate(
+            prompt,
+            width=width,
+            height=height,
+            enhance_prompt=enhance_prompt,
+            ref_images=image,
+            strength=strength,
+            steps=steps,
+            cfg_scale=cfg_scale,
+            guidance=guidance,
+            sampling_method=sampling_method,
+            scheduler=scheduler,
+            vae_tiling=vae_tiling,
+            seed=seed,
+            negative_prompt=negative_prompt,
+            loras=loras,
+            **extra_params,
+        )
 
     def inpaint(
         self,
@@ -235,15 +366,39 @@ class ImageGenModel(ModelHandle):
         prompt: str,
         *,
         strength: float = 0.85,
-        **params: Any,
+        width: int | None = None,
+        height: int | None = None,
+        enhance_prompt: bool | None = None,
+        steps: int | None = None,
+        cfg_scale: float | None = None,
+        guidance: float | None = None,
+        sampling_method: str | None = None,
+        scheduler: SchedulerName | None = None,
+        vae_tiling: bool | None = None,
+        seed: int | None = None,
+        negative_prompt: str | None = None,
+        loras: LoraSpec | None = None,
+        **extra_params: Any,
     ) -> ImageResult:
         """Masked image-to-image inpainting using init_image + mask_image (accepts SegmentResult directly)."""
         return self.generate(
             prompt,
+            width=width,
+            height=height,
+            enhance_prompt=enhance_prompt,
             init_image=image,
             mask_image=mask_image,
             strength=strength,
-            **params,
+            steps=steps,
+            cfg_scale=cfg_scale,
+            guidance=guidance,
+            sampling_method=sampling_method,
+            scheduler=scheduler,
+            vae_tiling=vae_tiling,
+            seed=seed,
+            negative_prompt=negative_prompt,
+            loras=loras,
+            **extra_params,
         )
 
     def control(
@@ -252,14 +407,40 @@ class ImageGenModel(ModelHandle):
         prompt: str,
         *,
         control_strength: float = 0.9,
-        **params: Any,
+        control_type: str | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        enhance_prompt: bool | None = None,
+        steps: int | None = None,
+        cfg_scale: float | None = None,
+        guidance: float | None = None,
+        sampling_method: str | None = None,
+        scheduler: SchedulerName | None = None,
+        vae_tiling: bool | None = None,
+        seed: int | None = None,
+        negative_prompt: str | None = None,
+        loras: LoraSpec | None = None,
+        **extra_params: Any,
     ) -> ImageResult:
         """Conditioned generation using a control guide image (or SegmentResult mask)."""
         return self.generate(
             prompt,
+            width=width,
+            height=height,
+            enhance_prompt=enhance_prompt,
             control_image=control_image,
             control_strength=control_strength,
-            **params,
+            control_type=control_type,
+            steps=steps,
+            cfg_scale=cfg_scale,
+            guidance=guidance,
+            sampling_method=sampling_method,
+            scheduler=scheduler,
+            vae_tiling=vae_tiling,
+            seed=seed,
+            negative_prompt=negative_prompt,
+            loras=loras,
+            **extra_params,
         )
 
 

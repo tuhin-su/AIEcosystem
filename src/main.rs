@@ -1222,8 +1222,6 @@ async fn main() -> Result<()> {
         Commands::Minmap { .. }
         | Commands::Pull(..)
         | Commands::Hf { .. }
-        | Commands::Lora { .. }
-        | Commands::Brain { .. }
         | Commands::ImportLora { .. } => {}
     }
     Ok(())

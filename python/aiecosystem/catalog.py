@@ -6,6 +6,7 @@ import json
 import os
 import re
 import struct
+from collections.abc import Mapping, Sequence
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal, Union
@@ -290,6 +291,15 @@ KnownSoulKindLiteral = Literal["identity", "user", "fact", "preference", "goal",
 
 ModelName = Union[Models, KnownModelLiteral, str]
 LoraName = Union[LoRAs, KnownLoraLiteral, str]
+LoraSpec = Union[
+    LoRAs,
+    KnownLoraLiteral,
+    str,
+    Sequence[Union[LoraName, tuple[LoraName, float]]],
+    Mapping[LoRAs, float],
+    Mapping[KnownLoraLiteral, float],
+    Mapping[str, float],
+]
 MinmapName = Union[Minmap, Models, KnownMinmapLiteral, KnownLoraLiteral, str]
 CapabilityName = Union[Capabilities, KnownCapabilityLiteral, str]
 ProviderName = Union[Providers, KnownProviderLiteral, str]

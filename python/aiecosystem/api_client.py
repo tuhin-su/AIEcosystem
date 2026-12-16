@@ -14,7 +14,7 @@ from .brain import _build_chat_payload
 from .catalog import (
     CapabilityName,
     LiveCatalog,
-    LoraName,
+    LoraSpec,
     MinmapName,
     ModelName,
     SchedulerName,
@@ -412,7 +412,7 @@ class APIClient:
         control_image: ImageInput | None = None,
         control_strength: float | None = None,
         control_type: str | None = None,
-        loras: LoraName | Sequence[LoraName | tuple[LoraName, float]] | dict[LoraName, float] | None = None,
+        loras: LoraSpec | None = None,
         model: ModelName | None = None,
     ) -> ImageResult:
         payload: dict[str, Any] = {
