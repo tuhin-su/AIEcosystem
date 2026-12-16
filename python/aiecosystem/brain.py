@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
@@ -375,7 +376,13 @@ class Brain:
             req["model"] = model
         resp = self.transport.request("generate_image", req)
         out_path = Path(resp["output_path"]) if resp.get("output_path") else None
-        bytes_data = out_path.read_bytes() if out_path and out_path.is_file() else b""
+        b64 = resp.get("b64_json") or ""
+        if b64:
+            bytes_data = base64.b64decode(b64)
+        elif out_path and out_path.is_file():
+            bytes_data = out_path.read_bytes()
+        else:
+            bytes_data = b""
         resolved_model = (
             resp.get("model")
             or (resp.get("model_chain") or [None])[-1]
@@ -412,7 +419,13 @@ class Brain:
             req["model"] = model
         resp = self.transport.request("upscale", req)
         out_path = Path(resp["output_path"]) if resp.get("output_path") else None
-        bytes_data = out_path.read_bytes() if out_path and out_path.is_file() else b""
+        b64 = resp.get("b64_json") or ""
+        if b64:
+            bytes_data = base64.b64decode(b64)
+        elif out_path and out_path.is_file():
+            bytes_data = out_path.read_bytes()
+        else:
+            bytes_data = b""
         in_sz = resp.get("input_size") or [0, 0]
         out_sz = resp.get("output_size") or [0, 0]
         return UpscaleResult(

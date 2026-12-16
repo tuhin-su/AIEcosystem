@@ -1,7 +1,9 @@
 {
   "brain": {
     "enabled": true,
+    "soul": true,
     "internal_brain": true,
+    "external": true,
     "chat": true,
     "vision": true,
     "ocr": true,
@@ -27,8 +29,13 @@
     "max_size_mib": 32,
     "max_files": 5
   },
+  "storage": {
+    "save_media_to_disk": false
+  },
   "data_dir": "data",
   "manifest_path": "models/manifest.toml",
   "hardware_profile_path": "config/hardware_profile.toml",
+  "secrets_file": "config/secrets.json",
+  "soul_path": "config/SOUL.md",
   "single_model_mode": false
 }

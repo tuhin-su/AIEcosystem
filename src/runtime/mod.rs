@@ -1,6 +1,6 @@
 use crate::config::{
     BrainModulesConfig, EngineConfig, ExternalProviderConfig, ExternalProviderKind, LogConfig,
-    LogLevel, ModelProfile, SecretStore,
+    LogLevel, ModelProfile, SecretStore, StorageConfig,
 };
 use crate::hardware::{
     GamingStatus, HardwareProfile, check_gaming_and_power_with_vram, current_free_vram_mib,
@@ -176,6 +176,8 @@ fn build_sd_image_gen_args(
     model_path: &str,
     encoder_path: &str,
     vae_path: &str,
+    model_architecture: Option<&str>,
+    encoder_architecture: Option<&str>,
     prompt: &str,
     width: u32,
     height: u32,
@@ -188,8 +190,19 @@ fn build_sd_image_gen_args(
     options: &ImageGenerationOptions,
     output_path: &str,
 ) -> Result<Vec<String>> {
-    let steps = options.steps.unwrap_or(16).clamp(1, 100);
-    let cfg_scale = options.cfg_scale.unwrap_or(1.0).clamp(0.0, 30.0);
+    let is_chroma = matches!(model_architecture, Some("chroma"));
+    let uses_t5xxl = is_chroma
+        || matches!(model_architecture, Some("flux1" | "flux"))
+        || matches!(encoder_architecture, Some("t5xxl"));
+    let steps = options
+        .steps
+        .unwrap_or(if is_chroma { 24 } else { 16 })
+        .clamp(1, 100);
+    let cfg_scale = options
+        .cfg_scale
+        .unwrap_or(if is_chroma { 3.8 } else { 1.0 })
+        .clamp(0.0, 30.0);
+    let encoder_flag = if uses_t5xxl { "--t5xxl" } else { "--llm" };
     let sampler = match options.sampling_method.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => {
             if !VALID_SD_SAMPLERS.contains(&s) {
@@ -202,7 +215,7 @@ fn build_sd_image_gen_args(
     let mut args = vec![
         "--diffusion-model".to_string(),
         model_path.to_string(),
-        "--llm".to_string(),
+        encoder_flag.to_string(),
         encoder_path.to_string(),
         "--vae".to_string(),
         vae_path.to_string(),
@@ -225,7 +238,7 @@ fn build_sd_image_gen_args(
         args.push("-n".to_string());
         args.push(neg.to_string());
     }
-    if let Some(guidance) = options.guidance {
+    if !is_chroma && let Some(guidance) = options.guidance {
         args.push("--guidance".to_string());
         args.push(format!("{:.2}", guidance.clamp(0.0, 30.0)));
     }
@@ -233,9 +246,16 @@ fn build_sd_image_gen_args(
         args.push("--seed".to_string());
         args.push(seed.to_string());
     }
-    for ref_path in ref_image_paths {
-        args.push("-r".to_string());
-        args.push(ref_path.clone());
+    if is_chroma && init_image_path.is_none() && !ref_image_paths.is_empty() {
+        args.push("-i".to_string());
+        args.push(ref_image_paths[0].clone());
+        args.push("--strength".to_string());
+        args.push(format!("{:.3}", options.strength.unwrap_or(0.72).clamp(0.0, 1.0)));
+    } else {
+        for ref_path in ref_image_paths {
+            args.push("-r".to_string());
+            args.push(ref_path.clone());
+        }
     }
     if let Some(init_path) = init_image_path {
         args.push("-i".to_string());
@@ -275,8 +295,10 @@ pub struct ModelSupervisor {
     pub manifest: ManifestFile,
     pub hardware: HardwareProfile,
     pub single_model_mode: bool,
+    pub data_dir: PathBuf,
     brain_config: std::sync::RwLock<BrainModulesConfig>,
     log_config: std::sync::RwLock<LogConfig>,
+    storage_config: std::sync::RwLock<StorageConfig>,
     logger: std::sync::RwLock<Option<Arc<AiecoLogger>>>,
     soul_path: std::sync::RwLock<PathBuf>,
     soul_memory_path: PathBuf,
@@ -582,13 +604,13 @@ impl DelegationExchangeState {
         &mut self,
         model_id: &str,
         kind: &str,
-        path: PathBuf,
+        path: Option<PathBuf>,
         mime: &str,
         b64: String,
         attach_to_caller: bool,
     ) {
         self.last_image_model = Some(model_id.to_string());
-        self.last_image_path = Some(path.clone());
+        self.last_image_path = path.clone();
         self.last_image_mime = Some(mime.to_string());
         self.last_image_base64 = Some(b64.clone());
         if attach_to_caller {
@@ -597,7 +619,9 @@ impl DelegationExchangeState {
         self.artifacts.push(DelegationArtifact {
             model: model_id.to_string(),
             kind: kind.to_string(),
-            path: path.display().to_string(),
+            path: path
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| format!("ram://{model_id}/{kind}")),
         });
     }
 }
@@ -805,10 +829,21 @@ impl ModelSupervisor {
         live_sys.refresh_cpu_usage();
         live_sys.refresh_processes(ProcessesToUpdate::All, true);
 
-        let soul_memory_path = if config.data_dir.is_absolute() {
-            config.data_dir.join("soul_memory.json")
+        let data_dir = if config.data_dir.is_absolute() {
+            config.data_dir.clone()
         } else {
-            root_dir.join(&config.data_dir).join("soul_memory.json")
+            root_dir.join(&config.data_dir)
+        };
+        let soul_memory_path = data_dir.join("soul_memory.json");
+        let storage_config = StorageConfig {
+            save_media_to_disk: config.storage.save_media_to_disk,
+            ram_scratch_dir: config.storage.ram_scratch_dir.as_ref().map(|p| {
+                if p.is_absolute() {
+                    p.clone()
+                } else {
+                    root_dir.join(p)
+                }
+            }),
         };
         let logger = if config.log.enabled {
             Some(match crate::logging::current_process_logger() {
@@ -824,8 +859,10 @@ impl ModelSupervisor {
             manifest,
             hardware,
             single_model_mode,
+            data_dir,
             brain_config: std::sync::RwLock::new(config.brain.clone()),
             log_config: std::sync::RwLock::new(config.log.clone()),
+            storage_config: std::sync::RwLock::new(storage_config),
             logger: std::sync::RwLock::new(logger),
             soul_path: std::sync::RwLock::new(config.soul_path.clone()),
             soul_memory_path,
@@ -948,6 +985,7 @@ impl ModelSupervisor {
         *self.brain_config.write().unwrap() = cfg.brain.clone();
         *self.soul_path.write().unwrap() = cfg.soul_path.clone();
         *self.external_providers.write().unwrap() = cfg.external_providers.clone();
+        *self.storage_config.write().unwrap() = cfg.storage.clone();
         self.apply_log_config(&cfg.log)?;
         self.emit_live_event("CONFIG", None, "Reloaded brain module config from disk");
         self.log_event(
@@ -975,6 +1013,40 @@ impl ModelSupervisor {
 
     pub fn log_config(&self) -> LogConfig {
         self.log_config.read().unwrap().clone()
+    }
+
+    pub fn storage_config(&self) -> StorageConfig {
+        self.storage_config.read().unwrap().clone()
+    }
+
+    pub fn save_media_to_disk(&self) -> bool {
+        self.storage_config.read().unwrap().save_media_to_disk
+    }
+
+    pub fn ram_scratch_dir(&self, subdir: &str) -> PathBuf {
+        let base = self
+            .storage_config
+            .read()
+            .unwrap()
+            .ram_scratch_dir
+            .clone()
+            .unwrap_or_else(|| {
+                let shm = Path::new("/dev/shm");
+                if shm.is_dir() {
+                    shm.join("aiecosystem")
+                } else {
+                    std::env::temp_dir().join("aiecosystem")
+                }
+            });
+        base.join(subdir)
+    }
+
+    pub fn media_output_dir(&self, subdir: &str) -> PathBuf {
+        if self.save_media_to_disk() {
+            self.data_dir.join(subdir)
+        } else {
+            self.ram_scratch_dir(subdir)
+        }
     }
 
     pub fn is_log_loaded(&self) -> bool {
@@ -3591,7 +3663,7 @@ impl ModelSupervisor {
                             vec![
                                 json!({
                                     "role": "system",
-                                    "content": "Turn the user's edit instruction and reference image into one concise, vivid FLUX image-editing prompt. Preserve unchanged subjects/composition unless asked to change them. Return only the prompt, with no explanation, preamble, or markdown."
+                                    "content": "Turn the user's edit instruction and reference image into one concise, vivid image-editing prompt for Chroma1-HD. Preserve unchanged subjects/composition unless asked to change them. Return only the prompt, with no explanation, preamble, or markdown."
                                 }),
                                 json!({
                                     "role": "user",
@@ -3605,7 +3677,7 @@ impl ModelSupervisor {
                             vec![
                                 json!({
                                     "role":"system",
-                                    "content":"Turn the user's image idea into one concise, vivid image-generation prompt for FLUX. Preserve the requested subject, action, setting, and style. Add useful composition, lighting, color, and detail. Return only the prompt, with no explanation, preamble, markdown, or analysis. Do not add text or lettering unless requested."
+                                    "content":"Turn the user's image idea into one concise, vivid image-generation prompt for Chroma1-HD. Preserve the requested subject, action, setting, and style. Add useful composition, lighting, color, and detail. Return only the prompt, with no explanation, preamble, markdown, or analysis. Do not add text or lettering unless requested."
                                 }),
                                 json!({"role":"user", "content":prompt}),
                             ]
@@ -3673,22 +3745,36 @@ impl ModelSupervisor {
         if !bin.is_file() {
             bail!("stable-diffusion.cpp CLI not found at {}", bin.display());
         }
-        std::fs::create_dir_all(output_dir)?;
+        let persist = self.save_media_to_disk();
+        let scratch_dir = if persist {
+            output_dir.to_path_buf()
+        } else {
+            self.ram_scratch_dir(
+                output_dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("generated"),
+            )
+        };
+        std::fs::create_dir_all(&scratch_dir)?;
         static IMAGE_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
         let sequence = IMAGE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string();
-        let output_path = output_dir.join(format!("aieco-image-{stamp}-{sequence}.png"));
+        let output_path = scratch_dir.join(format!("aieco-image-{stamp}-{sequence}.png"));
 
         let mut _temp_guard = TempFilesGuard(Vec::new());
+        if !persist {
+            _temp_guard.0.push(output_path.clone());
+        }
         let mut ref_paths = Vec::with_capacity(options.ref_images_base64.len());
         for (idx, b64) in options.ref_images_base64.iter().enumerate() {
-            let ref_path = output_dir.join(format!(".tmp-ref-{stamp}-{sequence}-{idx}.png"));
+            let ref_path = scratch_dir.join(format!(".tmp-ref-{stamp}-{sequence}-{idx}.png"));
             write_temp_png_from_base64(b64, &ref_path)?;
             ref_paths.push(ref_path.display().to_string());
             _temp_guard.0.push(ref_path);
         }
         let init_path_string = if let Some(init_b64) = options.init_image_base64.as_deref() {
-            let init_path = output_dir.join(format!(".tmp-init-{stamp}-{sequence}.png"));
+            let init_path = scratch_dir.join(format!(".tmp-init-{stamp}-{sequence}.png"));
             write_temp_png_from_base64(init_b64, &init_path)?;
             let s = init_path.display().to_string();
             _temp_guard.0.push(init_path);
@@ -3697,7 +3783,7 @@ impl ModelSupervisor {
             None
         };
         let mask_path_string = if let Some(mask_b64) = options.mask_image_base64.as_deref() {
-            let mask_path = output_dir.join(format!(".tmp-mask-{stamp}-{sequence}.png"));
+            let mask_path = scratch_dir.join(format!(".tmp-mask-{stamp}-{sequence}.png"));
             write_temp_png_from_base64(mask_b64, &mask_path)?;
             let s = mask_path.display().to_string();
             _temp_guard.0.push(mask_path);
@@ -3706,7 +3792,7 @@ impl ModelSupervisor {
             None
         };
         let ctrl_path_string = if let Some(ctrl_b64) = options.control_image_base64.as_deref() {
-            let ctrl_path = output_dir.join(format!(".tmp-ctrl-{stamp}-{sequence}.png"));
+            let ctrl_path = scratch_dir.join(format!(".tmp-ctrl-{stamp}-{sequence}.png"));
             write_temp_png_from_base64(ctrl_b64, &ctrl_path)?;
             let s = ctrl_path.display().to_string();
             _temp_guard.0.push(ctrl_path);
@@ -3728,6 +3814,8 @@ impl ModelSupervisor {
             &model_path_string,
             &encoder_path_string,
             &vae_path_string,
+            model.architecture.as_deref(),
+            encoder.architecture.as_deref(),
             &prompt,
             width,
             height,
@@ -3779,10 +3867,19 @@ impl ModelSupervisor {
         } else {
             Ok(())
         };
+        let persisted_path = if persist { Some(output_path) } else { None };
+        let storage_desc = persisted_path
+            .as_ref()
+            .map(|p| format!("file={}", p.display()))
+            .unwrap_or_else(|| "ram-only".to_string());
         self.emit_live_event(
             "DONE",
             Some(&model.id),
-            format!("image saved {}", output_path.display()),
+            if let Some(ref p) = persisted_path {
+                format!("image saved {}", p.display())
+            } else {
+                "image held in RAM (zero disk write)".to_string()
+            },
         );
         self.set_live_op(None);
         if let Err(error) = restore {
@@ -3798,14 +3895,10 @@ impl ModelSupervisor {
             }
         };
         if let Some(f) = owned_flow.as_mut() {
-            f.finish(&format!(
-                "{width}x{height}, bytes={}, file={}",
-                bytes.len(),
-                output_path.display()
-            ));
+            f.finish(&format!("{width}x{height}, bytes={}, {storage_desc}", bytes.len()));
         }
         Ok(ImageGenerationResult {
-            output_path,
+            output_path: persisted_path,
             bytes,
             model_chain,
         })
@@ -3891,12 +3984,27 @@ impl ModelSupervisor {
             image::load_from_memory(&raw_bytes).context("Failed to decode input image")?;
         let (input_width, input_height) = (decoded.width(), decoded.height());
 
-        std::fs::create_dir_all(output_dir)?;
+        let persist = self.save_media_to_disk();
+        let scratch_dir = if persist {
+            output_dir.to_path_buf()
+        } else {
+            self.ram_scratch_dir(
+                output_dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("upscaled"),
+            )
+        };
+        std::fs::create_dir_all(&scratch_dir)?;
         static UPSCALE_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
         let sequence = UPSCALE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string();
-        let temp_input_path = output_dir.join(format!(".tmp-upscale-in-{stamp}-{sequence}.png"));
-        let output_path = output_dir.join(format!("aieco-upscale-{stamp}-{sequence}.png"));
+        let temp_input_path = scratch_dir.join(format!(".tmp-upscale-in-{stamp}-{sequence}.png"));
+        let output_path = scratch_dir.join(format!("aieco-upscale-{stamp}-{sequence}.png"));
+        let mut _temp_guard = TempFilesGuard(vec![temp_input_path.clone()]);
+        if !persist {
+            _temp_guard.0.push(output_path.clone());
+        }
 
         // Prepare input image: if 8K is requested on an image smaller than 1920px on the longest
         // edge, pre-scale to 1920px so a single 4x ESRGAN pass lands cleanly at 7680px (8K).
@@ -3993,14 +4101,18 @@ impl ModelSupervisor {
         if let Err(error) = restore {
             tracing::warn!("Could not restore primary model after image upscale: {error}");
         }
+        let persisted_path = if persist { Some(output_path) } else { None };
+        let storage_desc = persisted_path
+            .as_ref()
+            .map(|p| format!("file={}", p.display()))
+            .unwrap_or_else(|| "ram-only".to_string());
         if let Some(f) = owned_flow.as_mut() {
             f.finish(&format!(
-                "{input_width}x{input_height} -> {output_width}x{output_height}, file={}",
-                output_path.display()
+                "{input_width}x{input_height} -> {output_width}x{output_height}, {storage_desc}"
             ));
         }
         Ok(ImageUpscaleResult {
-            output_path,
+            output_path: persisted_path,
             bytes,
             input_width,
             input_height,
@@ -4296,7 +4408,7 @@ impl ModelSupervisor {
                 .to_string(),
         );
         lines.push(
-            "Data passing & collaboration: Use \"$prev\" (or \"{prev}\") in prompt, inputs, image_path, ref_images, init_image, or mask_image to feed the previous step's text or generated/upscaled/segmented image directly into the next model (e.g. chat -> flux_3_klein -> ultrasharp_upscale -> cpsam_segmentation, or ocr -> thinking -> nomic_embed). When no image_path is given, peers automatically inherit the latest produced or conversation image; generated/upscaled/mask images are also shown back to vision callers so you can inspect and refine results across hops."
+            "Data passing & collaboration: Use \"$prev\" (or \"{prev}\") in prompt, inputs, image_path, ref_images, init_image, or mask_image to feed the previous step's text or generated/upscaled/segmented image directly into the next model (e.g. chat -> chroma1_hd -> ultrasharp_upscale -> cpsam_segmentation, or ocr -> thinking -> nomic_embed). When no image_path is given, peers automatically inherit the latest produced or conversation image; generated/upscaled/mask images are also shown back to vision callers so you can inspect and refine results across hops."
                 .to_string(),
         );
         lines.push(
@@ -4517,7 +4629,7 @@ impl ModelSupervisor {
             let enhance = req.enhance_prompt.unwrap_or_else(|| {
                 opts.ref_images_base64.is_empty() && opts.init_image_base64.is_none()
             });
-            let out_dir = self.root_dir.join("data/generated");
+            let out_dir = self.media_output_dir("generated");
             let res = self
                 .generate_image_with_flow(
                     &model.id,
@@ -4532,7 +4644,11 @@ impl ModelSupervisor {
                 )
                 .await?;
             let b64 = base64::engine::general_purpose::STANDARD.encode(&res.bytes);
-            let path_str = res.output_path.display().to_string();
+            let path_str = res
+                .output_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| format!("ram://{}/generated_image", model.id));
             exchange.record_image(
                 &model.id,
                 "generated_image",
@@ -4547,14 +4663,14 @@ impl ModelSupervisor {
                 &model.id,
                 caller_id,
                 format!(
-                    "generated_image {width}x{height} [{}] ({}ms)",
-                    res.output_path.display(),
+                    "generated_image {width}x{height} [{path_str}] ({}ms)",
                     hop_started.elapsed().as_millis()
                 ),
             );
             return Ok(json!({
                 "output_path": res.output_path,
                 "bytes": res.bytes.len(),
+                "stored_in": if res.output_path.is_some() { "disk" } else { "ram" },
                 "model_chain": res.model_chain,
             })
             .to_string());
@@ -4568,7 +4684,7 @@ impl ModelSupervisor {
             let target_8k = scale >= 8;
             let repeats = if scale >= 8 { 2 } else { 1 };
             let tile_size = req.tile_size.unwrap_or(256);
-            let out_dir = self.root_dir.join("data/upscaled");
+            let out_dir = self.media_output_dir("upscaled");
             let res = self
                 .upscale_image_with_flow(
                     &model.id,
@@ -4582,7 +4698,11 @@ impl ModelSupervisor {
                 )
                 .await?;
             let b64 = base64::engine::general_purpose::STANDARD.encode(&res.bytes);
-            let path_str = res.output_path.display().to_string();
+            let path_str = res
+                .output_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| format!("ram://{}/upscaled_image", model.id));
             exchange.record_image(
                 &model.id,
                 "upscaled_image",
@@ -4591,16 +4711,15 @@ impl ModelSupervisor {
                 b64,
                 true,
             );
-            exchange.last_text = Some(path_str);
+            exchange.last_text = Some(path_str.clone());
             exchange.last_text_model = Some(model.id.clone());
             flow.return_to(
                 &model.id,
                 caller_id,
                 format!(
-                    "upscaled_image {}x{} [{}] ({}ms)",
+                    "upscaled_image {}x{} [{path_str}] ({}ms)",
                     res.output_width,
                     res.output_height,
-                    res.output_path.display(),
                     hop_started.elapsed().as_millis()
                 ),
             );
@@ -4609,6 +4728,7 @@ impl ModelSupervisor {
                 "input_size": [res.input_width, res.input_height],
                 "output_size": [res.output_width, res.output_height],
                 "bytes": res.bytes.len(),
+                "stored_in": if res.output_path.is_some() { "disk" } else { "ram" },
             })
             .to_string());
         }
@@ -4755,8 +4875,14 @@ impl ModelSupervisor {
         res: &Value,
         exchange: &mut DelegationExchangeState,
     ) -> Result<String> {
-        let out_dir = self.root_dir.join("data/generated");
-        std::fs::create_dir_all(&out_dir)?;
+        let persist = self.save_media_to_disk();
+        let out_dir = if persist {
+            let dir = self.media_output_dir("generated");
+            std::fs::create_dir_all(&dir)?;
+            Some(dir)
+        } else {
+            None
+        };
         static SEG_SEQ: AtomicUsize = AtomicUsize::new(0);
         let seq = SEG_SEQ.fetch_add(1, Ordering::Relaxed);
         let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
@@ -4766,28 +4892,39 @@ impl ModelSupervisor {
             if let Some(mask_b64) = obj.remove("mask_png_base64").and_then(|v| v.as_str().map(str::to_string))
                 && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&mask_b64)
             {
-                let mask_path = out_dir.join(format!("aieco-seg-mask-{stamp}-{seq}.png"));
-                std::fs::write(&mask_path, &bytes)?;
-                obj.insert("mask_path".to_string(), json!(mask_path));
-                exchange.record_image(model_id, "segmentation_mask", mask_path, "image/png", mask_b64, true);
+                let persisted = if let Some(ref dir) = out_dir {
+                    let mask_path = dir.join(format!("aieco-seg-mask-{stamp}-{seq}.png"));
+                    std::fs::write(&mask_path, &bytes)?;
+                    obj.insert("mask_path".to_string(), json!(mask_path));
+                    Some(mask_path)
+                } else {
+                    None
+                };
+                exchange.record_image(model_id, "segmentation_mask", persisted, "image/png", mask_b64, true);
             }
             if let Some(inst_b64) = obj
                 .remove("instance_mask_png_base64")
                 .and_then(|v| v.as_str().map(str::to_string))
                 && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&inst_b64)
             {
-                let inst_path = out_dir.join(format!("aieco-seg-instances-{stamp}-{seq}.png"));
-                std::fs::write(&inst_path, &bytes)?;
-                obj.insert("instance_mask_path".to_string(), json!(inst_path));
+                let persisted = if let Some(ref dir) = out_dir {
+                    let inst_path = dir.join(format!("aieco-seg-instances-{stamp}-{seq}.png"));
+                    std::fs::write(&inst_path, &bytes)?;
+                    obj.insert("instance_mask_path".to_string(), json!(inst_path));
+                    Some(inst_path)
+                } else {
+                    None
+                };
                 exchange.record_image(
                     model_id,
                     "segmentation_instances",
-                    inst_path,
+                    persisted,
                     "image/png",
                     inst_b64,
                     true,
                 );
             }
+            obj.insert("stored_in".to_string(), json!(if persist { "disk" } else { "ram" }));
             if let Some(emb) = obj.remove("embedding").and_then(|v| v.as_array().map(|a| a.len())) {
                 obj.insert("embedding_dims".to_string(), json!(emb));
             }
@@ -5767,6 +5904,8 @@ capabilities = ["embeddings"]
             "model.gguf",
             "enc.gguf",
             "vae.safetensors",
+            Some("flux3"),
+            Some("qwen3vl"),
             "make it rainy night",
             512,
             512,
@@ -5801,6 +5940,35 @@ capabilities = ["embeddings"]
         assert_eq!(flag_val("--mask"), "/tmp/mask.png");
         assert_eq!(flag_val("--control-image"), "/tmp/ctrl.png");
         assert_eq!(flag_val("--control-strength"), "0.800");
+
+        let chroma_args = build_sd_image_gen_args(
+            "Chroma1-HD-Q5_K_M.gguf",
+            "t5-v1_1-xxl-encoder-Q5_K_M.gguf",
+            "ae.safetensors",
+            Some("chroma"),
+            Some("t5xxl"),
+            "cinematic portrait",
+            768,
+            768,
+            "4",
+            false,
+            &refs[..1],
+            None,
+            None,
+            None,
+            &ImageGenerationOptions::default(),
+            "/tmp/chroma_out.png",
+        )
+        .unwrap();
+        let chroma_val = |flag: &str| {
+            let idx = chroma_args.iter().position(|a| a == flag).unwrap();
+            chroma_args[idx + 1].as_str()
+        };
+        assert_eq!(chroma_val("--t5xxl"), "t5-v1_1-xxl-encoder-Q5_K_M.gguf");
+        assert_eq!(chroma_val("--steps"), "24");
+        assert_eq!(chroma_val("--cfg-scale"), "3.80");
+        assert_eq!(chroma_val("-i"), "/tmp/ref0.png");
+        assert!(!chroma_args.iter().any(|a| a == "--llm" || a == "--guidance"));
     }
 
     #[test]
@@ -5833,16 +6001,16 @@ capabilities = ["embeddings"]
         );
 
         ex.record_image(
-            "flux_3_klein",
+            "chroma1_hd",
             "generated_image",
-            PathBuf::from("data/generated/out.png"),
+            Some(PathBuf::from("data/generated/out.png")),
             "image/png",
             "QUJD".to_string(),
             true,
         );
         assert_eq!(ex.hop_images_for_caller.len(), 1);
         assert_eq!(ex.artifacts.len(), 1);
-        assert_eq!(ex.artifacts[0].model, "flux_3_klein");
+        assert_eq!(ex.artifacts[0].model, "chroma1_hd");
 
         let emb_summary = summarize_embeddings_for_brain(&json!({
             "model": "nomic_embed",
@@ -6115,5 +6283,49 @@ capabilities = ["embeddings"]
         disabled_log.enabled = false;
         sup_on.apply_log_config(&disabled_log).unwrap();
         assert!(!sup_on.is_log_loaded());
+    }
+
+    #[test]
+    fn ram_only_media_storage_avoids_disk_writes_by_default() {
+        let root = TempRoot::new("ram-media-storage");
+        root.touch("models/primary.gguf");
+        root.write(
+            "models/manifest.toml",
+            "[[models]]\nid = \"primary\"\npath = \"models/primary.gguf\"\ncapabilities = [\"chat\"]\n",
+        );
+        let mut cfg = EngineConfig::default();
+        assert!(!cfg.storage.save_media_to_disk);
+        cfg.resolve_paths(&root.path);
+
+        let sup = ModelSupervisor::load(root.path.clone(), &cfg, dummy_hardware()).unwrap();
+        assert!(!sup.save_media_to_disk());
+        let gen_dir = sup.media_output_dir("generated");
+        assert!(!gen_dir.starts_with(&root.path));
+
+        let mut exchange = DelegationExchangeState::default();
+        let summary_json = sup
+            .summarize_segmentation_for_brain(
+                "cpsam_segmentation",
+                &json!({
+                    "instance_count": 1,
+                    "mask_png_base64": base64::engine::general_purpose::STANDARD.encode(b"FAKEPNG"),
+                }),
+                &mut exchange,
+            )
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&summary_json).unwrap();
+        assert_eq!(parsed["stored_in"], "ram");
+        assert!(parsed.get("mask_path").is_none());
+        assert!(!root.path.join("data/generated").exists());
+        assert_eq!(exchange.artifacts[0].path, "ram://cpsam_segmentation/segmentation_mask");
+
+        // Enabling storage.save_media_to_disk switches media output back to data/.
+        let mut disk_cfg = cfg.clone();
+        disk_cfg.storage.save_media_to_disk = true;
+        let cfg_path = root.path.join("config/config.json");
+        disk_cfg.save(&cfg_path).unwrap();
+        sup.reload_brain_config(&cfg_path).unwrap();
+        assert!(sup.save_media_to_disk());
+        assert_eq!(sup.media_output_dir("generated"), sup.data_dir.join("generated"));
     }
 }

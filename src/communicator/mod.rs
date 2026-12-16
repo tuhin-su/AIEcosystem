@@ -957,7 +957,7 @@ async fn images_generate_endpoint(
             enhance_prompt,
             width,
             height,
-            &state.output_dir.join("generated"),
+            &state.supervisor.media_output_dir("generated"),
             &gen_opts,
             "API /v1/images/generations",
             None,
@@ -973,6 +973,7 @@ async fn images_generate_endpoint(
                     "Generated image exceeds the 12 MiB response limit",
                 );
             }
+            let persisted = generated.output_path.is_some();
             (
                 StatusCode::OK,
                 Json(json!({
@@ -980,6 +981,8 @@ async fn images_generate_endpoint(
                     "model": model.id,
                     "model_chain": generated.model_chain,
                     "output_path": generated.output_path,
+                    "stored_in": if persisted { "disk" } else { "ram" },
+                    "persisted_to_disk": persisted,
                     "width": width,
                     "height": height,
                     "data": [{
@@ -1053,7 +1056,7 @@ async fn images_upscale_endpoint(
             target_8k,
             repeats,
             tile_size,
-            &state.output_dir.join("upscaled"),
+            &state.supervisor.media_output_dir("upscaled"),
             "API /v1/images/upscale",
             None,
         )
@@ -1071,6 +1074,7 @@ async fn images_upscale_endpoint(
                     "mime_type": mime_type,
                 }));
             }
+            let persisted = upscaled.output_path.is_some();
             (
                 StatusCode::OK,
                 Json(json!({
@@ -1082,6 +1086,8 @@ async fn images_upscale_endpoint(
                     "output_height": upscaled.output_height,
                     "output_bytes": upscaled.bytes.len(),
                     "output_path": upscaled.output_path,
+                    "stored_in": if persisted { "disk" } else { "ram" },
+                    "persisted_to_disk": persisted,
                     "preview_mime_type": preview_mime,
                     "data": data,
                 })),

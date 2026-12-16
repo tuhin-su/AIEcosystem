@@ -23,6 +23,7 @@ pub const CONFIG_BOOL_KEYS: &[(&str, &str)] = &[
     ("api.ollama_enabled", "Ollama-compatible /api/* endpoints"),
     ("log.enabled", "Enable 5-level file & console logging (not loaded when false)"),
     ("log.console", "Mirror log lines to stderr in server processes"),
+    ("storage.save_media_to_disk", "Persist generated/upscaled/mask images to data/ on disk (false = RAM only)"),
     ("single_model_mode", "Restrict runtime to primary model only"),
     ("always_load_when_idle", "Keep primary model loaded when idle"),
     ("disable_thinking", "Suppress <think> blocks by default"),
@@ -48,6 +49,7 @@ pub fn get_config_flag(cfg: &EngineConfig, key: &str) -> Option<bool> {
         "api.ollama_enabled" => Some(cfg.api.ollama_enabled),
         "log.enabled" => Some(cfg.log.enabled),
         "log.console" => Some(cfg.log.console),
+        "storage.save_media_to_disk" => Some(cfg.storage.save_media_to_disk),
         "single_model_mode" => Some(cfg.single_model_mode),
         "always_load_when_idle" => Some(cfg.always_load_when_idle.unwrap_or(false)),
         "disable_thinking" => Some(cfg.disable_thinking.unwrap_or(false)),
@@ -94,6 +96,14 @@ pub fn set_config_flag(cfg: &mut EngineConfig, key: &str, value: bool) -> Result
         "log.all" => {
             for (k, _) in CONFIG_BOOL_KEYS {
                 if k.starts_with("log.") {
+                    set_single_flag(cfg, k, value)?;
+                    changed.push(format!("{k}={value}"));
+                }
+            }
+        }
+        "storage.all" => {
+            for (k, _) in CONFIG_BOOL_KEYS {
+                if k.starts_with("storage.") {
                     set_single_flag(cfg, k, value)?;
                     changed.push(format!("{k}={value}"));
                 }
@@ -146,6 +156,7 @@ fn set_single_flag(cfg: &mut EngineConfig, key: &str, value: bool) -> Result<()>
         "api.ollama_enabled" => cfg.api.ollama_enabled = value,
         "log.enabled" => cfg.log.enabled = value,
         "log.console" => cfg.log.console = value,
+        "storage.save_media_to_disk" => cfg.storage.save_media_to_disk = value,
         "single_model_mode" => cfg.single_model_mode = value,
         "always_load_when_idle" => cfg.always_load_when_idle = Some(value),
         "disable_thinking" => cfg.disable_thinking = Some(value),
@@ -341,10 +352,10 @@ mod tests {
         set_config_flag(&mut cfg, "all", true).unwrap();
         assert!(cfg.api.enabled && cfg.brain.enabled && cfg.single_model_mode);
 
-        set_config_flag(&mut cfg, "model:flux_3_klein", false).unwrap();
-        assert!(cfg.disabled_models.contains(&"flux_3_klein".to_string()));
-        set_config_flag(&mut cfg, "model:flux_3_klein", true).unwrap();
-        assert!(!cfg.disabled_models.contains(&"flux_3_klein".to_string()));
+        set_config_flag(&mut cfg, "model:chroma1_hd", false).unwrap();
+        assert!(cfg.disabled_models.contains(&"chroma1_hd".to_string()));
+        set_config_flag(&mut cfg, "model:chroma1_hd", true).unwrap();
+        assert!(!cfg.disabled_models.contains(&"chroma1_hd".to_string()));
 
         assert!(set_config_flag(&mut cfg, "nonexistent.flag", true).is_err());
     }

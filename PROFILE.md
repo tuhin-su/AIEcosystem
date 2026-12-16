@@ -13,7 +13,8 @@ Guide and schema for exporting, importing, and switching local model profiles (`
 | `qwen3_14b_heavy` | `chat`, `heavy_reasoning`, `coding`, `long_synthesis` | `llama` | `32768` | `models/brain/heavy/huihui-ai_Qwen3-14B-abliterated-Q4_K_M.gguf` |
 | `unlimited_ocr_2` | `ocr`, `vision` | `llama_ocr2` | `8192` | `models/utils/ocr/Unlimited-OCR-2-BF16.gguf` + `mmproj-Unlimited-OCR-2-F16.gguf` |
 | `nomic_embed` | `embeddings` | `llama` | `4096` | `models/utils/embedding/nomic-embed-text-v1.5.Q8_0.gguf` |
-| `flux_3_klein` | `image_generation` | `stable_diffusion` | `—` | `models/utils/image_gen/diffusion/FLUX-3-Image-Klein-AD-Q4_K.gguf` + `ae.safetensors` |
+| `t5xxl_encoder` | `text_encoder` | `stable_diffusion` | `—` | `models/utils/image_gen/text_encoder/t5-v1_1-xxl-encoder-Q5_K_M.gguf` |
+| `chroma1_hd` | `image_generation`, `nsfw` | `stable_diffusion` | `—` | `models/utils/image_gen/diffusion/Chroma1-HD-Q5_K_M.gguf` + `ae.safetensors` |
 | `cpsam_segmentation` | `segmentation` | `onnx` | `—` | `models/utils/segmentation/cpsam_fp16.onnx` |
 | `dinov2_features` | `visual_features` | `onnx` | `—` | `models/utils/vision_features/DINOv2.onnx` |
 

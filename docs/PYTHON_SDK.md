@@ -108,7 +108,7 @@ Brain(
 | `chat` | `chat(prompt_or_messages, *, model=None, system=None, images=None, temperature=None, max_tokens=None, top_p=None, top_k=None, min_p=None, repeat_penalty=None, repeat_last_n=None, presence_penalty=None, frequency_penalty=None, stop=None, seed=None, response_format=None, disable_thinking=None, concise=None, internal_brain=None, allowed_models=None, max_hops=None, **extra_params)` | `ChatResult` | Accepts either a raw prompt `str` or an OpenAI-style `list[dict]` message array. |
 | `ocr` | `ocr(image, prompt="Extract all text accurately as markdown.", *, model="unlimited_ocr_2", **params)` | `ChatResult` | Runs vision/OCR extraction on a file path, bytes, or image reference. |
 | `embed` | `embed(inputs: str | list[str], *, model=None)` | `EmbeddingResult` | Computes dense vector embeddings for one or multiple strings. |
-| `generate_image` | `generate_image(prompt: str, *, width=512, height=512, enhance_prompt=None, ref_images=None, init_image=None, strength=None, model=None)` | `ImageResult` | Generates an image (or edits using `ref_images` / `init_image`) via `flux_3_klein`. |
+| `generate_image` | `generate_image(prompt: str, *, width=512, height=512, enhance_prompt=None, ref_images=None, init_image=None, strength=None, model=None)` | `ImageResult` | Generates an image (or edits using `ref_images` / `init_image`) via `chroma1_hd`. |
 | `upscale` | `upscale(image, *, target_8k=False, repeats=1, tile_size=256, model=None)` | `UpscaleResult` | Upscales an image via the super-resolution backend. |
 | `segment` | `segment(image, *, point=None, model=None)` | `dict` | Runs ONNX segmentation (optional `(x, y)` prompt point). |
 | `features` | `features(image, *, model=None)` | `dict` | Extracts ONNX visual feature tensors/metadata. |
@@ -318,7 +318,7 @@ client = APIClient(base_url="http://127.0.0.1:7878")
 chat = ChatModel(backend=client, model_id="qwen3_vl_4b_primary")
 print(chat.ask("Hello over HTTP!").text)
 
-gen = ImageGenModel(backend=client, model_id="flux_3_klein")
+gen = ImageGenModel(backend=client, model_id="chroma1_hd")
 gen.generate("Minimalist isometric mountain cabin at dawn").save("cabin.png")
 ```
 
@@ -338,7 +338,7 @@ Created via `brain.use(model_ids=None)` to treat multiple models as a composable
 from aiecosystem import Brain
 
 with Brain(auto_start=True) as brain:
-    pool = brain.use(["qwen3_vl_4b_primary", "qwen3_vl_8b_thinking", "flux_3_klein"])
+    pool = brain.use(["qwen3_vl_4b_primary", "qwen3_vl_8b_thinking", "chroma1_hd"])
 
     # Broadcast to all chat models in the set
     all_replies = pool.ask_all("Give one tip for optimizing CUDA VRAM.", max_tokens=128)
@@ -348,7 +348,7 @@ with Brain(auto_start=True) as brain:
     # Sequential multi-model pipeline (passes ChatResult.text and ImageResult/UpscaleResult automatically)
     results = pool.pipeline([
         {"model": "qwen3_vl_4b_primary", "prompt": "Write a 1-sentence image prompt for a cyberpunk alley."},
-        {"model": "flux_3_klein", "prompt": "{prev}", "width": 512, "height": 512},
+        {"model": "chroma1_hd", "prompt": "{prev}", "width": 512, "height": 512},
         {"model": "qwen3_vl_4b_primary", "prompt": "Describe the generated alley."},
     ])
     print(results[-1].text)
@@ -573,6 +573,8 @@ with Brain(auto_start=True) as brain:
     brain.logs.disable()
     brain.logs.clear()
 ```
+
+> **Minimal NVMe Writes (RAM-First Media Storage):** By default, `storage.save_media_to_disk` is `false` in `config/config.json`. Generated images (`chroma1_hd`), upscales (`ultrasharp_upscale`), and segmentation masks stay in RAM / `/dev/shm` tmpfs (`output_path=None`, bytes delivered over Unix IPC) and are never written to `data/generated/` or `data/upscaled/` unless you explicitly call `.save(dest)` or run `brain.config.enable("storage.save_media_to_disk", reload_live=True)` (`aieco enable storage.save_media_to_disk`).
 
 ### Recipe H: Use `FullBrain` as Your Non-API Hermes Agent Provider
 

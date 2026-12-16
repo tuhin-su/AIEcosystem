@@ -6,12 +6,13 @@ Model weights are **not stored in Git**. Download them manually from their upstr
 
 | Model ID | Purpose | Files to download | Required when |
 | --- | --- | --- | --- |
-| `qwen3_vl_4b_primary` | Primary chat and vision model | `brain/primary/Qwen3-VL-4B-Instruct-AD-Q4_K.gguf`; `brain/primary/mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf` | Required for the default brain and as the FLUX text encoder |
-| `qwen3_vl_8b_thinking` | Deeper reasoning and image prompt enhancement | `brain/thinking/Qwen3-VL-8B-Thinking-abliterated-v1.Q4_K_M.gguf`; `brain/thinking/Qwen3-VL-8B-Thinking-abliterated-v1.mmproj-Q8_0.gguf` | Optional; needed for this specialist route and default FLUX prompt enhancement |
+| `qwen3_vl_4b_primary` | Primary chat and vision model | `brain/primary/Qwen3-VL-4B-Instruct-AD-Q4_K.gguf`; `brain/primary/mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf` | Required for the default brain |
+| `qwen3_vl_8b_thinking` | Deeper reasoning and image prompt enhancement | `brain/thinking/Qwen3-VL-8B-Thinking-abliterated-v1.Q4_K_M.gguf`; `brain/thinking/Qwen3-VL-8B-Thinking-abliterated-v1.mmproj-Q8_0.gguf` | Optional; needed for this specialist route and default image prompt enhancement |
 | `qwen3_14b_heavy` | Larger reasoning and coding model | `brain/heavy/huihui-ai_Qwen3-14B-abliterated-Q4_K_M.gguf` | Optional; needed for this specialist route |
 | `unlimited_ocr_2` | OCR and document reading | `utils/ocr/Unlimited-OCR-2-BF16.gguf`; `utils/ocr/mmproj-Unlimited-OCR-2-F16.gguf` | Needed for OCR and its image-reading route |
 | `nomic_embed` | Text embeddings | `utils/embedding/nomic-embed-text-v1.5.Q8_0.gguf` | Needed for the `embed` operation |
-| `flux_3_klein` | Image generation | `utils/image_gen/diffusion/FLUX-3-Image-Klein-AD-Q4_K.gguf`; `utils/image_gen/vae/ae.safetensors`; the primary model and its `mmproj` above | Needed for image generation |
+| `t5xxl_encoder` | T5-XXL text encoder | `utils/image_gen/text_encoder/t5-v1_1-xxl-encoder-Q5_K_M.gguf` | Needed as the text encoder for `chroma1_hd` |
+| `chroma1_hd` | Uncensored 8.9B image generation (`nsfw`) | `utils/image_gen/diffusion/Chroma1-HD-Q5_K_M.gguf`; `utils/image_gen/vae/ae.safetensors`; `t5xxl_encoder` above | Needed for image generation |
 | `ultrasharp_upscale` | Image upscaling (up to 8K) | `utils/upscale/4x-UltraSharp.pth` | Needed for the `upscale` operation |
 | `cpsam_segmentation` | Image segmentation | `utils/segmentation/cpsam_fp16.onnx` | Needed for the `segment` operation |
 | `dinov2_features` | Visual feature extraction | `utils/vision_features/DINOv2.onnx` | Needed for the `visual_features` operation |
@@ -32,6 +33,7 @@ models/
     ├── embedding/
     ├── image_gen/
     │   ├── diffusion/
+    │   ├── text_encoder/
     │   └── vae/
     ├── ocr/
     ├── segmentation/

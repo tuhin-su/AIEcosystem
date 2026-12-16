@@ -6,6 +6,7 @@ use aiecosystem::runtime::{
 };
 use aiecosystem::security;
 use anyhow::Result;
+use base64::Engine;
 use clap::Parser;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -396,7 +397,7 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
                 .unwrap_or_else(|| {
                     opts.ref_images_base64.is_empty() && opts.init_image_base64.is_none()
                 });
-            let out_dir = sup.root_dir.join("data/generated");
+            let out_dir = sup.media_output_dir("generated");
             match sup
                 .generate_image_with_flow(
                     &model_id,
@@ -411,13 +412,24 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
                 )
                 .await
             {
-                Ok(res) => json!({
-                    "ok": true,
-                    "model": model_id,
-                    "output_path": res.output_path,
-                    "bytes": res.bytes.len(),
-                    "model_chain": res.model_chain,
-                }),
+                Ok(res) => {
+                    let persisted = res.output_path.is_some();
+                    let b64_json = if !persisted || res.bytes.len() <= 32 * 1024 * 1024 {
+                        Some(base64::engine::general_purpose::STANDARD.encode(&res.bytes))
+                    } else {
+                        None
+                    };
+                    json!({
+                        "ok": true,
+                        "model": model_id,
+                        "output_path": res.output_path,
+                        "b64_json": b64_json,
+                        "bytes": res.bytes.len(),
+                        "stored_in": if persisted { "disk" } else { "ram" },
+                        "persisted_to_disk": persisted,
+                        "model_chain": res.model_chain,
+                    })
+                }
                 Err(err) => json!({"ok": false, "error": err.to_string()}),
             }
         }
@@ -435,7 +447,7 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
             let target_8k = req.get("target_8k").and_then(Value::as_bool).unwrap_or(false);
             let repeats = req.get("repeats").and_then(Value::as_u64).unwrap_or(1) as u32;
             let tile_size = req.get("tile_size").and_then(Value::as_u64).unwrap_or(256) as u32;
-            let out_dir = sup.root_dir.join("data/upscaled");
+            let out_dir = sup.media_output_dir("upscaled");
             match sup
                 .upscale_image_with_flow(
                     &model_id,
@@ -449,13 +461,25 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
                 )
                 .await
             {
-                Ok(res) => json!({
-                    "ok": true,
-                    "model": model_id,
-                    "output_path": res.output_path,
-                    "input_size": [res.input_width, res.input_height],
-                    "output_size": [res.output_width, res.output_height],
-                }),
+                Ok(res) => {
+                    let persisted = res.output_path.is_some();
+                    let b64_json = if !persisted || res.bytes.len() <= 32 * 1024 * 1024 {
+                        Some(base64::engine::general_purpose::STANDARD.encode(&res.bytes))
+                    } else {
+                        None
+                    };
+                    json!({
+                        "ok": true,
+                        "model": model_id,
+                        "output_path": res.output_path,
+                        "b64_json": b64_json,
+                        "bytes": res.bytes.len(),
+                        "stored_in": if persisted { "disk" } else { "ram" },
+                        "persisted_to_disk": persisted,
+                        "input_size": [res.input_width, res.input_height],
+                        "output_size": [res.output_width, res.output_height],
+                    })
+                }
                 Err(err) => json!({"ok": false, "error": err.to_string()}),
             }
         }

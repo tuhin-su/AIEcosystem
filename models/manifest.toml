@@ -201,19 +201,32 @@ capabilities = ["embeddings"]
 missing_components = []
 
 [[models]]
-id = "flux_3_klein"
+id = "t5xxl_encoder"
 backend = "stable_diffusion"
-path = "models/utils/image_gen/diffusion/FLUX-3-Image-Klein-AD-Q4_K.gguf"
+path = "models/utils/image_gen/text_encoder/t5-v1_1-xxl-encoder-Q5_K_M.gguf"
+size_mib = 5907.7
+architecture = "t5xxl"
+purpose = "T5-XXL text encoder for Chroma1-HD image generation"
+tier = "on_demand"
+device = "cpu"
+recommended_ctx = 0
+capabilities = ["text_encoder"]
+missing_components = []
+
+[[models]]
+id = "chroma1_hd"
+backend = "stable_diffusion"
+path = "models/utils/image_gen/diffusion/Chroma1-HD-Q5_K_M.gguf"
 vae_path = "models/utils/image_gen/vae/ae.safetensors"
-encoder_model_id = "qwen3_vl_4b_primary"
+encoder_model_id = "t5xxl_encoder"
 prompt_model_id = "qwen3_vl_8b_thinking"
-size_mib = 3483.0
-architecture = "flux3"
-purpose = "Image generation using the Qwen3-VL text encoder"
+size_mib = 6342.0
+architecture = "chroma"
+purpose = "Uncensored 8.9B FLUX-architecture image generation and img2img editing (NSFW-capable)"
 tier = "on_demand"
 device = "hybrid_gpu_cpu"
 recommended_ctx = 0
-capabilities = ["image_generation"]
+capabilities = ["image_generation", "nsfw"]
 missing_components = []
 
 [[models]]

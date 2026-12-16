@@ -3,7 +3,7 @@ mod enums;
 mod external;
 mod models;
 
-pub use engine::{ApiConfig, BrainModulesConfig, EngineConfig, LogConfig, LogLevel};
+pub use engine::{ApiConfig, BrainModulesConfig, EngineConfig, LogConfig, LogLevel, StorageConfig};
 pub use enums::{ExternalProtocolFamily, ExternalProviderKind};
 pub use external::{ExternalProviderConfig, SecretStore};
 pub use models::{ModelConfigOverride, ModelProfile};

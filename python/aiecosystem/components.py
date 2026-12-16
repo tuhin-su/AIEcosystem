@@ -296,6 +296,9 @@ class BrainConfigManager:
         if key.startswith("log."):
             sub = key.split(".", 1)[1]
             return bool(cfg.get("log", {}).get(sub, True))
+        if key.startswith("storage."):
+            sub = key.split(".", 1)[1]
+            return bool(cfg.get("storage", {}).get(sub, False))
         if key.startswith("model:"):
             mid = key.split(":", 1)[1].strip()
             if mid in (cfg.get("disabled_models") or []):
@@ -317,6 +320,9 @@ class BrainConfigManager:
         elif key.startswith("log."):
             sub = key.split(".", 1)[1]
             cfg.setdefault("log", {})[sub] = bool(value)
+        elif key.startswith("storage."):
+            sub = key.split(".", 1)[1]
+            cfg.setdefault("storage", {})[sub] = bool(value)
         elif key.startswith("model:"):
             mid = key.split(":", 1)[1].strip()
             disabled = list(cfg.get("disabled_models") or [])
