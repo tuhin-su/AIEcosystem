@@ -30,11 +30,13 @@ axum = "0.8"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
+dashmap = "6.1"
 futures-core = "0.3"
 half = "2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 libc = "0.2"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["api-31", "half", "load-dynamic"] }
+parking_lot = "0.12"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -45,6 +47,7 @@ tokio = { version = "1.43", features = ["full"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+arc-swap = "1.7"
 
 [profile.release]
 opt-level = 3

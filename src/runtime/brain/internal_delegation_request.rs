@@ -116,17 +116,30 @@ fn short_purpose(raw: Option<&str>, max_chars: usize) -> String {
     format!("{truncated}...")
 }
 
-pub(crate) fn format_model_mini_line(
+pub(crate) fn format_model_line(
     m: &ManifestModel,
     is_primary: bool,
     lora_count: usize,
+    detail: ModelLineDetail,
 ) -> String {
     let caps = m.capabilities.as_deref().unwrap_or(&[]);
-    let caps_str = if caps.is_empty() {
-        "general".to_string()
-    } else {
-        caps.join(",")
+    let caps_str = match detail {
+        ModelLineDetail::Mini => {
+            if caps.is_empty() {
+                "general".to_string()
+            } else {
+                caps.join(",")
+            }
+        }
+        ModelLineDetail::Full => {
+            if caps.is_empty() {
+                "general".to_string()
+            } else {
+                caps.join(", ")
+            }
+        }
     };
+
     let mut meta = Vec::new();
     if is_primary {
         meta.push("primary".to_string());
@@ -145,13 +158,69 @@ pub(crate) fn format_model_mini_line(
     } else {
         format!("|{}", meta.join(","))
     };
-    format!(
-        "{}({}{}:{})",
-        m.id,
-        caps_str,
-        suffix,
-        short_purpose(m.purpose.as_deref(), 56)
-    )
+
+    match detail {
+        ModelLineDetail::Mini => {
+            format!(
+                "{}({}{}:{})",
+                m.id,
+                caps_str,
+                suffix,
+                short_purpose(m.purpose.as_deref(), 56)
+            )
+        }
+        ModelLineDetail::Full => {
+            let backend = m.backend.as_deref().unwrap_or("llama");
+            let dev = if m.is_external() {
+                format!(
+                    "external({})",
+                    m.provider.as_deref().unwrap_or("provider")
+                )
+            } else {
+                m.device.as_deref().unwrap_or("auto").to_string()
+            };
+            let vram = m
+                .estimated_vram_mib
+                .map(|v| format!("{v}MiB_VRAM"))
+                .unwrap_or_else(|| "0MiB_VRAM".to_string());
+            let ram = if m.is_external() {
+                "0MiB_RAM".to_string()
+            } else {
+                m.estimated_ram_mib
+                    .map(|r| format!("{r}MiB_RAM"))
+                    .unwrap_or_else(|| format!("{:.0}MiB_disk", m.size_mib))
+            };
+            let ctx = m
+                .recommended_ctx
+                .or(m.context_limit)
+                .map(|c| format!("ctx={c}"))
+                .unwrap_or_else(|| "ctx=n/a".to_string());
+            let params = model_delegation_param_spec(backend, caps);
+            let purpose = m.purpose.as_deref().unwrap_or("Specialist");
+            format!(
+                "- {} [caps: {} | power: {}, {}, {}, {} | params: {}] — {}",
+                m.id, caps_str, dev, vram, ram, ctx, params, purpose
+            )
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub(crate) enum ModelLineDetail {
+    Mini,
+    Full,
+}
+
+pub(crate) fn format_model_mini_line(
+    m: &ManifestModel,
+    is_primary: bool,
+    lora_count: usize,
+) -> String {
+    format_model_line(m, is_primary, lora_count, ModelLineDetail::Mini)
+}
+
+pub(crate) fn format_model_brain_line(m: &ManifestModel) -> String {
+    format_model_line(m, false, 0, ModelLineDetail::Full)
 }
 
 pub(crate) fn model_delegation_param_spec(backend: &str, caps: &[String]) -> String {
@@ -186,45 +255,6 @@ pub(crate) fn model_delegation_param_spec(backend: &str, caps: &[String]) -> Str
     "prompt:string, system?:string, temperature?:f32, max_tokens?:u32, disable_thinking?:bool, reasoning_effort?:string, response_format?:object".to_string()
 }
 
-pub(crate) fn format_model_brain_line(m: &ManifestModel) -> String {
-    let caps = m.capabilities.as_deref().unwrap_or(&[]);
-    let caps_str = if caps.is_empty() {
-        "general".to_string()
-    } else {
-        caps.join(", ")
-    };
-    let backend = m.backend.as_deref().unwrap_or("llama");
-    let dev = if m.is_external() {
-        format!(
-            "external({})",
-            m.provider.as_deref().unwrap_or("provider")
-        )
-    } else {
-        m.device.as_deref().unwrap_or("auto").to_string()
-    };
-    let vram = m
-        .estimated_vram_mib
-        .map(|v| format!("{v}MiB_VRAM"))
-        .unwrap_or_else(|| "0MiB_VRAM".to_string());
-    let ram = if m.is_external() {
-        "0MiB_RAM".to_string()
-    } else {
-        m.estimated_ram_mib
-            .map(|r| format!("{r}MiB_RAM"))
-            .unwrap_or_else(|| format!("{:.0}MiB_disk", m.size_mib))
-    };
-    let ctx = m
-        .recommended_ctx
-        .or(m.context_limit)
-        .map(|c| format!("ctx={c}"))
-        .unwrap_or_else(|| "ctx=n/a".to_string());
-    let params = model_delegation_param_spec(backend, caps);
-    let purpose = m.purpose.as_deref().unwrap_or("Specialist");
-    format!(
-        "- {} [caps: {} | power: {}, {}, {}, {} | params: {}] — {}",
-        m.id, caps_str, dev, vram, ram, ctx, params, purpose
-    )
-}
 
 /// Parses either a single `<aieco_delegate>{...}</aieco_delegate>` object or a JSON array `[{...}, ...]`
 /// from model output.

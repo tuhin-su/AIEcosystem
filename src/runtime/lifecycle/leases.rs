@@ -34,7 +34,7 @@ impl OwnedInferenceGuard {
 impl Drop for OwnedInferenceGuard {
     fn drop(&mut self) {
         self.0.active_inference_count.fetch_sub(1, Ordering::SeqCst);
-        *self.0.gaming_last_used_at.lock().unwrap() = Some(Instant::now());
+        *self.0.gaming_last_used_at.lock() = Some(Instant::now());
     }
 }
 

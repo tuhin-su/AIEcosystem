@@ -2570,12 +2570,13 @@ capabilities = ["upscale"]
             .await
             .unwrap();
         let models_json: Value = serde_json::from_slice(&body_bytes).unwrap();
-        let ids = models_json["data"]
+        let mut ids = models_json["data"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(|m| m["id"].as_str())
             .collect::<Vec<_>>();
+        ids.sort();
         assert_eq!(ids, vec!["only_primary", "ultrasharp_upscale"]);
 
         let tags_resp = ollama_tags_endpoint(State(state.clone()), headers.clone()).await;

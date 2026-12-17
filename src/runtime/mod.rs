@@ -8,19 +8,23 @@ use crate::hardware::{
 };
 use crate::logging::{AiecoLogger, FlowTrace, sanitize_single_line};
 use anyhow::{Context, Result, bail};
+use arc_swap::ArcSwap;
 use base64::Engine;
+use dashmap::DashMap;
+use parking_lot::{Mutex, RwLock};
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc};
 use std::time::{Duration, Instant};
 use sysinfo::{ProcessesToUpdate, System};
 use tokio::sync::broadcast;
+use tokio::sync::Semaphore;
 
 mod brain;
 mod enums;
@@ -552,17 +556,19 @@ pub struct ModelSupervisor {
     pub hardware: HardwareProfile,
     pub single_model_mode: bool,
     pub data_dir: PathBuf,
-    brain_config: std::sync::RwLock<BrainModulesConfig>,
-    log_config: std::sync::RwLock<LogConfig>,
-    storage_config: std::sync::RwLock<StorageConfig>,
-    logger: std::sync::RwLock<Option<Arc<AiecoLogger>>>,
-    soul_path: std::sync::RwLock<PathBuf>,
+    brain_config: RwLock<BrainModulesConfig>,
+    log_config: RwLock<LogConfig>,
+    storage_config: RwLock<StorageConfig>,
+    logger: RwLock<Option<Arc<AiecoLogger>>>,
+    soul_path: RwLock<PathBuf>,
     soul_memory_path: PathBuf,
     secrets_file: PathBuf,
-    external_providers: std::sync::RwLock<std::collections::BTreeMap<String, ExternalProviderConfig>>,
-    dynamic_models: std::sync::RwLock<Vec<ManifestModel>>,
-    dynamic_loras: std::sync::RwLock<std::collections::BTreeMap<String, crate::config::RegisteredLora>>,
-    config_path: std::sync::RwLock<PathBuf>,
+    external_providers: RwLock<std::collections::BTreeMap<String, ExternalProviderConfig>>,
+    dynamic_models: RwLock<Vec<ManifestModel>>,
+    // O(1) model lookup index
+    model_index: RwLock<HashMap<String, ManifestModel>>,
+    dynamic_loras: RwLock<std::collections::BTreeMap<String, crate::config::RegisteredLora>>,
+    config_path: RwLock<PathBuf>,
     pub always_load_when_idle: bool,
     pub idle_unload_secs: u64,
     pub disable_thinking: bool,
@@ -572,6 +578,8 @@ pub struct ModelSupervisor {
     pub primary_port: u16,
     pub cpu_port: u16,
     pub secondary_gpu_port: u16,
+    // Per-model semaphores instead of global operation_gate
+    model_gates: DashMap<String, Arc<Semaphore>>,
     pub operation_gate: Arc<tokio::sync::Mutex<()>>,
     pub cpu_gate: Arc<tokio::sync::Mutex<()>>,
     http: Client,
@@ -589,6 +597,8 @@ pub struct ModelSupervisor {
     debug_tx: broadcast::Sender<LiveDebugEvent>,
     live_active_op: Mutex<Option<String>>,
     live_sys: Mutex<System>,
+    // Cached config snapshot for lock-free reads
+    cached_brain_config: ArcSwap<BrainModulesConfig>,
 }
 
 struct InferenceGuard<'a>(&'a ModelSupervisor);
@@ -596,8 +606,8 @@ struct InferenceGuard<'a>(&'a ModelSupervisor);
 impl Drop for InferenceGuard<'_> {
     fn drop(&mut self) {
         self.0.active_inference_count.fetch_sub(1, Ordering::SeqCst);
-        *self.0.gaming_last_used_at.lock().unwrap() = Some(Instant::now());
-        self.0.live_active_op.lock().unwrap().take();
+        *self.0.gaming_last_used_at.lock() = Some(Instant::now());
+        self.0.live_active_op.lock().take();
     }
 }
 
@@ -1223,22 +1233,31 @@ impl ModelSupervisor {
         };
 
         Ok(Arc::new(Self {
-            dynamic_models: std::sync::RwLock::new(manifest.models.clone()),
-            dynamic_loras: std::sync::RwLock::new(config.loras.clone()),
-            config_path: std::sync::RwLock::new(root_dir.join("config/config.json")),
+            dynamic_models: RwLock::new(manifest.models.clone()),
+            model_index: {
+                let mut idx = HashMap::new();
+                for model in &manifest.models {
+                    if model.enabled {
+                        idx.insert(model.id.clone(), model.clone());
+                    }
+                }
+                RwLock::new(idx)
+            },
+            dynamic_loras: RwLock::new(config.loras.clone()),
+            config_path: RwLock::new(root_dir.join("config/config.json")),
             root_dir,
             manifest,
             hardware,
             single_model_mode,
             data_dir,
-            brain_config: std::sync::RwLock::new(config.brain.clone()),
-            log_config: std::sync::RwLock::new(config.log.clone()),
-            storage_config: std::sync::RwLock::new(storage_config),
-            logger: std::sync::RwLock::new(logger),
-            soul_path: std::sync::RwLock::new(config.soul_path.clone()),
+            brain_config: RwLock::new(config.brain.clone()),
+            log_config: RwLock::new(config.log.clone()),
+            storage_config: RwLock::new(storage_config),
+            logger: RwLock::new(logger),
+            soul_path: RwLock::new(config.soul_path.clone()),
             soul_memory_path,
             secrets_file: config.secrets_file.clone(),
-            external_providers: std::sync::RwLock::new(config.external_providers.clone()),
+            external_providers: RwLock::new(config.external_providers.clone()),
             always_load_when_idle,
             idle_unload_secs,
             disable_thinking,
@@ -1248,6 +1267,7 @@ impl ModelSupervisor {
             primary_port: 18081,
             cpu_port: 18082,
             secondary_gpu_port: 18083,
+            model_gates: DashMap::new(),
             operation_gate: Arc::new(tokio::sync::Mutex::new(())),
             cpu_gate: Arc::new(tokio::sync::Mutex::new(())),
             http: Client::builder()
@@ -1269,6 +1289,7 @@ impl ModelSupervisor {
             debug_tx,
             live_active_op: Mutex::new(None),
             live_sys: Mutex::new(live_sys),
+            cached_brain_config: ArcSwap::from_pointee(config.brain.clone()),
         }))
     }
 
@@ -1277,11 +1298,8 @@ impl ModelSupervisor {
     }
 
     pub fn primary_model_id(&self) -> String {
-        self.active_primary_override
-            .lock()
-            .ok()
-            .and_then(|g| Some(g.clone().unwrap_or_else(|| self.primary_model_id.clone())))
-            .unwrap_or_else(|| self.primary_model_id.clone())
+        let guard = self.active_primary_override.lock();
+        guard.clone().unwrap_or_else(|| self.primary_model_id.clone())
     }
 
     /// Promotes any available chat-capable model named in a request to act as the
@@ -1298,7 +1316,7 @@ impl ModelSupervisor {
             return;
         }
         let next = (model.id != self.primary_model_id).then(|| model.id.clone());
-        let mut guard = self.active_primary_override.lock().unwrap();
+        let mut guard = self.active_primary_override.lock();
         if *guard != next {
             if let Some(ref active) = next {
                 tracing::info!("Request named model '{active}'; promoting it to act as active primary");
@@ -1351,21 +1369,32 @@ impl ModelSupervisor {
     }
 
     pub fn brain_config(&self) -> BrainModulesConfig {
-        self.brain_config.read().map(|g| g.clone()).unwrap_or_default()
+        (*self.cached_brain_config.load()).as_ref().clone()
     }
 
     pub fn reload_brain_config(&self, config_path: &Path) -> Result<BrainModulesConfig> {
         let mut cfg = EngineConfig::load_existing_or_default(config_path)?;
         cfg.resolve_paths(&self.root_dir);
-        *self.config_path.write().map_err(|e| anyhow::anyhow!("config_path lock poisoned: {e}"))? = config_path.to_path_buf();
+        *self.config_path.write() = config_path.to_path_buf();
         if let Ok((next_manifest, _)) = load_effective_manifest(&self.root_dir, &cfg) {
-            *self.dynamic_models.write().map_err(|e| anyhow::anyhow!("dynamic_models lock poisoned: {e}"))? = next_manifest.models;
+            let models = next_manifest.models;
+            // Update model index for O(1) lookups
+            let mut index = self.model_index.write();
+            index.clear();
+            for model in &models {
+                if model.enabled {
+                    index.insert(model.id.clone(), model.clone());
+                }
+            }
+            *self.dynamic_models.write() = models;
         }
-        *self.dynamic_loras.write().map_err(|e| anyhow::anyhow!("dynamic_loras lock poisoned: {e}"))? = cfg.loras.clone();
-        *self.brain_config.write().map_err(|e| anyhow::anyhow!("brain_config lock poisoned: {e}"))? = cfg.brain.clone();
-        *self.soul_path.write().map_err(|e| anyhow::anyhow!("soul_path lock poisoned: {e}"))? = cfg.soul_path.clone();
-        *self.external_providers.write().map_err(|e| anyhow::anyhow!("external_providers lock poisoned: {e}"))? = cfg.external_providers.clone();
-        *self.storage_config.write().map_err(|e| anyhow::anyhow!("storage_config lock poisoned: {e}"))? = cfg.storage.clone();
+        *self.dynamic_loras.write() = cfg.loras.clone();
+        *self.brain_config.write() = cfg.brain.clone();
+        // Invalidate cached config
+        self.cached_brain_config.store(Arc::new(cfg.brain.clone()));
+        *self.soul_path.write() = cfg.soul_path.clone();
+        *self.external_providers.write() = cfg.external_providers.clone();
+        *self.storage_config.write() = cfg.storage.clone();
         self.apply_log_config(&cfg.log)?;
         self.emit_live_event("CONFIG", None, "Reloaded brain module config from disk");
         self.log_event(
@@ -1382,45 +1411,39 @@ impl ModelSupervisor {
     pub fn active_logger(&self) -> Option<Arc<AiecoLogger>> {
         self.logger
             .read()
-            .ok()
-            .and_then(|g| g.clone())
+            .as_ref()
+            .and_then(|g| Some(g.clone()))
             .filter(|l| l.is_enabled())
     }
 
     pub fn set_logger(&self, logger: Option<Arc<AiecoLogger>>) {
-        if let Ok(mut guard) = self.logger.write() {
-            *guard = logger;
-        } else {
-            tracing::error!("logger lock poisoned");
-        }
+        *self.logger.write() = logger;
     }
 
     pub fn log_config(&self) -> LogConfig {
-        self.log_config.read().map(|g| g.clone()).unwrap_or_default()
+        (*self.log_config.read()).clone()
     }
 
     pub fn storage_config(&self) -> StorageConfig {
-        self.storage_config.read().map(|g| g.clone()).unwrap_or_default()
+        (*self.storage_config.read()).clone()
     }
 
     pub fn save_media_to_disk(&self) -> bool {
-        self.storage_config.read().map(|g| g.save_media_to_disk).unwrap_or(false)
+        (*self.storage_config.read()).save_media_to_disk
     }
 
     pub fn ram_scratch_dir(&self, subdir: &str) -> PathBuf {
         let base = self
             .storage_config
-            .read()
-            .map(|g| g.ram_scratch_dir.clone())
-            .unwrap_or(None)
-            .unwrap_or_else(|| {
-                let shm = Path::new("/dev/shm");
-                if shm.is_dir() {
-                    shm.join("aiecosystem")
-                } else {
-                    std::env::temp_dir().join("aiecosystem")
-                }
-            });
+            .read();
+        let base = base.ram_scratch_dir.clone().unwrap_or_else(|| {
+            let shm = Path::new("/dev/shm");
+            if shm.is_dir() {
+                shm.join("aiecosystem")
+            } else {
+                std::env::temp_dir().join("aiecosystem")
+            }
+        });
         base.join(subdir)
     }
 
@@ -1437,19 +1460,19 @@ impl ModelSupervisor {
     }
 
     pub fn apply_log_config(&self, next: &LogConfig) -> Result<()> {
-        *self.log_config.write().map_err(|e| anyhow::anyhow!("log_config lock poisoned: {e}"))? = next.clone();
+        *self.log_config.write() = next.clone();
         if crate::logging::has_process_logger() {
             let reloaded = crate::logging::reload_process_logger(next)?;
-            *self.logger.write().map_err(|e| anyhow::anyhow!("logger lock poisoned: {e}"))? = reloaded;
+            *self.logger.write() = reloaded;
             return Ok(());
         }
         if !next.enabled {
-            if let Some(old) = self.logger.write().map_err(|e| anyhow::anyhow!("logger lock poisoned: {e}"))?.take() {
+            if let Some(old) = self.logger.write().take() {
                 old.close();
             }
             return Ok(());
         }
-        let mut guard = self.logger.write().map_err(|e| anyhow::anyhow!("logger lock poisoned: {e}"))?;
+        let mut guard = self.logger.write();
         if let Some(existing) = guard.as_ref() {
             existing.update_config(next.clone())?;
         } else {
@@ -1557,17 +1580,17 @@ impl ModelSupervisor {
     }
 
     pub fn resolved_soul_path(&self) -> PathBuf {
-        let configured = self.soul_path.read().map(|g| g.clone()).unwrap_or_default();
+        let configured = self.soul_path.read().clone();
         resolve_soul_path(&self.root_dir, &configured)
     }
 
     pub fn read_soul(&self) -> String {
-        let configured = self.soul_path.read().map(|g| g.clone()).unwrap_or_default();
+        let configured = self.soul_path.read().clone();
         read_soul_markdown(&self.root_dir, &configured)
     }
 
     pub fn write_soul(&self, content: &str) -> Result<PathBuf> {
-        let configured = self.soul_path.read().map(|g| g.clone()).unwrap_or_default();
+        let configured = self.soul_path.read().clone();
         let written = write_soul_markdown(&self.root_dir, &configured, content)?;
         self.emit_live_event(
             "SOUL",
@@ -1629,8 +1652,8 @@ impl ModelSupervisor {
         } else {
             "CPU/RAM only (no discrete GPU detected)".to_string()
         };
-        let gaming_now = *self.gaming_active.lock().unwrap();
-        let on_ac = *self.on_ac_power.lock().unwrap();
+        let gaming_now = *self.gaming_active.lock();
+        let on_ac = *self.on_ac_power.lock();
         let available: Vec<String> = self
             .available_runtime_models()
             .into_iter()
@@ -1740,10 +1763,8 @@ impl ModelSupervisor {
 
     pub fn resolve_external_kind(&self, model: &ManifestModel) -> ExternalProviderKind {
         let prov_name = model.provider.as_deref().unwrap_or("openai");
-        self.external_providers
-            .read()
-            .ok()
-            .and_then(|g| g.get(prov_name).map(|c| c.kind))
+        let prov_map = self.external_providers.read();
+        prov_map.get(prov_name).map(|c| c.kind)
             .unwrap_or_else(|| ExternalProviderKind::from_str_name(prov_name).unwrap_or(ExternalProviderKind::CustomOpenAi))
     }
 
@@ -1757,7 +1778,7 @@ impl ModelSupervisor {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .with_context(|| format!("External model '{}' has no 'provider' set", model.id))?;
-        let prov_map = self.external_providers.read().unwrap();
+        let prov_map = self.external_providers.read();
         let prov_cfg = prov_map.get(prov_name);
         let kind = prov_cfg
             .map(|c| c.kind)
@@ -1826,7 +1847,7 @@ impl ModelSupervisor {
 
     /// Checks whether the modular Brain capability required by `model` is enabled in `config.json`.
     pub fn is_module_enabled_for(&self, model: &ManifestModel) -> bool {
-        let brain_cfg = self.brain_config.read().map(|g| g.clone()).unwrap_or_default();
+        let brain_cfg = self.brain_config();
         if !brain_cfg.enabled {
             return false;
         }
@@ -1863,37 +1884,27 @@ impl ModelSupervisor {
     }
 
     pub fn set_config_path(&self, config_path: &Path) {
-        self.config_path.write().map(|mut g| *g = config_path.to_path_buf()).unwrap_or_default();
+        *self.config_path.write() = config_path.to_path_buf();
     }
 
     pub fn config_path_snapshot(&self) -> PathBuf {
-        self.config_path.read().unwrap().clone()
+        self.config_path.read().clone()
     }
 
     pub fn runtime_models_snapshot(&self) -> Vec<ManifestModel> {
-        self.dynamic_models.read().unwrap().clone()
+        self.dynamic_models.read().clone()
     }
 
     pub fn find_runtime_model(&self, id: &str) -> Option<ManifestModel> {
-        self.dynamic_models
-            .read()
-            .unwrap()
-            .iter()
-            .find(|model| model.id == id && model.enabled)
-            .cloned()
+        self.model_index.read().get(id).cloned()
     }
 
     pub fn available_runtime_models(&self) -> Vec<ManifestModel> {
-        self.runtime_models_snapshot()
-            .into_iter()
-            .filter(|model| self.model_is_available(model))
-            .collect()
+        self.model_index.read().values().cloned().collect()
     }
 
     pub fn find_available_runtime_model(&self, id: &str) -> Option<ManifestModel> {
-        self.available_runtime_models()
-            .into_iter()
-            .find(|model| model.id == id)
+        self.model_index.read().get(id).cloned()
     }
 
     pub fn find_model(&self, id: &str) -> Option<&ManifestModel> {
@@ -2143,7 +2154,7 @@ impl ModelSupervisor {
             "stable_diffusion" => self.stable_diffusion_cli_bin().is_file(),
             "onnx" => self.onnxruntime_library().is_file(),
             "external" => {
-                self.brain_config.read().unwrap().external && self.resolve_external_spec(model).is_ok()
+                self.brain_config().external && self.resolve_external_spec(model).is_ok()
             }
             _ => false,
         }
@@ -2175,7 +2186,6 @@ impl ModelSupervisor {
         let gpu_loaded_id = self
             .gpu_proc
             .lock()
-            .unwrap()
             .as_ref()
             .map(|p| p.model_id.clone());
         let primary_id = self.primary_model_id();
@@ -2199,7 +2209,7 @@ impl ModelSupervisor {
     }
 
     fn is_slot_running(slot: &Mutex<Option<ManagedChild>>, model_id: &str) -> bool {
-        let mut guard = slot.lock().unwrap();
+        let mut guard = slot.lock();
         if let Some(ref mut running) = *guard
             && running.model_id == model_id
             && matches!(running.child.try_wait(), Ok(None))
@@ -2229,7 +2239,7 @@ impl ModelSupervisor {
         }
         let (child, ctx, ngl, nkvo, cpu_only) =
             self.spawn_llama_on_port(&model, self.cpu_port, false, Some(0), true)?;
-        *self.cpu_proc.lock().unwrap() = Some(child);
+        *self.cpu_proc.lock() = Some(child);
         tracing::info!(
             "Loaded RAM-resident model '{}' on port {} (ctx={ctx}, ngl={ngl}, kv_ram={nkvo}, cpu_only={cpu_only})",
             model.id,
@@ -2267,7 +2277,7 @@ impl ModelSupervisor {
             Some(partition_budget_mib),
             false,
         )?;
-        *self.secondary_gpu_proc.lock().unwrap() = Some(child);
+        *self.secondary_gpu_proc.lock() = Some(child);
         tracing::info!(
             "Loaded 2nd GPU-partition model '{}' on port {} (budget={}MiB, ctx={ctx}, ngl={ngl}, kv_ram={nkvo}, cpu_only={cpu_only})",
             model.id,
@@ -2301,8 +2311,8 @@ impl ModelSupervisor {
         {
             return Ok(());
         }
-        *self.gaming_last_used_at.lock().unwrap() = Some(Instant::now());
-        let mut gaming_now = *self.gaming_active.lock().unwrap();
+        *self.gaming_last_used_at.lock() = Some(Instant::now());
+        let mut gaming_now = *self.gaming_active.lock();
         if gaming_now {
             let fresh = self.check_gaming_now(true);
             let min_free = self
@@ -2316,9 +2326,9 @@ impl ModelSupervisor {
                     || fresh.free_vram_mib >= min_free
                     || self.hardware.gpus.is_empty())
             {
-                *self.gaming_active.lock().unwrap() = false;
-                *self.gaming_reason.lock().unwrap() = None;
-                *self.gaming_ended_at.lock().unwrap() = None;
+                *self.gaming_active.lock() = false;
+                *self.gaming_reason.lock() = None;
+                *self.gaming_ended_at.lock() = None;
                 gaming_now = false;
             }
         }
@@ -2326,7 +2336,7 @@ impl ModelSupervisor {
         let target_id = model_id.to_string();
 
         if !force_cpu_only {
-            let mut guard = self.gpu_proc.lock().unwrap();
+            let mut guard = self.gpu_proc.lock();
             if let Some(ref mut running) = *guard
                 && running.model_id == target_id
                 && matches!(running.child.try_wait(), Ok(None))
@@ -2337,11 +2347,11 @@ impl ModelSupervisor {
         }
 
         if !force_cpu_only
-            && self.gpu_proc.lock().unwrap().is_none()
+            && self.gpu_proc.lock().is_none()
             && is_local_port_alive(self.primary_port)
         {
             if target_id == self.primary_model_id() {
-                *self.attached_external_gpu.lock().unwrap() = true;
+                *self.attached_external_gpu.lock() = true;
                 return Ok(());
             }
             bail!(
@@ -2372,7 +2382,7 @@ impl ModelSupervisor {
         )?;
 
         let loaded_id = model.id.clone();
-        *self.gpu_proc.lock().unwrap() = Some(child);
+        *self.gpu_proc.lock() = Some(child);
         tracing::info!(
             "Loaded model '{loaded_id}' (ctx={ctx}, ngl={ngl}, nkvo={nkvo}, cpu_only={cpu_only}, gaming_mode={gaming_now})"
         );
@@ -2521,7 +2531,7 @@ impl ModelSupervisor {
     }
 
     fn unload_slot(slot: &Mutex<Option<ManagedChild>>, label: &str) {
-        let mut guard = slot.lock().unwrap();
+        let mut guard = slot.lock();
         if let Some(mut proc) = guard.take() {
             let _ = proc.child.kill();
             let _ = proc.child.wait();
@@ -2538,7 +2548,7 @@ impl ModelSupervisor {
     }
 
     pub fn unload_gpu_model(&self) {
-        let mut guard = self.gpu_proc.lock().unwrap();
+        let mut guard = self.gpu_proc.lock();
         if let Some(mut proc) = guard.take() {
             let _ = proc.child.kill();
             let _ = proc.child.wait();
@@ -2549,8 +2559,8 @@ impl ModelSupervisor {
                 format!("Stopped llama-server on port {}", proc.port),
             );
         }
-        *self.attached_external_gpu.lock().unwrap() = false;
-        *self.gaming_last_used_at.lock().unwrap() = None;
+        *self.attached_external_gpu.lock() = false;
+        *self.gaming_last_used_at.lock() = None;
     }
 
     pub fn unload_gpu_slots(&self) {
@@ -2561,7 +2571,7 @@ impl ModelSupervisor {
     pub fn unload_to_idle(&self) {
         self.unload_gpu_slots();
         self.unload_cpu_model();
-        *self.active_primary_override.lock().unwrap() = None;
+        *self.active_primary_override.lock() = None;
     }
 
     pub fn shutdown_all(&self) {
@@ -2572,7 +2582,7 @@ impl ModelSupervisor {
         let mut own_pids = HashSet::new();
         own_pids.insert(std::process::id());
         for slot in [&self.gpu_proc, &self.secondary_gpu_proc, &self.cpu_proc] {
-            if let Some(ref p) = *slot.lock().unwrap() {
+            if let Some(ref p) = *slot.lock() {
                 own_pids.insert(p.child.id());
             }
         }
@@ -2590,7 +2600,7 @@ impl ModelSupervisor {
     }
 
     fn reap_dead_slot(slot: &Mutex<Option<ManagedChild>>, label: &str) -> Option<String> {
-        let mut guard = slot.lock().unwrap();
+        let mut guard = slot.lock();
         if let Some(ref mut proc) = *guard {
             match proc.child.try_wait() {
                 Ok(None) => return Some(proc.model_id.clone()),
@@ -2609,8 +2619,8 @@ impl ModelSupervisor {
     fn reap_dead_gpu_proc(&self) -> Option<String> {
         let alive = Self::reap_dead_slot(&self.gpu_proc, "GPU1");
         if alive.is_none() {
-            *self.gaming_last_used_at.lock().unwrap() = None;
-            *self.active_primary_override.lock().unwrap() = None;
+            *self.gaming_last_used_at.lock() = None;
+            *self.active_primary_override.lock() = None;
         }
         alive
     }
@@ -2623,7 +2633,6 @@ impl ModelSupervisor {
         let elapsed = self
             .gaming_last_used_at
             .lock()
-            .unwrap()
             .map(|t| t.elapsed().as_secs());
         if should_idle_unload(
             has_loaded,
@@ -2645,22 +2654,22 @@ impl ModelSupervisor {
             .and_then(|l| l.min_free_vram_for_reload_mib)
             .unwrap_or(4500);
 
-        let was_gaming = *self.gaming_active.lock().unwrap();
+        let was_gaming = *self.gaming_active.lock();
         let status = self.check_gaming_now(was_gaming);
-        *self.on_ac_power.lock().unwrap() = status.on_ac_power;
+        *self.on_ac_power.lock() = status.on_ac_power;
 
         let busy_or_recent = self.active_inference_count.load(Ordering::SeqCst) > 0
             || self
                 .gaming_last_used_at
                 .lock()
-                .unwrap()
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(25));
+                .map(|t| t.elapsed() < Duration::from_secs(25))
+                .unwrap_or(false);
 
-        let was_active = *self.gaming_active.lock().unwrap();
+        let was_active = *self.gaming_active.lock();
         if status.active {
-            *self.gaming_active.lock().unwrap() = true;
-            *self.gaming_reason.lock().unwrap() = status.reason.clone();
-            *self.gaming_ended_at.lock().unwrap() = None;
+            *self.gaming_active.lock() = true;
+            *self.gaming_reason.lock() = status.reason.clone();
+            *self.gaming_ended_at.lock() = None;
             if !was_active {
                 tracing::info!(
                     "Gaming detected ({:?}); unloading idle model",
@@ -2676,13 +2685,13 @@ impl ModelSupervisor {
                 self.unload_gpu_slots();
             }
         } else if was_active {
-            let mut ended = self.gaming_ended_at.lock().unwrap();
+            let mut ended = self.gaming_ended_at.lock();
             let start = *ended.get_or_insert_with(Instant::now);
             if start.elapsed() >= Duration::from_secs(cooldown)
                 && (status.free_vram_mib >= min_free || self.hardware.gpus.is_empty())
             {
-                *self.gaming_active.lock().unwrap() = false;
-                *self.gaming_reason.lock().unwrap() = None;
+                *self.gaming_active.lock() = false;
+                *self.gaming_reason.lock() = None;
                 *ended = None;
                 if self.always_load_when_idle {
                     tracing::info!("Gaming Mode ended; reloading primary model");
@@ -2720,7 +2729,7 @@ impl ModelSupervisor {
         let active_gpu_model = self
             .reap_dead_gpu_proc()
             .or_else(|| {
-                (*self.attached_external_gpu.lock().unwrap()
+                (*self.attached_external_gpu.lock()
                     || is_local_port_alive(self.primary_port))
                 .then(|| format!("{} (external/serve)", self.primary_model_id()))
             });
@@ -2732,10 +2741,8 @@ impl ModelSupervisor {
         let idle_for_secs = if any_active
             && self.active_inference_count.load(Ordering::SeqCst) == 0
         {
-            self.gaming_last_used_at
-                .lock()
-                .unwrap()
-                .map(|t| t.elapsed().as_secs())
+            let guard = self.gaming_last_used_at.lock();
+            guard.map(|t| t.elapsed().as_secs())
         } else {
             None
         };
@@ -2746,10 +2753,10 @@ impl ModelSupervisor {
             always_load_when_idle: self.always_load_when_idle,
             idle_unload_secs: self.idle_unload_secs,
             idle_for_secs,
-            gaming_mode: *self.gaming_active.lock().unwrap(),
-            gaming_reason: self.gaming_reason.lock().unwrap().clone(),
-            on_ac_power: *self.on_ac_power.lock().unwrap(),
-            warnings: self.warnings.lock().unwrap().clone(),
+            gaming_mode: *self.gaming_active.lock(),
+            gaming_reason: self.gaming_reason.lock().clone(),
+            on_ac_power: *self.on_ac_power.lock(),
+            warnings: self.warnings.lock().clone(),
         }
     }
 
@@ -2768,7 +2775,7 @@ impl ModelSupervisor {
     }
 
     fn set_live_op(&self, op: Option<String>) {
-        *self.live_active_op.lock().unwrap() = op;
+        *self.live_active_op.lock() = op;
     }
 
     pub fn live_ps_snapshot(&self) -> LivePsSnapshot {
@@ -2776,7 +2783,7 @@ impl ModelSupervisor {
         let gpus = query_live_gpu_telemetry();
         let pid_vram = query_gpu_compute_vram_by_pid();
 
-        let mut sys = self.live_sys.lock().unwrap();
+        let mut sys = self.live_sys.lock();
         sys.refresh_memory();
         sys.refresh_cpu_usage();
         sys.refresh_processes(ProcessesToUpdate::All, true);
@@ -2784,19 +2791,16 @@ impl ModelSupervisor {
         let managed_gpu = self
             .gpu_proc
             .lock()
-            .unwrap()
             .as_ref()
             .map(|p| (p.child.id(), p.model_id.clone(), p.port, "model-server"));
         let managed_gpu2 = self
             .secondary_gpu_proc
             .lock()
-            .unwrap()
             .as_ref()
             .map(|p| (p.child.id(), p.model_id.clone(), p.port, "gpu-partition-2"));
         let managed_cpu = self
             .cpu_proc
             .lock()
-            .unwrap()
             .as_ref()
             .map(|p| (p.child.id(), p.model_id.clone(), p.port, "ram-fast-slot"));
         let managed_slots: Vec<(u32, String, u16, &str)> = [managed_gpu, managed_gpu2, managed_cpu]
@@ -2854,7 +2858,7 @@ impl ModelSupervisor {
             primary_model: self.primary_model_id(),
             configured_primary: self.configured_primary_model_id(),
             active_model: status.active_gpu_model,
-            active_op: self.live_active_op.lock().unwrap().clone(),
+            active_op: self.live_active_op.lock().clone(),
             active_requests: self.active_inference_count.load(Ordering::SeqCst),
             always_load_when_idle: status.always_load_when_idle,
             idle_unload_secs: status.idle_unload_secs,
@@ -2883,7 +2887,7 @@ impl ModelSupervisor {
                 None
             };
             if let Some(slot) = slot_opt {
-                let mut guard = slot.lock().unwrap();
+                let mut guard = slot.lock();
                 if let Some(ref mut proc) = *guard
                     && let Ok(Some(status)) = proc.child.try_wait()
                 {
@@ -2964,7 +2968,7 @@ impl ModelSupervisor {
                 }
             };
         }
-        let gaming_now = *self.gaming_active.lock().unwrap();
+        let gaming_now = *self.gaming_active.lock();
         let placement = self.plan_model_placement_with_vram(
             &chosen_model,
             current_free_vram_mib(),
@@ -3106,7 +3110,7 @@ impl ModelSupervisor {
     ) -> Result<(u16, Option<EphemeralServerHandle>)> {
         if model_id != self.primary_model_id()
             && !self.single_model_mode
-            && self.gpu_proc.lock().unwrap().is_none()
+            && self.gpu_proc.lock().is_none()
             && is_local_port_alive(self.primary_port)
         {
             let (ephemeral_port, handle) = self.spawn_ephemeral_server(model_id).await?;
@@ -3635,7 +3639,7 @@ impl ModelSupervisor {
             let model = self
                 .find_available_runtime_model(model_id)
                 .with_context(|| self.explain_unavailable_model(model_id))?;
-            let gaming_now = *self.gaming_active.lock().unwrap();
+            let gaming_now = *self.gaming_active.lock();
             let live_free = current_free_vram_mib();
             let placement = self.plan_model_placement_with_vram(&model, live_free, gaming_now);
             let ext_spec = if matches!(placement, PlacementTarget::ExternalRemote { .. }) {
@@ -3726,11 +3730,16 @@ impl ModelSupervisor {
                 }
             };
         }
-        let gate = match placement {
-            PlacementTarget::FastRamSlot => Some(Arc::clone(&self.cpu_gate).lock_owned().await),
-            PlacementTarget::ExternalRemote { .. } => None,
-            _ => Some(Arc::clone(&self.operation_gate).lock_owned().await),
-        };
+        let _model = self
+            .find_available_runtime_model(model_id)
+            .with_context(|| self.explain_unavailable_model(model_id))?;
+
+        // Get or create per-model semaphore
+        let model_gate = self.model_gates
+            .entry(model_id.to_string())
+            .or_insert_with(|| Arc::new(Semaphore::new(1)))
+            .clone();
+        let _operation = model_gate.acquire().await.unwrap();
         let inference = OwnedInferenceGuard::new(Arc::clone(self));
         let (port, ephemeral) = self
             .ensure_model_ready_for_placement(model_id, &placement)
@@ -3795,7 +3804,7 @@ impl ModelSupervisor {
         }
 
         let lease = OwnedChatLease {
-            _gate: gate,
+            _gate: None,
             _inference: Some(inference),
             _ephemeral: ephemeral,
         };
@@ -4133,6 +4142,16 @@ impl ModelSupervisor {
         let model = self
             .find_available_runtime_model(model_id)
             .with_context(|| self.explain_unavailable_model(model_id))?;
+
+        // Get or create per-model semaphore
+        let model_gate = self.model_gates
+            .entry(model_id.to_string())
+            .or_insert_with(|| Arc::new(Semaphore::new(1)))
+            .clone();
+        let _operation = model_gate.acquire().await.unwrap();
+        self.active_inference_count.fetch_add(1, Ordering::SeqCst);
+        let _guard = InferenceGuard(self);
+
         if model.backend.as_deref() != Some("stable_diffusion") {
             if let Some(f) = flow_ref.as_deref_mut() {
                 f.fail("Model not configured for image generation");
@@ -4469,7 +4488,7 @@ impl ModelSupervisor {
         let output_path_string = output_path.display().to_string();
         let threads = self.hardware.optimal_threads.max(1).to_string();
         let external_primary =
-            self.gpu_proc.lock().unwrap().is_none() && is_local_port_alive(self.primary_port);
+            self.gpu_proc.lock().is_none() && is_local_port_alive(self.primary_port);
         let sd_args = build_sd_image_gen_args(
             &model_path_string,
             &encoder_path_string,
@@ -4526,7 +4545,7 @@ impl ModelSupervisor {
         })
         .await
         .context("Image generation task failed")?;
-        let restore = if self.always_load_when_idle && !*self.gaming_active.lock().unwrap() {
+        let restore = if self.always_load_when_idle && !*self.gaming_active.lock() {
             self.ensure_gpu_model(&self.primary_model_id())
         } else {
             Ok(())
@@ -4628,6 +4647,14 @@ impl ModelSupervisor {
         let model = self
             .find_available_runtime_model(model_id)
             .with_context(|| self.explain_unavailable_model(model_id))?;
+
+        // Get or create per-model semaphore
+        let model_gate = self.model_gates
+            .entry(model_id.to_string())
+            .or_insert_with(|| Arc::new(Semaphore::new(1)))
+            .clone();
+        let _operation2 = model_gate.acquire().await.unwrap();
+        
         if model.backend.as_deref() != Some("stable_diffusion") || !model.supports("upscale") {
             bail!("Model '{model_id}' is not configured for image upscaling");
         }
@@ -4690,7 +4717,7 @@ impl ModelSupervisor {
         let output_path_string = output_path.display().to_string();
         let threads = self.hardware.optimal_threads.max(1).to_string();
         let external_primary =
-            self.gpu_proc.lock().unwrap().is_none() && is_local_port_alive(self.primary_port);
+            self.gpu_proc.lock().is_none() && is_local_port_alive(self.primary_port);
 
         self.unload_gpu_slots();
         let command_result = tokio::task::spawn_blocking(move || {
@@ -4752,7 +4779,7 @@ impl ModelSupervisor {
         let (output_width, output_height) =
             image::image_dimensions(&output_path).unwrap_or((0, 0));
 
-        let restore = if self.always_load_when_idle && !*self.gaming_active.lock().unwrap() {
+        let restore = if self.always_load_when_idle && !*self.gaming_active.lock() {
             self.ensure_gpu_model(&self.primary_model_id())
         } else {
             Ok(())
@@ -5027,7 +5054,7 @@ impl ModelSupervisor {
         {
             arches = insp.compatible_architectures;
         }
-        if let Some(reg) = self.dynamic_loras.read().unwrap().get(stem).cloned() {
+        if let Some(reg) = self.dynamic_loras.read().get(stem).cloned() {
             if arches.is_empty() {
                 arches = reg.compatible_architectures;
             }
@@ -6901,7 +6928,7 @@ capabilities = ["embeddings"]
 
         // Simulate primary occupying gpu_proc using a dummy sleeping child.
         let child = Command::new("sleep").arg("10").spawn().unwrap();
-        *sup.gpu_proc.lock().unwrap() = Some(ManagedChild {
+        *sup.gpu_proc.lock() = Some(ManagedChild {
             model_id: "primary".to_string(),
             port: 18081,
             child,
