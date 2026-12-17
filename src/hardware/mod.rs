@@ -281,6 +281,8 @@ impl HardwareProfile {
         use_nkvo: bool,
         cpu_only: bool,
         kv_cache_type: Option<&str>,
+        lora_dir: Option<&str>,
+        loras: Option<&[String]>,
     ) -> Vec<String> {
         let batch_threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -342,6 +344,35 @@ impl HardwareProfile {
                 args.push(split.clone());
             }
         }
+
+        // LoRA support for llama.cpp
+        if let Some(dir) = lora_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            let wants_lora = loras.as_deref().is_some_and(|l| !l.is_empty());
+            if wants_lora {
+                args.push("--lora-dir".to_string());
+                args.push(dir.to_string());
+            }
+            if let Some(loras) = loras {
+                for lora in loras {
+                    let trimmed = lora.trim();
+                    if !trimmed.is_empty() {
+                        // Parse "name:weight" or just "name"
+                        if let Some((name, weight_str)) = trimmed.rsplit_once(':')
+                            && let Ok(weight) = weight_str.trim().parse::<f32>()
+                            && weight.is_finite()
+                        {
+                            args.push("--lora-scaled".to_string());
+                            args.push(name.trim().to_string());
+                            args.push(weight.to_string());
+                        } else {
+                            args.push("--lora".to_string());
+                            args.push(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
         args
     }
 }
@@ -699,7 +730,7 @@ mod tests {
             tensor_split: None,
             prefer_kv_in_ram_above_ctx: 16384,
         };
-        let args = hw.build_llama_args("model.gguf", None, 16384, 0, true, true, None);
+        let args = hw.build_llama_args("model.gguf", None, 16384, 0, true, true, None, None, None);
         let poll_pos = args.iter().position(|a| a == "--poll").expect("missing --poll");
         assert_eq!(args.get(poll_pos + 1).map(String::as_str), Some("0"));
     }

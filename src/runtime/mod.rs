@@ -1279,8 +1279,8 @@ impl ModelSupervisor {
     pub fn primary_model_id(&self) -> String {
         self.active_primary_override
             .lock()
-            .unwrap()
-            .clone()
+            .ok()
+            .and_then(|g| Some(g.clone().unwrap_or_else(|| self.primary_model_id.clone())))
             .unwrap_or_else(|| self.primary_model_id.clone())
     }
 
@@ -1351,21 +1351,21 @@ impl ModelSupervisor {
     }
 
     pub fn brain_config(&self) -> BrainModulesConfig {
-        self.brain_config.read().unwrap().clone()
+        self.brain_config.read().map(|g| g.clone()).unwrap_or_default()
     }
 
     pub fn reload_brain_config(&self, config_path: &Path) -> Result<BrainModulesConfig> {
         let mut cfg = EngineConfig::load_existing_or_default(config_path)?;
         cfg.resolve_paths(&self.root_dir);
-        *self.config_path.write().unwrap() = config_path.to_path_buf();
+        *self.config_path.write().map_err(|e| anyhow::anyhow!("config_path lock poisoned: {e}"))? = config_path.to_path_buf();
         if let Ok((next_manifest, _)) = load_effective_manifest(&self.root_dir, &cfg) {
-            *self.dynamic_models.write().unwrap() = next_manifest.models;
+            *self.dynamic_models.write().map_err(|e| anyhow::anyhow!("dynamic_models lock poisoned: {e}"))? = next_manifest.models;
         }
-        *self.dynamic_loras.write().unwrap() = cfg.loras.clone();
-        *self.brain_config.write().unwrap() = cfg.brain.clone();
-        *self.soul_path.write().unwrap() = cfg.soul_path.clone();
-        *self.external_providers.write().unwrap() = cfg.external_providers.clone();
-        *self.storage_config.write().unwrap() = cfg.storage.clone();
+        *self.dynamic_loras.write().map_err(|e| anyhow::anyhow!("dynamic_loras lock poisoned: {e}"))? = cfg.loras.clone();
+        *self.brain_config.write().map_err(|e| anyhow::anyhow!("brain_config lock poisoned: {e}"))? = cfg.brain.clone();
+        *self.soul_path.write().map_err(|e| anyhow::anyhow!("soul_path lock poisoned: {e}"))? = cfg.soul_path.clone();
+        *self.external_providers.write().map_err(|e| anyhow::anyhow!("external_providers lock poisoned: {e}"))? = cfg.external_providers.clone();
+        *self.storage_config.write().map_err(|e| anyhow::anyhow!("storage_config lock poisoned: {e}"))? = cfg.storage.clone();
         self.apply_log_config(&cfg.log)?;
         self.emit_live_event("CONFIG", None, "Reloaded brain module config from disk");
         self.log_event(
@@ -1382,34 +1382,37 @@ impl ModelSupervisor {
     pub fn active_logger(&self) -> Option<Arc<AiecoLogger>> {
         self.logger
             .read()
-            .unwrap()
-            .clone()
+            .ok()
+            .and_then(|g| g.clone())
             .filter(|l| l.is_enabled())
     }
 
     pub fn set_logger(&self, logger: Option<Arc<AiecoLogger>>) {
-        *self.logger.write().unwrap() = logger;
+        if let Ok(mut guard) = self.logger.write() {
+            *guard = logger;
+        } else {
+            tracing::error!("logger lock poisoned");
+        }
     }
 
     pub fn log_config(&self) -> LogConfig {
-        self.log_config.read().unwrap().clone()
+        self.log_config.read().map(|g| g.clone()).unwrap_or_default()
     }
 
     pub fn storage_config(&self) -> StorageConfig {
-        self.storage_config.read().unwrap().clone()
+        self.storage_config.read().map(|g| g.clone()).unwrap_or_default()
     }
 
     pub fn save_media_to_disk(&self) -> bool {
-        self.storage_config.read().unwrap().save_media_to_disk
+        self.storage_config.read().map(|g| g.save_media_to_disk).unwrap_or(false)
     }
 
     pub fn ram_scratch_dir(&self, subdir: &str) -> PathBuf {
         let base = self
             .storage_config
             .read()
-            .unwrap()
-            .ram_scratch_dir
-            .clone()
+            .map(|g| g.ram_scratch_dir.clone())
+            .unwrap_or(None)
             .unwrap_or_else(|| {
                 let shm = Path::new("/dev/shm");
                 if shm.is_dir() {
@@ -1434,19 +1437,19 @@ impl ModelSupervisor {
     }
 
     pub fn apply_log_config(&self, next: &LogConfig) -> Result<()> {
-        *self.log_config.write().unwrap() = next.clone();
+        *self.log_config.write().map_err(|e| anyhow::anyhow!("log_config lock poisoned: {e}"))? = next.clone();
         if crate::logging::has_process_logger() {
             let reloaded = crate::logging::reload_process_logger(next)?;
-            *self.logger.write().unwrap() = reloaded;
+            *self.logger.write().map_err(|e| anyhow::anyhow!("logger lock poisoned: {e}"))? = reloaded;
             return Ok(());
         }
         if !next.enabled {
-            if let Some(old) = self.logger.write().unwrap().take() {
+            if let Some(old) = self.logger.write().map_err(|e| anyhow::anyhow!("logger lock poisoned: {e}"))?.take() {
                 old.close();
             }
             return Ok(());
         }
-        let mut guard = self.logger.write().unwrap();
+        let mut guard = self.logger.write().map_err(|e| anyhow::anyhow!("logger lock poisoned: {e}"))?;
         if let Some(existing) = guard.as_ref() {
             existing.update_config(next.clone())?;
         } else {
@@ -1554,17 +1557,17 @@ impl ModelSupervisor {
     }
 
     pub fn resolved_soul_path(&self) -> PathBuf {
-        let configured = self.soul_path.read().unwrap().clone();
+        let configured = self.soul_path.read().map(|g| g.clone()).unwrap_or_default();
         resolve_soul_path(&self.root_dir, &configured)
     }
 
     pub fn read_soul(&self) -> String {
-        let configured = self.soul_path.read().unwrap().clone();
+        let configured = self.soul_path.read().map(|g| g.clone()).unwrap_or_default();
         read_soul_markdown(&self.root_dir, &configured)
     }
 
     pub fn write_soul(&self, content: &str) -> Result<PathBuf> {
-        let configured = self.soul_path.read().unwrap().clone();
+        let configured = self.soul_path.read().map(|g| g.clone()).unwrap_or_default();
         let written = write_soul_markdown(&self.root_dir, &configured, content)?;
         self.emit_live_event(
             "SOUL",
@@ -1737,10 +1740,11 @@ impl ModelSupervisor {
 
     pub fn resolve_external_kind(&self, model: &ManifestModel) -> ExternalProviderKind {
         let prov_name = model.provider.as_deref().unwrap_or("openai");
-        if let Some(cfg) = self.external_providers.read().unwrap().get(prov_name) {
-            return cfg.kind;
-        }
-        ExternalProviderKind::from_str_name(prov_name).unwrap_or(ExternalProviderKind::CustomOpenAi)
+        self.external_providers
+            .read()
+            .ok()
+            .and_then(|g| g.get(prov_name).map(|c| c.kind))
+            .unwrap_or_else(|| ExternalProviderKind::from_str_name(prov_name).unwrap_or(ExternalProviderKind::CustomOpenAi))
     }
 
     pub fn resolve_external_spec(&self, model: &ManifestModel) -> Result<ExternalEndpointSpec> {
@@ -1822,7 +1826,7 @@ impl ModelSupervisor {
 
     /// Checks whether the modular Brain capability required by `model` is enabled in `config.json`.
     pub fn is_module_enabled_for(&self, model: &ManifestModel) -> bool {
-        let brain_cfg = self.brain_config.read().unwrap();
+        let brain_cfg = self.brain_config.read().map(|g| g.clone()).unwrap_or_default();
         if !brain_cfg.enabled {
             return false;
         }
@@ -1859,7 +1863,7 @@ impl ModelSupervisor {
     }
 
     pub fn set_config_path(&self, config_path: &Path) {
-        *self.config_path.write().unwrap() = config_path.to_path_buf();
+        self.config_path.write().map(|mut g| *g = config_path.to_path_buf()).unwrap_or_default();
     }
 
     pub fn config_path_snapshot(&self) -> PathBuf {
@@ -2462,6 +2466,8 @@ impl ModelSupervisor {
             nkvo,
             cpu_only,
             model.kv_cache_type.as_deref(),
+            model.lora_dir.as_deref(),
+            model.default_loras.as_deref().map(|v| &v[..]),
         );
         if model
             .capabilities
@@ -4979,6 +4985,21 @@ impl ModelSupervisor {
         self.root_dir.join("models/utils/image_gen/loras")
     }
 
+    pub fn shared_lora_dir_for_arch(&self, architecture: &str) -> PathBuf {
+        let arch_normalized = crate::hf_minmap::normalize_arch_family(architecture);
+        match arch_normalized.as_str() {
+            "qwen_image" => self.root_dir.join("models/utils/image_gen/loras"),
+            "flux" | "flux_kontext" => self.root_dir.join("models/utils/flux/loras"),
+            "sdxl" => self.root_dir.join("models/utils/sdxl/loras"),
+            "sd3" => self.root_dir.join("models/utils/sd3/loras"),
+            "sd15" => self.root_dir.join("models/utils/sd15/loras"),
+            "llama" | "qwen3" | "qwen3vl" | "qwen2vl" | "nomic-bert" => self.root_dir.join("models/utils/llama/loras"),
+            "onnx" | "cpsam" | "dinov2" => self.root_dir.join("models/utils/onnx/loras"),
+            "esrgan" => self.root_dir.join("models/utils/upscale/loras"),
+            _ => self.root_dir.join("models/utils/loras"),
+        }
+    }
+
     fn find_lora_file_in_dir(dir: &Path, stem: &str) -> Option<PathBuf> {
         ["safetensors", "gguf", "pt", "bin"]
             .iter()
@@ -5052,7 +5073,14 @@ impl ModelSupervisor {
         arches: &[String],
         explicit_models: &[String],
     ) -> bool {
-        if !(model.supports("image_generation") || model.supports("image_editing")) {
+        let backend = model.backend.as_deref().unwrap_or("llama");
+        let supports_lora = match backend {
+            "stable_diffusion" => model.supports("image_generation") || model.supports("image_editing") || model.supports("upscale"),
+            "llama" | "llama_ocr2" => model.supports("chat") || model.supports("embeddings") || model.supports("vision") || model.supports("ocr"),
+            "onnx" => model.supports("segmentation") || model.supports("visual_features"),
+            _ => false,
+        };
+        if !supports_lora {
             return false;
         }
         if !explicit_models.is_empty() && explicit_models.iter().any(|id| id == &model.id) {
@@ -5086,7 +5114,15 @@ impl ModelSupervisor {
     }
 
     pub fn available_loras_for(&self, model: &ManifestModel) -> Vec<(String, u64)> {
-        if !(model.supports("image_generation") || model.supports("image_editing")) {
+        // Support LoRAs for all model types that can use them
+        let backend = model.backend.as_deref().unwrap_or("llama");
+        let supports_lora = match backend {
+            "stable_diffusion" => model.supports("image_generation") || model.supports("image_editing") || model.supports("upscale"),
+            "llama" | "llama_ocr2" => model.supports("chat") || model.supports("embeddings") || model.supports("vision") || model.supports("ocr"),
+            "onnx" => model.supports("segmentation") || model.supports("visual_features"),
+            _ => false,
+        };
+        if !supports_lora {
             return Vec::new();
         }
         let map = crate::hf_minmap::load_hf_minmap(&self.root_dir).ok();
@@ -5094,9 +5130,17 @@ impl ModelSupervisor {
         if let Some(ref ldir) = model.lora_dir {
             search_dirs.push(self.resolve_rel_path(ldir));
         }
-        let shared = self.shared_lora_dir();
-        if !search_dirs.iter().any(|d| d == &shared) && shared.is_dir() {
-            search_dirs.push(shared);
+        // Add per-architecture shared LoRA pool
+        if let Some(ref arch) = model.architecture {
+            let arch_shared = self.shared_lora_dir_for_arch(arch);
+            if arch_shared.is_dir() && !search_dirs.iter().any(|d| d == &arch_shared) {
+                search_dirs.push(arch_shared);
+            }
+        }
+        // Also check generic shared lora dir
+        let generic_shared = self.root_dir.join("models/utils/loras");
+        if generic_shared.is_dir() && !search_dirs.iter().any(|d| d == &generic_shared) {
+            search_dirs.push(generic_shared);
         }
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
@@ -5119,24 +5163,44 @@ impl ModelSupervisor {
 
     pub fn all_available_loras_json(&self) -> Value {
         let map = crate::hf_minmap::load_hf_minmap(&self.root_dir).ok();
-        let img_models: Vec<ManifestModel> = self
+        // Include ALL models that can use LoRAs
+        let lora_models: Vec<ManifestModel> = self
             .available_runtime_models()
             .into_iter()
-            .filter(|m| m.supports("image_generation") || m.supports("image_editing"))
+            .filter(|m| {
+                let backend = m.backend.as_deref().unwrap_or("llama");
+                match backend {
+                    "stable_diffusion" => m.supports("image_generation") || m.supports("image_editing") || m.supports("upscale"),
+                    "llama" | "llama_ocr2" => m.supports("chat") || m.supports("embeddings") || m.supports("vision") || m.supports("ocr"),
+                    "onnx" => m.supports("segmentation") || m.supports("visual_features"),
+                    _ => false,
+                }
+            })
             .collect();
         let mut seen_paths = std::collections::BTreeMap::<String, (PathBuf, u64)>::new();
-        let shared_dir = self.shared_lora_dir();
         let mut dirs = Vec::new();
-        if shared_dir.is_dir() {
-            dirs.push(shared_dir);
+        // Add per-architecture shared LoRA pools
+        for m in &lora_models {
+            if let Some(ref arch) = m.architecture {
+                let arch_shared = self.shared_lora_dir_for_arch(arch);
+                if arch_shared.is_dir() && !dirs.iter().any(|d| d == &arch_shared) {
+                    dirs.push(arch_shared);
+                }
+            }
         }
-        for m in &img_models {
+        // Also add model-specific lora_dir
+        for m in &lora_models {
             if let Some(ref ldir) = m.lora_dir {
                 let p = self.resolve_rel_path(ldir);
                 if p.is_dir() && !dirs.iter().any(|d| d == &p) {
                     dirs.push(p);
                 }
             }
+        }
+        // Generic shared
+        let generic_shared = self.root_dir.join("models/utils/loras");
+        if generic_shared.is_dir() && !dirs.iter().any(|d| d == &generic_shared) {
+            dirs.push(generic_shared);
         }
         for dir in dirs {
             for (name, size) in list_available_loras_in_dir(&dir) {
@@ -5154,7 +5218,7 @@ impl ModelSupervisor {
                 self.resolve_lora_meta(&name, Some(&fp), map.as_ref());
             let mut compat_models = Vec::new();
             let mut default_loaded = false;
-            for m in &img_models {
+            for m in &lora_models {
                 if !self.is_lora_compatible_with_model(m, &arches, &explicit_models) {
                     continue;
                 }
@@ -5367,7 +5431,13 @@ impl ModelSupervisor {
                         .lora_dir
                         .as_deref()
                         .and_then(|d| Self::find_lora_file_in_dir(&self.resolve_rel_path(d), &name))
-                        .or_else(|| Self::find_lora_file_in_dir(&self.shared_lora_dir(), &name));
+                        .or_else(|| {
+                            if let Some(ref arch) = m.architecture {
+                                Self::find_lora_file_in_dir(&self.shared_lora_dir_for_arch(arch), &name)
+                            } else {
+                                Self::find_lora_file_in_dir(&self.shared_lora_dir(), &name)
+                            }
+                        });
                     let (arches, _, purpose, trigger, capabilities, shared) =
                         self.resolve_lora_meta(&name, fp.as_deref(), map.as_ref());
                     let mut tags = Vec::new();

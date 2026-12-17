@@ -22,8 +22,7 @@ const ONNX_RUNTIME_VERSION: &str = "1.32.0";
 const ONNX_RUNTIME_SHA256: &str =
     "bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503";
 
-pub fn prepare_install(source: &Path, install_home: &Path) -> Result<()> {
-    let source = absolute_path(source)?;
+pub fn prepare_install(_source: &Path, install_home: &Path) -> Result<()> {
     let install_home = absolute_path(install_home)?;
     let config_path = install_home.join("config/config.json");
     let parent = config_path
@@ -32,14 +31,14 @@ pub fn prepare_install(source: &Path, install_home: &Path) -> Result<()> {
     fs::create_dir_all(parent)?;
 
     let mut config = EngineConfig::load_existing_or_default(&config_path).unwrap_or_default();
-    config.api.token_file = source.join("data/api-token");
-    config.data_dir = source.join("data");
+    config.api.token_file = install_home.join("data/api-token");
+    config.data_dir = install_home.join("data");
     config.manifest_path = if config.manifest_path.is_absolute() {
         config.manifest_path
     } else {
         install_home.join(&config.manifest_path)
     };
-    config.hardware_profile_path = source.join("config/hardware_profile.toml");
+    config.hardware_profile_path = install_home.join("config/hardware_profile.toml");
     let bytes = serde_json::to_vec_pretty(&config)?;
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let temporary = parent.join(format!("config.json.{}.{}", std::process::id(), nonce));

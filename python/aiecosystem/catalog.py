@@ -85,12 +85,14 @@ class LoRAs(_SuggestEnum):
 
     @classmethod
     def for_architecture(cls, architecture: str) -> list[str]:
-        """Return curated built-in LoRAs compatible with the given model architecture."""
-        return [
-            item.value
-            for item in cls
-            if architectures_compatible(["qwen_image_edit", "qwen_image"], architecture)
-        ]
+        """Return curated built-in LoRAs compatible with the given model architecture.
+        This uses the same architecture normalization as the Rust side."""
+        from .catalog import normalize_arch_family
+        arch_norm = normalize_arch_family(architecture)
+        # Only the qwen_image architecture has built-in LoRAs in this enum
+        if arch_norm == "qwen_image":
+            return [item.value for item in cls]
+        return []
 
 
 class Minmap(_SuggestEnum):
@@ -570,6 +572,11 @@ def discover_catalog(
     dyn_minmap: list[str] = []
     shared_dir = root / "models/utils/image_gen/loras"
     lora_dirs: list[Path] = [shared_dir]
+    # Add per-architecture shared LoRA directories
+    for arch_dir in ["models/utils/flux/loras", "models/utils/sdxl/loras", "models/utils/sd3/loras", "models/utils/sd15/loras", "models/utils/llama/loras", "models/utils/onnx/loras", "models/utils/upscale/loras", "models/utils/loras"]:
+        p = root / arch_dir
+        if p.is_dir() and p not in lora_dirs:
+            lora_dirs.append(p)
     img_models_meta: dict[str, dict[str, Any]] = {}
     minmap_lora_meta: dict[str, dict[str, Any]] = {}
     cfg_loras_meta: dict[str, dict[str, Any]] = {}
@@ -588,7 +595,14 @@ def discover_catalog(
                 if ldir:
                     p = Path(str(ldir))
                     lora_dirs.append(p if p.is_absolute() else (root / p))
-                if row.get("enabled", True) and ("image_generation" in caps or "image_editing" in caps):
+                # Include ALL models that can use LoRAs, not just image_generation
+                backend = str(row.get("backend") or "llama").lower()
+                supports_lora = (
+                    (backend == "stable_diffusion" and ("image_generation" in caps or "image_editing" in caps or "upscale" in caps))
+                    or (backend in ("llama", "llama_ocr2") and ("chat" in caps or "embeddings" in caps or "vision" in caps or "ocr" in caps))
+                    or (backend == "onnx" and ("segmentation" in caps or "visual_features" in caps))
+                )
+                if row.get("enabled", True) and supports_lora:
                     img_models_meta[mid] = {
                         "architecture": row.get("architecture"),
                         "lora_dir": row.get("lora_dir"),
@@ -628,9 +642,13 @@ def discover_catalog(
                     if row.get("lora_dir"):
                         p = Path(str(row["lora_dir"]))
                         lora_dirs.append(p if p.is_absolute() else (root / p))
-                    if row.get("enabled", True) and mid_s not in disabled_set and (
-                        "image_generation" in caps or "image_editing" in caps
-                    ):
+                    backend = str(row.get("backend") or "llama").lower()
+                    supports_lora = (
+                        (backend == "stable_diffusion" and ("image_generation" in caps or "image_editing" in caps or "upscale" in caps))
+                        or (backend in ("llama", "llama_ocr2") and ("chat" in caps or "embeddings" in caps or "vision" in caps or "ocr" in caps))
+                        or (backend == "onnx" and ("segmentation" in caps or "visual_features" in caps))
+                    )
+                    if row.get("enabled", True) and mid_s not in disabled_set and supports_lora:
                         existing = img_models_meta.setdefault(mid_s, {})
                         if row.get("architecture") is not None:
                             existing["architecture"] = row.get("architecture")

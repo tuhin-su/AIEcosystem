@@ -160,25 +160,28 @@ pub(crate) fn model_delegation_param_spec(backend: &str, caps: &[String]) -> Str
         return "internal_helper_only (bound automatically by image_generation --t5xxl; delegate to an image_generation model instead)".to_string();
     }
     if has("embeddings") {
-        return "inputs:string[] | prompt:string | \"$prev\", dimensions?:usize, task_type?:'search_query'|'search_document'|'clustering'|'classification'".to_string();
+        return "inputs:string[] | prompt:string | \"$prev\", dimensions?:usize, task_type?:'search_query'|'search_document'|'clustering'|'classification', loras?:(string|{\"name\":string,\"weight\"?:f32})[]".to_string();
     }
     if has("image_generation") {
         return "prompt:string, width?:u32, height?:u32, enhance_prompt?:bool, ref_images?:(string|\"$image\"|\"$prev\")[], init_image?:string|\"$image\", mask_image?:string|\"$mask\", strength?:f32, loras?:(string|{\"name\":string,\"weight\"?:f32})[], steps?:u32, cfg_scale?:f32, guidance?:f32, seed?:i64, negative_prompt?:string, sampling_method?:string, scheduler?:string, vae_tiling?:bool, control_image?:string, control_strength?:f32".to_string();
     }
     if has("image_upscale") || has("upscale") {
-        return "image_base64|image_path|\"$image\"|\"$prev\", target_8k?:bool, repeats?:1|2, scale?:4|8, tile_size?:u32".to_string();
+        return "image_base64|image_path|\"$image\"|\"$prev\", target_8k?:bool, repeats?:1|2, scale?:4|8, tile_size?:u32, loras?:(string|{\"name\":string,\"weight\"?:f32})[]".to_string();
     }
     if backend == "onnx" {
         if has("segmentation") {
-            return "image_base64|image_path|\"$image\"|\"$prev\", point?:[f32,f32], cellprob_threshold?:f32, flow_threshold?:f32, min_size?:usize, include_flows?:bool, image_size?:u32".to_string();
+            return "image_base64|image_path|\"$image\"|\"$prev\", point?:[f32,f32], cellprob_threshold?:f32, flow_threshold?:f32, min_size?:usize, include_flows?:bool, image_size?:u32, loras?:(string|{\"name\":string,\"weight\"?:f32})[]".to_string();
         }
-        return "image_base64|image_path|\"$image\"|\"$prev\", include_patches?:bool, image_size?:u32".to_string();
+        return "image_base64|image_path|\"$image\"|\"$prev\", include_patches?:bool, image_size?:u32, loras?:(string|{\"name\":string,\"weight\"?:f32})[]".to_string();
     }
-    if has("ocr") && !has("chat") {
-        return "prompt?:string, image_base64?|image_path?|\"$image\"|\"$prev\"|images?:string[], temperature?:f32, max_tokens?:u32".to_string();
-    }
-    if has("vision") || has("ocr") {
-        return "prompt:string, system?:string, temperature?:f32, max_tokens?:u32, disable_thinking?:bool, reasoning_effort?:string, response_format?:object, image_base64?|image_path?|\"$image\"|\"$mask\"|images?:string[]".to_string();
+    if backend == "llama" || backend == "llama_ocr2" {
+        if has("ocr") && !has("chat") {
+            return "prompt?:string, image_base64?|image_path?|\"$image\"|\"$prev\"|images?:string[], temperature?:f32, max_tokens?:u32, loras?:(string|{\"name\":string,\"weight\"?:f32})[]".to_string();
+        }
+        if has("vision") || has("ocr") {
+            return "prompt:string, system?:string, temperature?:f32, max_tokens?:u32, disable_thinking?:bool, reasoning_effort?:string, response_format?:object, image_base64?|image_path?|\"$image\"|\"$mask\"|images?:string[], loras?:(string|{\"name\":string,\"weight\"?:f32})[]".to_string();
+        }
+        return "prompt:string, system?:string, temperature?:f32, max_tokens?:u32, disable_thinking?:bool, reasoning_effort?:string, response_format?:object, loras?:(string|{\"name\":string,\"weight\"?:f32})[]".to_string();
     }
     "prompt:string, system?:string, temperature?:f32, max_tokens?:u32, disable_thinking?:bool, reasoning_effort?:string, response_format?:object".to_string()
 }
