@@ -2,7 +2,6 @@ use crate::config::EngineConfig;
 use crate::hardware::HardwareProfile;
 use crate::runtime::ModelSupervisor;
 use anyhow::{Context, Result, bail};
-use reqwest::Client;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{self, IsTerminal, Write};
@@ -22,23 +21,6 @@ const RED: &str = "\x1b[31m";
 const MAGENTA: &str = "\x1b[35m";
 const BLUE: &str = "\x1b[34m";
 
-fn base_url(config: &EngineConfig) -> String {
-    format!("http://{}", config.api.http_bind)
-}
-
-fn read_existing_token(config: &EngineConfig) -> Option<String> {
-    if let Ok(tok) = std::env::var("AIECO_API_TOKEN") {
-        let t = tok.trim().to_string();
-        if !t.is_empty() {
-            return Some(t);
-        }
-    }
-    std::fs::read_to_string(&config.api.token_file)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
 async fn fetch_live_ps_from_unix_sock(sock_path: &Path) -> Result<Value> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
@@ -56,32 +38,9 @@ async fn fetch_live_ps_from_unix_sock(sock_path: &Path) -> Result<Value> {
     Ok(resp["ps"].clone())
 }
 
-async fn fetch_live_ps(client: &Client, config: &EngineConfig, token: &str) -> Result<Value> {
+async fn fetch_live_ps(config: &EngineConfig) -> Result<Value> {
     let sock_path = config.data_dir.join("brain.sock");
-    if !config.api.enabled && sock_path.exists() {
-        return fetch_live_ps_from_unix_sock(&sock_path).await;
-    }
-    let url = format!("{}/v1/ps", base_url(config));
-    match client
-        .get(&url)
-        .bearer_auth(token)
-        .timeout(Duration::from_secs(3))
-        .send()
-        .await
-    {
-        Ok(resp) => {
-            if !resp.status().is_success() {
-                bail!("GET /v1/ps returned {}", resp.status());
-            }
-            Ok(resp.json().await?)
-        }
-        Err(http_err) => {
-            if sock_path.exists() {
-                return fetch_live_ps_from_unix_sock(&sock_path).await;
-            }
-            Err(http_err).with_context(|| format!("Daemon not reachable at {}", config.api.http_bind))
-        }
-    }
+    fetch_live_ps_from_unix_sock(&sock_path).await
 }
 
 fn format_size(mib: f64) -> String {
@@ -128,11 +87,7 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
 pub async fn run_ls(home: &Path, config: &EngineConfig, as_json: bool) -> Result<()> {
     let hardware = HardwareProfile::load_or_probe(&config.hardware_profile_path, false)?;
     let supervisor = ModelSupervisor::load(home.to_path_buf(), config, hardware)?;
-    let token = read_existing_token(config);
-    let client = Client::new();
-    let live_ps = fetch_live_ps(&client, config, token.as_deref().unwrap_or(""))
-        .await
-        .ok();
+    let live_ps = fetch_live_ps(config).await.ok();
 
     let active_id = live_ps
         .as_ref()
@@ -199,11 +154,7 @@ pub async fn run_ls(home: &Path, config: &EngineConfig, as_json: bool) -> Result
     }
 
     let daemon_tag = if live_ps.is_some() {
-        if config.api.enabled {
-            format!("{GREEN}● live{RESET} ({})", config.api.http_bind)
-        } else {
-            format!("{GREEN}● live{RESET} (brain.sock headless)")
-        }
+        format!("{GREEN}● live{RESET} (brain.sock)")
     } else {
         format!("{DIM}○ daemon offline (manifest view){RESET}")
     };
@@ -373,11 +324,8 @@ fn render_ps_text(ps: &Value, width: usize) -> String {
 }
 
 pub async fn run_ps(config: &EngineConfig, watch: bool, as_json: bool) -> Result<()> {
-    let token = read_existing_token(config)
-        .context("Missing API token; ensure the AIEcosystem daemon has been initialized.")?;
-    let client = Client::new();
     if !watch {
-        let ps = fetch_live_ps(&client, config, &token).await?;
+        let ps = fetch_live_ps(config).await?;
         if as_json {
             println!("{}", serde_json::to_string_pretty(&ps)?);
         } else {
@@ -396,7 +344,7 @@ pub async fn run_ps(config: &EngineConfig, watch: bool, as_json: bool) -> Result
 
     let mut key_buf = [0u8; 32];
     loop {
-        let ps = fetch_live_ps(&client, config, &token).await?;
+        let ps = fetch_live_ps(config).await?;
         if as_json {
             println!("{}", serde_json::to_string(&ps)?);
         } else {
@@ -858,125 +806,5 @@ fn apply_debug_key_action(
 
 pub async fn run_debug(config: &EngineConfig, no_tui: bool) -> Result<()> {
     let sock_path = config.data_dir.join("brain.sock");
-    if !config.api.enabled && sock_path.exists() {
-        return run_debug_unix_sock(&sock_path, no_tui).await;
-    }
-    let token = read_existing_token(config)
-        .context("Missing API token; ensure the AIEcosystem daemon has been initialized.")?;
-    let url = format!("{}/v1/debug/stream", base_url(config));
-    let client = Client::new();
-    let mut resp = match client
-        .get(&url)
-        .bearer_auth(&token)
-        .header("Accept", "text/event-stream")
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(http_err) => {
-            if sock_path.exists() {
-                return run_debug_unix_sock(&sock_path, no_tui).await;
-            }
-            return Err(http_err).with_context(|| format!("Daemon not reachable at {}", config.api.http_bind));
-        }
-    };
-    if !resp.status().is_success() {
-        bail!("GET /v1/debug/stream returned {}", resp.status());
-    }
-
-    let interactive = io::stdout().is_terminal() && !no_tui;
-    let _guard = if interactive {
-        Some(TerminalGuard::enter()?)
-    } else {
-        None
-    };
-
-    let mut events: VecDeque<LiveLine> = VecDeque::new();
-    let mut latest_ps: Option<Value> = None;
-    let mut scroll_offset = 0usize;
-    let mut auto_follow = true;
-    let mut sse_buf = String::new();
-    let mut cur_event = String::new();
-    let mut cur_data = String::new();
-    let mut key_buf = [0u8; 32];
-
-    if !interactive {
-        println!("Connected to live stream {url} (no past history, no disk store). Press Ctrl-C to stop.");
-    }
-
-    let mut dirty = true;
-    loop {
-        if interactive {
-            let (cols, rows) = terminal_size();
-            let header_est = latest_ps
-                .as_ref()
-                .map_or(2, |ps| render_ps_text(ps, cols).lines().count());
-            let body_rows = rows.saturating_sub(header_est + 3).max(4);
-            let max_scroll = events.len().saturating_sub(body_rows);
-            for act in poll_keys(&mut key_buf) {
-                dirty = true;
-                if apply_debug_key_action(
-                    act,
-                    &mut events,
-                    &mut scroll_offset,
-                    &mut auto_follow,
-                    max_scroll,
-                    body_rows,
-                ) {
-                    return Ok(());
-                }
-            }
-            if dirty {
-                draw_debug_tui(latest_ps.as_ref(), &events, scroll_offset, auto_follow)?;
-                dirty = false;
-            }
-        }
-
-        tokio::select! {
-            chunk = resp.chunk() => {
-                match chunk? {
-                    Some(bytes) => {
-                        sse_buf.push_str(&String::from_utf8_lossy(&bytes));
-                        while let Some(pos) = sse_buf.find('\n') {
-                            let line = sse_buf[..pos].trim_end_matches('\r').to_string();
-                            sse_buf.drain(..=pos);
-                            if line.is_empty() {
-                                if !cur_data.is_empty() {
-                                    if let Ok(val) = serde_json::from_str::<Value>(&cur_data) {
-                                        if cur_event == "tick" {
-                                            latest_ps = Some(val);
-                                            dirty = true;
-                                        } else if cur_event == "trace" {
-                                            let ev = LiveLine::from_value(&val);
-                                            if !interactive {
-                                                println!("{}", ev.render(140));
-                                            }
-                                            if events.len() >= MAX_LIVE_EVENTS {
-                                                events.pop_front();
-                                                scroll_offset = scroll_offset.saturating_sub(1);
-                                            }
-                                            events.push_back(ev);
-                                            dirty = true;
-                                        }
-                                    }
-                                    cur_event.clear();
-                                    cur_data.clear();
-                                }
-                            } else if let Some(ev) = line.strip_prefix("event:") {
-                                cur_event = ev.trim().to_string();
-                            } else if let Some(data) = line.strip_prefix("data:") {
-                                if !cur_data.is_empty() {
-                                    cur_data.push('\n');
-                                }
-                                cur_data.push_str(data.trim_start());
-                            }
-                        }
-                    }
-                    None => break,
-                }
-            }
-            _ = tokio::time::sleep(Duration::from_millis(40)) => {}
-        }
-    }
-    Ok(())
+    run_debug_unix_sock(&sock_path, no_tui).await
 }

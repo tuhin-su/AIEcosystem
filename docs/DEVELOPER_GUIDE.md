@@ -4,7 +4,7 @@ Welcome to the **AIEcosystem** Developer Guide. This document covers the system 
 
 Related references:
 - [README](../README.md) — Quickstart and project overview
-- [Python SDK Reference](PYTHON_SDK.md) — Pure-stdlib Python SDK (`Brain`, `ModelSet`, `APIClient`)
+- [Python SDK Reference](PYTHON_SDK.md) — Pure-stdlib Python SDK (`Brain`, `ModelSet`)
 - [Runtime Architecture](ARCHITECTURE.md) — Component summary and network boundaries
 - [Brain Structure Graph](BRAIN_STRUCTURE.md) — Visual architecture diagram and module map
 - [Operator Guide](GUIDE.md) & [Agent Backend Setup](AGENT_BACKEND.md)
@@ -19,14 +19,11 @@ AIEcosystem is designed as a **hardware-adaptive, multi-binary local inference e
 flowchart TB
     subgraph Clients["Client Surfaces"]
         PyDirect["Python SDK (Brain / ModelSet)"]
-        PyHttp["Python SDK (APIClient)"]
-        Rest["External OpenAI / Ollama Clients"]
         Cli["aieco CLI & Config TUI"]
     end
 
     subgraph Binaries["Multi-Binary Execution Layer"]
         Launcher["aieco (CLI / Launcher / TUI)"]
-        ApiBin["aieco-api (HTTP :7878 + Brain)"]
         BrainBin["aieco-brain (Standalone Brain + Unix IPC)"]
         SetupBin["aieco-setup (Runtimes & Service Unit)"]
     end
@@ -46,14 +43,10 @@ flowchart TB
     end
 
     PyDirect -->|"AF_UNIX data/brain.sock (0600)"| BrainBin
-    PyHttp -->|"HTTP :7878 + Bearer Token"| ApiBin
-    Rest -->|"HTTP :7878 + Bearer Token"| ApiBin
     Cli --> Launcher
-    Launcher -->|"api.enabled = false"| BrainBin
-    Launcher -->|"api.enabled = true"| ApiBin
+    Launcher -->|"brain.enabled = true"| BrainBin
     Launcher -->|"setup commands"| SetupBin
 
-    ApiBin --> Core
     BrainBin --> Core
     Core --> Gate --> IntBrain --> Planner
     Planner --> GPU1
@@ -71,23 +64,21 @@ Each responsibility is compiled into a focused binary sharing the core `aiecosys
 
 | Binary | Source | Purpose | Loaded Subsystems |
 | :--- | :--- | :--- | :--- |
-| `aieco` | [src/main.rs](file:///home/nic/AIEcosystem/src/main.rs) | CLI, config TUI, `enable`/`disable`, `--register`, `.xz` export/import, `ls`/`ps`/`debug`, completions, and `serve` launcher | Thin CLI + launcher (`exec`s `aieco-brain`, `aieco-api`, or `aieco-setup`) |
+| `aieco` | [src/main.rs](file:///home/nic/AIEcosystem/src/main.rs) | CLI, config TUI, `enable`/`disable`, `--register`, `.xz` export/import, `ls`/`ps`/`debug`, completions, and `serve` launcher | Thin CLI + launcher (`exec`s `aieco-brain` or `aieco-setup`) |
 | `aieco-brain` | [src/bin/aieco_brain.rs](file:///home/nic/AIEcosystem/src/bin/aieco_brain.rs) | Standalone Brain daemon + `data/brain.sock` (`0600`) Unix IPC | `config`, `hardware`, `runtime`, `onnx`, `security` (no HTTP/Axum) |
-| `aieco-api` | [src/bin/aieco_api.rs](file:///home/nic/AIEcosystem/src/bin/aieco_api.rs) | HTTP REST server (`ApiServer`) + Brain core | `communicator`, `config`, `hardware`, `runtime`, `onnx`, `security` |
 | `aieco-setup` | [src/bin/aieco_setup.rs](file:///home/nic/AIEcosystem/src/bin/aieco_setup.rs) | Runtime builder and systemd unit installer | `setup`, `config`, `security` (no ONNX/Axum/runtime) |
 
 ### Launcher Dispatch (`aieco serve`)
 When `aieco serve` starts, it reads `config/config.json`:
-1. `brain.enabled = false` and `api.enabled = false`: exits cleanly with status `0`.
-2. `brain.enabled = true` and `api.enabled = false`: `exec`s `aieco-brain` (zero HTTP code loaded).
-3. `api.enabled = true`: `exec`s `aieco-api` (serves HTTP; if `brain.enabled = false`, returns `503 brain_disabled` on inference routes).
+1. `brain.enabled = false`: exits cleanly with status `0`.
+2. `brain.enabled = true`: `exec`s `aieco-brain` (zero HTTP code loaded).
 
 ---
 
 ## 3. Codebase Organization (Single-Class-Per-File)
 
 - **`src/config/`**
-  - `engine/`: `EngineConfig`, `ApiConfig`, `BrainModulesConfig`
+  - `engine/`: `EngineConfig`, `BrainModulesConfig`, `LogConfig`, `StorageConfig`
   - `models/`: `ModelConfigOverride`, `ModelProfile`
 - **`src/hardware/`**
   - `enums/`: `GpuVendor`, `AllocationMode`
@@ -101,11 +92,8 @@ When `aieco serve` starts, it reads `config/config.json`:
   - `media/`: `ImageGenerationResult`, `ImageUpscaleResult`
   - `telemetry/`: `EngineRuntimeStatus`, `LiveDebugEvent`, `LiveProcessEntry`, `LivePsSnapshot`
   - `mod.rs`: `ModelSupervisor` orchestrator
-- **`src/communicator/`**
-  - `server/`: `ApiServer`, `ApiState`
-  - `mod.rs`: OpenAI (`/v1/*`) and Ollama (`/api/*`) route handlers
 - **`python/aiecosystem/`**
-  - `brain.py`, `unix_transport.py`, `models.py`, `components.py`, `types.py`, `api_client.py`, `__init__.py`
+  - `brain.py`, `unix_transport.py`, `models.py`, `components.py`, `types.py`, `catalog.py`, `__init__.py`
 
 ---
 

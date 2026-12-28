@@ -1,4 +1,3 @@
-pub mod communicator;
 pub mod completions;
 pub mod config;
 pub mod config_tui;

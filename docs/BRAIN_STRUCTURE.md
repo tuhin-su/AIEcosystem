@@ -7,13 +7,8 @@ flowchart TD
     Main["aieco serve (src/main.rs)"] --> Cfg["EngineConfig (src/config/engine/)"]
     Main --> Hw["HardwareProfile (src/hardware/)"]
     Cfg --> BrainCfg["BrainModulesConfig"]
-    Cfg --> ApiCfg["ApiConfig (enabled, openai_enabled, ollama_enabled)"]
-
-    ApiCfg -- "api.enabled = true" --> Api["ApiServer :7878 (src/communicator/server/)"]
-    Api --> State["ApiState (Arc ModelSupervisor, Bearer Token)"]
 
     Main -- "brain.enabled = true" --> Sup["Arc ModelSupervisor (src/runtime/mod.rs)"]
-    State --> Sup
     BrainCfg --> Sup
     Hw --> Sup
 
@@ -45,8 +40,7 @@ flowchart TD
 
 | Layer | Folder | Purpose |
 | --- | --- | --- |
-| Config | `src/config/engine/`, `src/config/models/` | `EngineConfig`, `ApiConfig`, `BrainModulesConfig`, `ModelConfigOverride`, `ModelProfile` |
+| Config | `src/config/engine/`, `src/config/models/` | `EngineConfig`, `BrainModulesConfig`, `ModelConfigOverride`, `ModelProfile` |
 | Hardware | `src/hardware/enums/`, `models/`, `telemetry/` | `HardwareProfile`, `GpuVendor`, `AllocationMode`, `GpuDevice`, `ModelFitAssessment`, `LiveGpuTelemetry`, `GamingStatus` |
 | Brain & Runtime | `src/runtime/brain/`, `enums/`, `manifest/`, `lifecycle/`, `media/`, `telemetry/` | `ModelSupervisor`, `InternalDelegationRequest`, `soul` (`SOUL.md`, `soul_memory.json`), `FlowTrace`, `PlacementTarget`, `OpenAiChatResponse`, `ManifestFile`, `ManifestModel`, leases, media & telemetry |
 | Logging | `src/logging.rs`, `src/config/engine/log_config.rs` | Conditional 5-level logger (`AiecoLogger`, `LogLevel`, lazy `LogSink`, `AiecoTracingLayer`, `FlowTrace` — not loaded when `log.enabled = false`) |
-| API Server | `src/communicator/server/` | `ApiServer`, `ApiState`, OpenAI (`/v1/*`) & Ollama (`/api/*`) endpoints |

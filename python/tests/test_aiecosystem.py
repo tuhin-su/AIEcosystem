@@ -89,7 +89,6 @@ capabilities = ["ocr"]
         json.dumps(
             {
                 "brain": {"enabled": True, "internal_brain": True},
-                "api": {"enabled": False, "http_bind": "127.0.0.1:7878", "token_file": "data/api-token"},
                 "data_dir": "data",
                 "manifest_path": "models/manifest.toml",
             }
@@ -436,9 +435,6 @@ class TestPythonSdk(unittest.TestCase):
             srv = _UnixMockServer(sock_path)
             try:
                 brain = Brain(home=home)
-                # Verify APIClient was never imported when using Brain
-                self.assertNotIn("aiecosystem.api_client", sys.modules)
-
                 self.assertTrue(brain.is_running())
                 self.assertEqual(brain.ps()["primary_model"], "primary_chat")
 
@@ -514,104 +510,6 @@ class TestPythonSdk(unittest.TestCase):
             finally:
                 srv.close()
 
-    def test_explicit_api_client_http_and_sse(self) -> None:
-        from aiecosystem import APIClient
-
-        seen_auth: list[str | None] = []
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *_args) -> None:
-                return
-
-            def do_GET(self) -> None:
-                seen_auth.append(self.headers.get("Authorization"))
-                if self.path == "/v1/models/minmap":
-                    body = json.dumps(
-                        {
-                            "minmap_path": "models/hf_minmap.toml",
-                            "count": 1,
-                            "installed_count": 0,
-                            "entries": [{"id": "qwen3_0_6b", "kind": "model", "installed": False}],
-                        }
-                    ).encode("utf-8")
-                else:
-                    body = json.dumps({"primary_model": "primary_chat"}).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(body)
-
-            def do_POST(self) -> None:
-                seen_auth.append(self.headers.get("Authorization"))
-                length = int(self.headers.get("Content-Length", "0"))
-                req = json.loads(self.rfile.read(length).decode("utf-8"))
-                if self.path == "/v1/chat/completions" and req.get("stream"):
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
-                    self.end_headers()
-                    self.wfile.write(
-                        b'data: {"choices":[{"delta":{"content":"hi "}}]}\n\n'
-                        b'data: {"choices":[{"delta":{"content":"there"}}]}\n\n'
-                        b"data: [DONE]\n\n"
-                    )
-                    return
-                if self.path == "/v1/chat/completions":
-                    body = json.dumps(
-                        {
-                            "model": req.get("model", "primary_chat"),
-                            "aieco_delegation_chain": ["nomic_embed"],
-                            "choices": [{"message": {"content": "api_ok"}, "finish_reason": "stop"}],
-                        }
-                    ).encode("utf-8")
-                elif self.path in ("/v1/models/pull", "/v1/models/download"):
-                    body = json.dumps(
-                        {
-                            "ok": True,
-                            "result": {
-                                "id": req.get("id") or "qwen3_0_6b",
-                                "kind": req.get("kind") or "model",
-                                "hf_repo": req.get("target"),
-                                "file": req.get("file") or "Qwen3-0.6B-Q4_K_M.gguf",
-                                "already_present": False,
-                                "registered_in_config": True,
-                                "capabilities": req.get("capabilities") or ["chat"],
-                            },
-                        }
-                    ).encode("utf-8")
-                elif self.path == "/v1/config/reload":
-                    body = json.dumps({"reloaded": True}).encode("utf-8")
-                else:
-                    body = json.dumps({}).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(body)
-
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            _make_fake_home(home)
-            httpd = HTTPServer(("127.0.0.1", 0), Handler)
-            t = threading.Thread(target=httpd.serve_forever, daemon=True)
-            t.start()
-            try:
-                port = httpd.server_address[1]
-                client = APIClient(base_url=f"http://127.0.0.1:{port}", token="tok123", home=home)
-                self.assertEqual(client.ps()["primary_model"], "primary_chat")
-                mm = client.minmap()
-                self.assertEqual(mm["entries"][0]["id"], "qwen3_0_6b")
-                pulled = client.pull("unsloth/Qwen3-0.6B-GGUF", quant="Q4_K_M")
-                self.assertEqual(pulled["hf_repo"], "unsloth/Qwen3-0.6B-GGUF")
-                self.assertEqual(client.download("qwen3_0_6b")["id"], "qwen3_0_6b")
-                res = client.chat("hi", model="primary_chat", temperature=0.3)
-                self.assertEqual(res.text, "api_ok")
-                self.assertEqual(res.delegation_chain, ["nomic_embed"])
-                streamed = "".join(client.stream("hi"))
-                self.assertEqual(streamed, "hi there")
-                self.assertTrue(all(a == "Bearer tok123" for a in seen_auth))
-            finally:
-                httpd.shutdown()
-                httpd.server_close()
-
     def test_external_provider_registration_and_secret_isolation(self) -> None:
         from aiecosystem import Brain
 
@@ -669,9 +567,6 @@ class TestPythonSdk(unittest.TestCase):
                 self.assertEqual(custom_info.base_url, "https://api.x.ai/v1")
 
     def test_image_result_passed_directly_between_models_without_save(self) -> None:
-        import base64
-        from aiecosystem import APIClient
-
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             _make_fake_home(home)
@@ -745,75 +640,6 @@ class TestPythonSdk(unittest.TestCase):
                 self.assertEqual(pipe_vision[1].text, "[primary_chat] What is in this picture? [image]")
             finally:
                 srv.close()
-
-        # Also verify APIClient accepts ImageResult directly without saving to disk
-        seen_paths: list[str] = []
-
-        class ApiHandler(BaseHTTPRequestHandler):
-            def log_message(self, *_args) -> None:
-                return
-
-            def do_POST(self) -> None:
-                seen_paths.append(self.path)
-                length = int(self.headers.get("Content-Length", "0"))
-                req = json.loads(self.rfile.read(length).decode("utf-8"))
-                if self.path == "/v1/images/generations":
-                    refs = req.get("ref_images") or []
-                    out_bytes = b"HTTP_GEN_PNG" if not refs else f"HTTP_EDITED:{refs[0]['data']}".encode("ascii")
-                    body = json.dumps({
-                        "model": "qwen_image_edit",
-                        "data": [{"b64_json": base64.b64encode(out_bytes).decode("ascii")}],
-                    }).encode("utf-8")
-                elif self.path == "/v1/images/upscale":
-                    raw_b64 = req["image"]["data"]
-                    body = json.dumps({
-                        "model": "ultrasharp_upscale",
-                        "data": [{"b64_json": raw_b64}],
-                        "input_width": 512,
-                        "input_height": 512,
-                        "output_width": 2048,
-                        "output_height": 2048,
-                    }).encode("utf-8")
-                else:
-                    body = json.dumps({
-                        "model": "primary_chat",
-                        "choices": [{"message": {"content": "http_vision_ok"}, "finish_reason": "stop"}],
-                    }).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(body)
-
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            _make_fake_home(home)
-            httpd = HTTPServer(("127.0.0.1", 0), ApiHandler)
-            t = threading.Thread(target=httpd.serve_forever, daemon=True)
-            t.start()
-            try:
-                port = httpd.server_address[1]
-                client = APIClient(base_url=f"http://127.0.0.1:{port}", token="tok", home=home)
-                img = ImageGenModel(client, "qwen_image_edit").generate("city")
-                self.assertIsNone(img.output_path)
-                edited_http = ImageGenModel(client, "qwen_image_edit").edit(img, "turn into rainy night")
-                expected_http_b64 = base64.b64encode(b"HTTP_GEN_PNG").decode("ascii")
-                self.assertEqual(bytes(edited_http), f"HTTP_EDITED:{expected_http_b64}".encode("ascii"))
-                up = UpscaleModel(client).upscale(img)
-                self.assertEqual(bytes(up), b"HTTP_GEN_PNG")
-                vis = ChatModel(client, "primary_chat").ask("Describe", images=[up])
-                self.assertEqual(vis.text, "http_vision_ok")
-                self.assertEqual(
-                    seen_paths,
-                    [
-                        "/v1/images/generations",
-                        "/v1/images/generations",
-                        "/v1/images/upscale",
-                        "/v1/chat/completions",
-                    ],
-                )
-            finally:
-                httpd.shutdown()
-                httpd.server_close()
 
     def test_full_model_capabilities_exposed_in_sdk(self) -> None:
         from aiecosystem import FeaturesResult, SegmentResult
@@ -943,7 +769,7 @@ class TestPythonSdk(unittest.TestCase):
                 srv.close()
 
     def test_soul_persona_and_memory_management(self) -> None:
-        from aiecosystem import APIClient, SoulMemoryEntry, SoulSnapshot
+        from aiecosystem import SoulMemoryEntry, SoulSnapshot
 
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
@@ -978,81 +804,8 @@ class TestPythonSdk(unittest.TestCase):
             finally:
                 srv.close()
 
-        soul_state = {"soul_md": "# HTTP Soul", "memories": []}
-
-        class SoulApiHandler(BaseHTTPRequestHandler):
-            def log_message(self, *_args) -> None:
-                return
-
-            def _send(self, payload: dict) -> None:
-                raw = json.dumps(payload).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(raw)
-
-            def do_GET(self) -> None:
-                if self.path == "/v1/brain/soul":
-                    self._send({
-                        "enabled": True,
-                        "soul_path": "config/SOUL.md",
-                        "memory_path": "data/soul_memory.json",
-                        "soul_md": soul_state["soul_md"],
-                        "self_state": "- Active Voice: primary_chat",
-                        "memories": list(soul_state["memories"]),
-                    })
-
-            def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length", "0"))
-                req = json.loads(self.rfile.read(length).decode("utf-8"))
-                if self.path == "/v1/brain/soul":
-                    soul_state["soul_md"] = req["soul_md"]
-                    self._send({
-                        "enabled": True,
-                        "soul_path": "config/SOUL.md",
-                        "memory_path": "data/soul_memory.json",
-                        "soul_md": soul_state["soul_md"],
-                        "self_state": "- Active Voice: primary_chat",
-                        "memories": list(soul_state["memories"]),
-                    })
-                elif self.path == "/v1/brain/soul/remember":
-                    entry = {
-                        "ts": "2026-12-15T00:00:00Z",
-                        "kind": req.get("kind", "reflection"),
-                        "model": req.get("model", "primary_chat"),
-                        "note": req["note"],
-                    }
-                    soul_state["memories"].append(entry)
-                    self._send({"added": True, "entry": entry, "memories": list(soul_state["memories"])})
-
-            def do_DELETE(self) -> None:
-                if self.path == "/v1/brain/soul/memory":
-                    soul_state["memories"].clear()
-                    self._send({"cleared": True, "memories": []})
-
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            _make_fake_home(home)
-            httpd = HTTPServer(("127.0.0.1", 0), SoulApiHandler)
-            t = threading.Thread(target=httpd.serve_forever, daemon=True)
-            t.start()
-            try:
-                port = httpd.server_address[1]
-                client = APIClient(base_url=f"http://127.0.0.1:{port}", token="tok", home=home)
-                self.assertEqual(client.soul.read(), "# HTTP Soul")
-                client.soul.write("# HTTP Updated Soul")
-                self.assertEqual(client.soul.read(), "# HTTP Updated Soul")
-                mems = client.soul.remember("Remember over HTTP", kind="fact")
-                self.assertEqual(len(mems), 1)
-                self.assertEqual(mems[0].kind, "fact")
-                client.soul.forget_all()
-                self.assertEqual(client.soul.memories(), [])
-            finally:
-                httpd.shutdown()
-                httpd.server_close()
-
     def test_five_level_log_system_and_readable_flow_logs(self) -> None:
-        from aiecosystem import APIClient, LogSnapshot
+        from aiecosystem import LogSnapshot
 
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
@@ -1092,81 +845,6 @@ class TestPythonSdk(unittest.TestCase):
                 self.assertTrue(brain.config.get_flag("log.enabled"))
             finally:
                 srv.close()
-
-        log_state = {"enabled": True, "level": "info", "lines": ["2026-12-15 [INFO ] flow | REQ#0001 request -> primary"]}
-
-        class LogApiHandler(BaseHTTPRequestHandler):
-            def log_message(self, *_args) -> None:
-                return
-
-            def _send(self, payload: dict) -> None:
-                raw = json.dumps(payload).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(raw)
-
-            def do_GET(self) -> None:
-                if self.path.startswith("/v1/logs"):
-                    lvl_map = {"error": 1, "warn": 2, "info": 3, "debug": 4, "trace": 5}
-                    self._send({
-                        "enabled": log_state["enabled"],
-                        "loaded": log_state["enabled"],
-                        "level": log_state["level"],
-                        "level_num": lvl_map.get(log_state["level"], 3),
-                        "console": True,
-                        "dir": "data/logs",
-                        "file": "data/logs/aieco.log",
-                        "exists": True,
-                        "size_bytes": 64,
-                        "lines": list(log_state["lines"]) if log_state["enabled"] else [],
-                    })
-
-            def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length", "0"))
-                req = json.loads(self.rfile.read(length).decode("utf-8"))
-                if self.path == "/v1/logs/config":
-                    if "enabled" in req:
-                        log_state["enabled"] = bool(req["enabled"])
-                    if "level" in req:
-                        log_state["level"] = str(req["level"])
-                    lvl_map = {"error": 1, "warn": 2, "info": 3, "debug": 4, "trace": 5}
-                    self._send({
-                        "enabled": log_state["enabled"],
-                        "loaded": log_state["enabled"],
-                        "level": log_state["level"],
-                        "level_num": lvl_map.get(log_state["level"], 3),
-                        "console": True,
-                        "dir": "data/logs",
-                        "file": "data/logs/aieco.log",
-                        "exists": True,
-                        "size_bytes": 64,
-                        "lines": list(log_state["lines"]) if log_state["enabled"] else [],
-                    })
-
-            def do_DELETE(self) -> None:
-                if self.path == "/v1/logs":
-                    log_state["lines"].clear()
-                    self._send({"cleared": True})
-
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            _make_fake_home(home)
-            httpd = HTTPServer(("127.0.0.1", 0), LogApiHandler)
-            t = threading.Thread(target=httpd.serve_forever, daemon=True)
-            t.start()
-            try:
-                port = httpd.server_address[1]
-                client = APIClient(base_url=f"http://127.0.0.1:{port}", token="tok", home=home)
-                snap = client.logs.set_level(4)
-                self.assertEqual(snap.level, "debug")
-                self.assertEqual(snap.level_num, 4)
-                self.assertFalse(client.logs.disable().loaded)
-                client.logs.clear()
-                self.assertEqual(client.logs.tail(), [])
-            finally:
-                httpd.shutdown()
-                httpd.server_close()
 
     def test_hermes_fullbrain_plugin_uses_unix_ipc_without_api(self) -> None:
         integrations_root = Path(__file__).resolve().parents[2] / "integrations" / "hermes-fullbrain"
@@ -1271,7 +949,7 @@ capabilities = ["ocr", "vision"]
             try:
                 brain = Brain(home=home)
 
-                # Native Unix IPC streaming matches APIClient.stream
+                # Native Unix IPC streaming
                 chunks = list(brain.stream("hello stream", model="primary_chat"))
                 self.assertEqual("".join(chunks), "[primary_chat] hello stream")
 
@@ -1329,7 +1007,6 @@ capabilities = ["ocr", "vision"]
 
     def test_typed_catalog_and_dynamic_suggestions(self) -> None:
         from aiecosystem import (
-            APIClient,
             Brain,
             Capabilities,
             LogLevels,
@@ -1391,8 +1068,6 @@ capabilities = ["ocr", "vision"]
             brain = Brain(home=home)
             self.assertIn("my_pulled_model", brain.models.suggest("my_pulled"))
             self.assertIn("custom_imported_lora", brain.suggest("loras", "custom")["loras"])
-            client = APIClient(home=home, token="tok")
-            self.assertIn("my_pulled_model", client.suggest("models", "my_pulled")["models"])
 
             # Verify LoRA safetensors architecture filtering & sharing in Python suggestions
             import struct

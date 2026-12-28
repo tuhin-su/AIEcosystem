@@ -23,12 +23,12 @@ def resolve_engine_home(explicit: str | Path | None = None) -> Path:
     cwd = Path.cwd()
     if (cwd / "models/manifest.toml").is_file():
         return cwd
-    pkg_repo = Path(__file__).resolve().parent.parent.parent
-    if (pkg_repo / "models/manifest.toml").is_file():
-        return pkg_repo
     opt = Path("/opt/aiecosystem")
     if (opt / "models/manifest.toml").is_file():
         return opt
+    pkg_repo = Path(__file__).resolve().parent.parent.parent
+    if (pkg_repo / "models/manifest.toml").is_file():
+        return pkg_repo
     return cwd
 
 

@@ -18,9 +18,6 @@ pub const CONFIG_BOOL_KEYS: &[(&str, &str)] = &[
     ("brain.upscale", "Image upscaling (ESRGAN) module"),
     ("brain.segmentation", "ONNX segmentation (CPSAM) module"),
     ("brain.visual_features", "ONNX visual features (DINOv2) module"),
-    ("api.enabled", "Master switch for HTTP API server"),
-    ("api.openai_enabled", "OpenAI-compatible /v1/* endpoints"),
-    ("api.ollama_enabled", "Ollama-compatible /api/* endpoints"),
     ("log.enabled", "Enable 5-level file & console logging (not loaded when false)"),
     ("log.console", "Mirror log lines to stderr in server processes"),
     ("storage.save_media_to_disk", "Persist generated/upscaled/mask images to data/ on disk (false = RAM only)"),
@@ -44,9 +41,6 @@ pub fn get_config_flag(cfg: &EngineConfig, key: &str) -> Option<bool> {
         "brain.upscale" => Some(cfg.brain.upscale),
         "brain.segmentation" => Some(cfg.brain.segmentation),
         "brain.visual_features" => Some(cfg.brain.visual_features),
-        "api.enabled" => Some(cfg.api.enabled),
-        "api.openai_enabled" => Some(cfg.api.openai_enabled),
-        "api.ollama_enabled" => Some(cfg.api.ollama_enabled),
         "log.enabled" => Some(cfg.log.enabled),
         "log.console" => Some(cfg.log.console),
         "storage.save_media_to_disk" => Some(cfg.storage.save_media_to_disk),
@@ -80,14 +74,6 @@ pub fn set_config_flag(cfg: &mut EngineConfig, key: &str, value: bool) -> Result
         "brain.all" => {
             for (k, _) in CONFIG_BOOL_KEYS {
                 if k.starts_with("brain.") {
-                    set_single_flag(cfg, k, value)?;
-                    changed.push(format!("{k}={value}"));
-                }
-            }
-        }
-        "api.all" => {
-            for (k, _) in CONFIG_BOOL_KEYS {
-                if k.starts_with("api.") {
                     set_single_flag(cfg, k, value)?;
                     changed.push(format!("{k}={value}"));
                 }
@@ -151,9 +137,6 @@ fn set_single_flag(cfg: &mut EngineConfig, key: &str, value: bool) -> Result<()>
         "brain.upscale" => cfg.brain.upscale = value,
         "brain.segmentation" => cfg.brain.segmentation = value,
         "brain.visual_features" => cfg.brain.visual_features = value,
-        "api.enabled" => cfg.api.enabled = value,
-        "api.openai_enabled" => cfg.api.openai_enabled = value,
-        "api.ollama_enabled" => cfg.api.ollama_enabled = value,
         "log.enabled" => cfg.log.enabled = value,
         "log.console" => cfg.log.console = value,
         "storage.save_media_to_disk" => cfg.storage.save_media_to_disk = value,
@@ -162,7 +145,7 @@ fn set_single_flag(cfg: &mut EngineConfig, key: &str, value: bool) -> Result<()>
         "disable_thinking" => cfg.disable_thinking = Some(value),
         "concise_responses" => cfg.concise_responses = Some(value),
         _ => bail!(
-            "Unknown config key '{key}'. Valid keys: {}, all, brain.all, api.all, model:<id>",
+            "Unknown config key '{key}'. Valid keys: {}, all, brain.all, log.all, model:<id>",
             CONFIG_BOOL_KEYS
                 .iter()
                 .map(|(k, _)| *k)
@@ -346,11 +329,11 @@ mod tests {
         set_config_flag(&mut cfg, "brain.ocr", false).unwrap();
         assert_eq!(get_config_flag(&cfg, "brain.ocr"), Some(false));
 
-        set_config_flag(&mut cfg, "api.all", false).unwrap();
-        assert!(!cfg.api.enabled && !cfg.api.openai_enabled && !cfg.api.ollama_enabled);
+        set_config_flag(&mut cfg, "log.all", false).unwrap();
+        assert!(!cfg.log.enabled && !cfg.log.console);
 
         set_config_flag(&mut cfg, "all", true).unwrap();
-        assert!(cfg.api.enabled && cfg.brain.enabled && cfg.single_model_mode);
+        assert!(cfg.log.enabled && cfg.brain.enabled && cfg.single_model_mode);
 
         set_config_flag(&mut cfg, "model:qwen_image_edit", false).unwrap();
         assert!(cfg.disabled_models.contains(&"qwen_image_edit".to_string()));

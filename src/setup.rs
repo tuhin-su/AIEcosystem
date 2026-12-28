@@ -31,7 +31,6 @@ pub fn prepare_install(_source: &Path, install_home: &Path) -> Result<()> {
     fs::create_dir_all(parent)?;
 
     let mut config = EngineConfig::load_existing_or_default(&config_path).unwrap_or_default();
-    config.api.token_file = install_home.join("data/api-token");
     config.data_dir = install_home.join("data");
     config.manifest_path = if config.manifest_path.is_absolute() {
         config.manifest_path
@@ -69,7 +68,7 @@ pub fn write_service_unit(install_home: &Path, unit_path: &Path) -> Result<()> {
     let unit_path = absolute_path(unit_path)?;
     let release_dir = install_home.join("target/release");
     let binary = release_dir.join("aieco");
-    for name in ["aieco", "aieco-brain", "aieco-api", "aieco-setup"] {
+    for name in ["aieco", "aieco-brain", "aieco-setup"] {
         let bin = release_dir.join(name);
         if !bin.is_file() {
             bail!("Installed binary '{name}' is missing: {}", bin.display());

@@ -13,13 +13,6 @@
     "segmentation": true,
     "visual_features": true
   },
-  "api": {
-    "enabled": false,
-    "openai_enabled": true,
-    "ollama_enabled": true,
-    "http_bind": "127.0.0.1:7878",
-    "token_file": "data/api-token"
-  },
   "log": {
     "enabled": true,
     "level": "info",
@@ -37,5 +30,121 @@
   "hardware_profile_path": "config/hardware_profile.toml",
   "secrets_file": "config/secrets.json",
   "soul_path": "config/SOUL.md",
-  "single_model_mode": false
+  "single_model_mode": false,
+  "models": {
+    "flux_3_klein": {
+      "enabled": true,
+      "backend": "stable_diffusion",
+      "path": "models/imported/flux_3_klein/flux1-schnell-q4_k.gguf",
+      "capabilities": [
+        "image_generation"
+      ],
+      "purpose": "Registered gguf model (flux_3_klein)",
+      "size_mib": 6565.672760009766,
+      "recommended_ctx": 16384,
+      "gpu_layers": -1
+    },
+    "qwen3_0_6b": {
+      "enabled": true,
+      "backend": "llama",
+      "path": "models/imported/qwen3_0_6b/qwen3-0.6b-abliterated-q4_k_m.gguf",
+      "capabilities": [
+        "chat"
+      ],
+      "purpose": "Registered gguf model (qwen3_0_6b)",
+      "size_mib": 378.3268127441406,
+      "recommended_ctx": 16384,
+      "gpu_layers": -1
+    },
+    "qwen3_14b_heavy": {
+      "enabled": true,
+      "backend": "llama",
+      "path": "models/imported/qwen3_14b_heavy/huihui-ai_Qwen3-14B-abliterated-Q4_K_M.gguf",
+      "capabilities": [
+        "chat"
+      ],
+      "purpose": "Registered gguf model (qwen3_14b_heavy)",
+      "size_mib": 8584.737365722656,
+      "recommended_ctx": 16384,
+      "gpu_layers": -1
+    },
+    "qwen3_vl_4b_primary": {
+      "enabled": true,
+      "backend": "llama",
+      "path": "models/imported/qwen3_vl_4b_primary/Huihui-Qwen3-VL-4B-Instruct-abliterated-Q4_K_M.gguf",
+      "capabilities": [
+        "chat"
+      ],
+      "purpose": "Registered gguf model (qwen3_vl_4b_primary)",
+      "size_mib": 2381.5939331054688,
+      "recommended_ctx": 16384,
+      "gpu_layers": -1,
+      "mmproj_path": ""
+    },
+    "qwen3_vl_8b_thinking": {
+      "enabled": true,
+      "backend": "llama",
+      "path": "models/imported/qwen3_vl_8b_thinking/Huihui-Qwen3-VL-8B-Thinking-abliterated-Q4_K_M.gguf",
+      "capabilities": [
+        "chat",
+        "thinking"
+      ],
+      "purpose": "Registered gguf model (qwen3_vl_8b_thinking)",
+      "size_mib": 4794.869567871094,
+      "recommended_ctx": 16384,
+      "gpu_layers": -1,
+      "mmproj_path": ""
+    },
+    "ultrasharp_upscale": {
+      "enabled": true,
+      "backend": "upscale",
+      "path": "models/imported/ultrasharp_upscale/4x-UltraSharp.pth",
+      "capabilities": [
+        "upscale"
+      ],
+      "purpose": "Registered pth model (ultrasharp_upscale)",
+      "size_mib": 63.85989952087402,
+      "recommended_ctx": 0
+    },
+    "unlimited_ocr_2": {
+      "enabled": true,
+      "backend": "llama_ocr2",
+      "path": "models/imported/unlimited_ocr_2/unlimited-ocr-2-q4_k-mix.gguf",
+      "capabilities": [
+        "ocr",
+        "vision"
+      ],
+      "purpose": "Registered gguf model (unlimited_ocr_2)",
+      "size_mib": 2188.7164916992188,
+      "recommended_ctx": 8192,
+      "gpu_layers": 16,
+      "mmproj_path": ""
+    },
+    "cpsam_segmentation": {
+      "enabled": true,
+      "backend": "onnx",
+      "path": "models/imported/cpsam_segmentation/weights.bin",
+      "capabilities": [
+        "segmentation"
+      ]
+    },
+    "dinov2_features": {
+      "enabled": true,
+      "backend": "onnx",
+      "path": "models/imported/dinov2_features/weights.bin",
+      "capabilities": [
+        "visual_features"
+      ]
+    },
+    "nomic_embed": {
+      "enabled": true,
+      "backend": "llama",
+      "path": "models/imported/nomic_embed/weights.bin",
+      "capabilities": [
+        "embeddings"
+      ]
+    }
+  },
+  "disabled_models": [],
+  "primary_model": "qwen3_vl_4b_primary"
 }

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "aiecosystem"
 version = "0.1.0"
-description = "Pure-stdlib Python SDK for AIEcosystem local Brain (Unix IPC) and explicit APIClient (HTTP)"
+description = "Pure-stdlib Python SDK for AIEcosystem local Brain (Unix IPC)"
 requires-python = ">=3.10"
 dependencies = []
 

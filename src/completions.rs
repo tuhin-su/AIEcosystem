@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 pub fn generate_bash_completion() -> String {
     let mut keys: Vec<&str> = CONFIG_BOOL_KEYS.iter().map(|(k, _)| *k).collect();
-    keys.extend(["all", "brain.all", "api.all", "log.all"]);
+    keys.extend(["all", "brain.all", "log.all"]);
     let keys_joined = keys.join(" ");
 
     format!(
@@ -108,7 +108,7 @@ complete -F _aieco_completions aieco
 
 pub fn generate_zsh_completion() -> String {
     let mut keys: Vec<&str> = CONFIG_BOOL_KEYS.iter().map(|(k, _)| *k).collect();
-    keys.extend(["all", "brain.all", "api.all", "log.all"]);
+    keys.extend(["all", "brain.all", "log.all"]);
     let keys_joined = keys.join(" ");
 
     format!(
@@ -234,7 +234,7 @@ mod tests {
         let bash = generate_bash_completion();
         assert!(bash.contains("complete -F _aieco_completions aieco"));
         assert!(bash.contains("brain.ocr"));
-        assert!(bash.contains("api.enabled"));
+        assert!(bash.contains("log.enabled"));
         assert!(bash.contains("--register"));
 
         let zsh = generate_zsh_completion();

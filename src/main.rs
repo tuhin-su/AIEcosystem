@@ -1,5 +1,4 @@
 use aiecosystem::{
-    communicator::{ApiState, start_communicator},
     completions, config_tui,
     config::{EngineConfig, ExternalProviderKind, LogLevel, SecretStore, resolve_engine_home},
     hardware::HardwareProfile,
@@ -16,19 +15,18 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
     name = "aieco",
     version,
-    about = "Unified local multi-model Brain & inference engine (Unix IPC + optional OpenAI/Ollama HTTP APIs)",
+    about = "Unified local multi-model Brain & inference engine (Unix IPC)",
     after_help = "\
 COMMAND GROUPS:
   Engine & Monitoring:
-    serve        Run the background model engine (`aieco-brain` / `aieco-api`)
-    status       Dashboard of Brain, API, runtime hardware, and model readiness
+    serve        Run the background model engine (`aieco-brain`)
+    status       Dashboard of Brain, runtime hardware, and model readiness
     ls / ps      Inventory of configured/pulled models and live GPU/RAM usage
     debug        Interactive real-time monitor (zero disk history)
     log          View or configure 5-level structured flow logs
@@ -171,16 +169,16 @@ enum Commands {
         /// Registered chat model ID.
         model_id: String,
     },
-    /// Interactive TUI to enable or disable Brain, API, and runtime boolean config flags.
+    /// Interactive TUI to enable or disable Brain and runtime boolean config flags.
     Config,
-    /// Enable a config flag (or open TUI if no key is given; supports 'all', 'brain.all', 'api.all', 'model:<id>').
+    /// Enable a config flag (or open TUI if no key is given; supports 'all', 'brain.all', 'log.all', 'model:<id>').
     Enable {
-        /// Config key to set to true (e.g. brain.ocr, brain.external, api.enabled, all).
+        /// Config key to set to true (e.g. brain.ocr, brain.external, log.enabled, all).
         key: Option<String>,
     },
-    /// Disable a config flag (or open TUI if no key is given; supports 'all', 'brain.all', 'api.all', 'model:<id>').
+    /// Disable a config flag (or open TUI if no key is given; supports 'all', 'brain.all', 'log.all', 'model:<id>').
     Disable {
-        /// Config key to set to false (e.g. api.enabled, brain.external, all).
+        /// Config key to set to false (e.g. log.enabled, brain.external, all).
         key: Option<String>,
     },
     /// Register and manage external API model providers (NVIDIA, OpenRouter, Anthropic, Google, ...).
@@ -791,7 +789,6 @@ async fn main() -> Result<()> {
         HardwareProfile::load_or_probe(&config.hardware_profile_path, cli.hardware_update)?;
     let supervisor = ModelSupervisor::load(home.clone(), &config, hardware)?;
     supervisor.set_config_path(&config_path);
-    let api_token = config.load_or_create_api_token()?;
 
     match command {
         Commands::Ls { .. }
@@ -1026,15 +1023,7 @@ async fn main() -> Result<()> {
                         "brain": config.brain,
                         "log": config.log,
                         "shared_loras_usable": lora_count,
-                        "api": {
-                            "enabled": config.api.enabled,
-                            "openai_enabled": config.api.openai_enabled,
-                            "ollama_enabled": config.api.ollama_enabled,
-                            "url": format!("http://{}", config.api.http_bind),
-                            "openai_base_url": format!("http://{}/v1", config.api.http_bind),
-                            "ollama_base_url": format!("http://{}", config.api.http_bind),
-                            "token_file": config.api.token_file,
-                        },
+                        "ipc_socket": config.data_dir.join("brain.sock"),
                         "models": models,
                     }))?
                 );
@@ -1047,17 +1036,10 @@ async fn main() -> Result<()> {
                     "  Brain      : enabled={} | coupled={} | soul={} | shared_loras={}",
                     config.brain.enabled, config.brain.internal_brain, config.brain.soul, lora_count
                 );
-                if config.api.enabled {
-                    println!(
-                        "  HTTP API   : enabled (OpenAI=http://{}/v1, Ollama=http://{})",
-                        config.api.http_bind, config.api.http_bind
-                    );
-                } else {
-                    println!(
-                        "  HTTP API   : disabled (non-API Brain IPC at {}/brain.sock)",
-                        config.data_dir.display()
-                    );
-                }
+                println!(
+                    "  IPC        : {}/brain.sock",
+                    config.data_dir.display()
+                );
                 println!(
                     "  Logs       : enabled={} | level={}",
                     config.log.enabled, config.log.level
@@ -1072,17 +1054,12 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Serve { no_model_boot } => {
-            if !config.brain.enabled && !config.api.enabled {
+            if !config.brain.enabled {
                 tracing::warn!(
-                    "Both brain.enabled and api.enabled are false in config.json; nothing to serve, stopping cleanly."
+                    "brain.enabled is false in config.json; nothing to serve, stopping cleanly."
                 );
                 return Ok(());
             }
-            let target_bin = if !config.api.enabled {
-                "aieco-brain"
-            } else {
-                "aieco-api"
-            };
             let mut forward_args = vec![
                 "--home".to_string(),
                 home.display().to_string(),
@@ -1092,51 +1069,25 @@ async fn main() -> Result<()> {
             if no_model_boot {
                 forward_args.push("--no-model-boot".to_string());
             }
-            try_exec_sibling_binary(target_bin, &forward_args);
+            try_exec_sibling_binary("aieco-brain", &forward_args);
             if let Some(logger) = logging::init_process_logging(&config.log, true)? {
                 supervisor.set_logger(Some(logger));
             }
 
-            if !config.api.enabled {
-                tracing::info!(
-                    "HTTP API is disabled in config.json (api.enabled = false); Brain core will run locally without binding an API port."
-                );
-            }
-            if !config.brain.enabled {
-                tracing::warn!(
-                    "Brain core is disabled in config.json (brain.enabled = false); running API control-plane only without loading models."
-                );
-            } else if !no_model_boot && supervisor.always_load_when_idle {
+            if !no_model_boot && supervisor.always_load_when_idle {
                 let gaming = supervisor.poll_lifecycle_tick();
                 if !gaming.active
                     && let Err(error) = supervisor.ensure_gpu_model(&supervisor.primary_model_id())
                 {
-                    tracing::warn!("Primary model will load on first API request: {error}");
+                    tracing::warn!("Primary model will load on demand: {error}");
                 }
             } else {
                 tracing::info!(
-                    "On-demand Ollama lifecycle active (always_load_when_idle={}, idle_unload_secs={}s); waiting for requests with zero idle model load.",
+                    "On-demand lifecycle active (always_load_when_idle={}, idle_unload_secs={}s); waiting for requests with zero idle model load.",
                     supervisor.always_load_when_idle,
                     supervisor.idle_unload_secs
                 );
             }
-
-            let bind = config.api.http_bind.clone();
-            let output_dir = config.data_dir.clone();
-            let api_enabled = config.api.enabled;
-            let state = ApiState {
-                supervisor: supervisor.clone(),
-                token: Arc::from(api_token),
-                output_dir,
-                api_config: config.api.clone(),
-            };
-            let mut server = tokio::spawn(async move {
-                if api_enabled {
-                    start_communicator(state, &bind).await
-                } else {
-                    std::future::pending::<Result<()>>().await
-                }
-            });
 
             let poll_secs = supervisor
                 .manifest
@@ -1150,16 +1101,11 @@ async fn main() -> Result<()> {
 
             loop {
                 tokio::select! {
-                    result = &mut server => {
-                        result??;
-                        anyhow::bail!("API listener stopped unexpectedly");
-                    }
                     _ = shutdown_signal() => break,
                     _ = gaming_tick.tick() => { supervisor.poll_lifecycle_tick(); }
                 }
             }
             tracing::info!("AIEcosystem brain service stopping.");
-            server.abort();
             supervisor.shutdown_all();
         }
         Commands::BuildOcrRuntime { .. }

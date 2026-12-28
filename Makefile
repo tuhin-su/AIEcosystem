@@ -8,12 +8,10 @@ USER_UNIT ?= $(HOME)/.config/systemd/user/aiecosystem.service
 OPT_HOME ?= /opt/aiecosystem
 OPT_AIECO := $(OPT_HOME)/target/release/aieco
 OPT_AIECO_BRAIN := $(OPT_HOME)/target/release/aieco-brain
-OPT_AIECO_API := $(OPT_HOME)/target/release/aieco-api
 OPT_AIECO_SETUP := $(OPT_HOME)/target/release/aieco-setup
 SUDO ?= sudo
 AIECO := $(APP_HOME)/target/release/aieco
 AIECO_BRAIN := $(APP_HOME)/target/release/aieco-brain
-AIECO_API := $(APP_HOME)/target/release/aieco-api
 AIECO_SETUP := $(APP_HOME)/target/release/aieco-setup
 
 .DEFAULT_GOAL := help
@@ -23,8 +21,8 @@ all: build
 
 help:
 	@echo "AIEcosystem local brain service (runs as $(RUN_USER), UID:GID $(RUN_UID):$(RUN_GID)):"
-	@echo "  make check            - Check the Rust service offline"
-	@echo "  make build            - Build multi-binary release (aieco, aieco-brain, aieco-api, aieco-setup)"
+	@echo "  make check            - Check the Rust service (offline if cached, online otherwise)"
+	@echo "  make build            - Build multi-binary release (aieco, aieco-brain, aieco-setup)"
 	@echo "  make ocr-runtime      - Build the pinned llama.cpp patch for Unlimited OCR 2"
 	@echo "  make onnx-runtime     - Prepare the pinned native ONNX Runtime library"
 	@echo "  make install          - Install the brain, every model, and all model runtimes under $(OPT_HOME)"
@@ -42,10 +40,18 @@ check-user:
 	fi
 
 check: check-user
-	$(CARGO) check --offline
+	@if $(CARGO) metadata --offline --format-version 1 >/dev/null 2>&1; then \
+		$(CARGO) check --offline; \
+	else \
+		$(CARGO) check; \
+	fi
 
 build: check-user
-	$(CARGO) build --release --offline --bins
+	@if $(CARGO) metadata --offline --format-version 1 >/dev/null 2>&1; then \
+		$(CARGO) build --release --offline --bins; \
+	else \
+		$(CARGO) build --release --bins; \
+	fi
 
 ocr-runtime: check-user build
 	$(AIECO_SETUP) --home "$(APP_HOME)" build-ocr-runtime --output "$(APP_HOME)/runtimes/llama.cpp/llama-ocr2"
@@ -61,7 +67,7 @@ clean-old: check-user
 	-systemctl --user disable --now aiecosystem.service 2>/dev/null || true
 	@if [ -e "$(USER_UNIT)" ] || [ -L "$(USER_UNIT)" ]; then rm -f "$(USER_UNIT)"; fi
 	-systemctl --user daemon-reload 2>/dev/null || true
-	@rm -f "$(BIN_DIR)/aieco" "$(BIN_DIR)/aieco-brain" "$(BIN_DIR)/aieco-api" "$(BIN_DIR)/aieco-setup"
+	@rm -f "$(BIN_DIR)/aieco" "$(BIN_DIR)/aieco-brain" "$(BIN_DIR)/aieco-setup"
 
 install: build optional-runtimes
 	@command -v rsync >/dev/null || { echo "rsync is required to install the brain assets." >&2; exit 1; }
@@ -79,14 +85,12 @@ install: build optional-runtimes
 	$(SUDO) rsync -a --delete --delete-excluded "$(APP_HOME)/runtimes/" "$(OPT_HOME)/runtimes/"
 	$(SUDO) install -m 755 "$(AIECO)" "$(OPT_AIECO)"
 	$(SUDO) install -m 755 "$(AIECO_BRAIN)" "$(OPT_AIECO_BRAIN)"
-	$(SUDO) install -m 755 "$(AIECO_API)" "$(OPT_AIECO_API)"
 	$(SUDO) install -m 755 "$(AIECO_SETUP)" "$(OPT_AIECO_SETUP)"
 	$(SUDO) chown -R "$(RUN_UID):$(RUN_GID)" "$(OPT_HOME)"
 	"$(OPT_AIECO_SETUP)" --home "$(OPT_HOME)" prepare-install --source "$(APP_HOME)" --install-home "$(OPT_HOME)"
 	install -d -m 755 "$(BIN_DIR)"
 	install -m 755 "$(OPT_AIECO)" "$(BIN_DIR)/aieco"
 	install -m 755 "$(OPT_AIECO_BRAIN)" "$(BIN_DIR)/aieco-brain"
-	install -m 755 "$(OPT_AIECO_API)" "$(BIN_DIR)/aieco-api"
 	install -m 755 "$(OPT_AIECO_SETUP)" "$(BIN_DIR)/aieco-setup"
 	$(MAKE) --no-print-directory PYTHON_PKG_DIR="$(OPT_HOME)/python" python-install
 	@if [ -f "$(USER_UNIT)" ]; then \
@@ -151,7 +155,7 @@ python-install:
 
 uninstall: check-user
 	-systemctl --user disable --now aiecosystem.service 2>/dev/null || true
-	rm -f "$(USER_UNIT)" "$(BIN_DIR)/aieco" "$(BIN_DIR)/aieco-brain" "$(BIN_DIR)/aieco-api" "$(BIN_DIR)/aieco-setup"
+	rm -f "$(USER_UNIT)" "$(BIN_DIR)/aieco" "$(BIN_DIR)/aieco-brain" "$(BIN_DIR)/aieco-setup"
 	@USER_SITE="$$(python3 -m site --user-site 2>/dev/null || true)"; \
 	if [ -n "$$USER_SITE" ]; then rm -f "$$USER_SITE/aiecosystem.pth"; fi
 	-pip3 uninstall -y aiecosystem >/dev/null 2>&1 || true

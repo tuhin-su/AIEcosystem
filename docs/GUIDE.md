@@ -1,10 +1,10 @@
 # AIEcosystem Brain Operator Guide
 
-AIEcosystem is a background local inference engine exposing OpenAI (`/v1/*`) and Ollama (`/api/*`) HTTP REST APIs. Calling clients keep conversation state, memory, permissions, tools, and user-facing interaction.
+AIEcosystem is a background local inference engine communicating over a local Unix domain socket (`data/brain.sock`). Calling clients keep conversation state, memory, permissions, tools, and user-facing interaction.
 
 ## Install as a User Service
 
-The application runs as UID:GID `1000:1000`. `make install` installs the 4 binaries (`aieco`, `aieco-brain`, `aieco-api`, `aieco-setup`) and all models into `/opt/aiecosystem`, builds the pinned OCR-specific llama.cpp runtime if needed, and prepares the native ONNX Runtime library.
+The application runs as UID:GID `1000:1000`. `make install` installs the 3 binaries (`aieco`, `aieco-brain`, `aieco-setup`) and all models into `/opt/aiecosystem`, builds the pinned OCR-specific llama.cpp runtime if needed, and prepares the native ONNX Runtime library.
 
 ```bash
 make build
@@ -20,14 +20,11 @@ To run in a foreground terminal instead:
 make run
 ```
 
-`make status` reports every registered model, its runtime backend, asset presence, active model, API URLs, and token path. `make stop` and `make start` control the user service.
+`make status` reports every registered model, its runtime backend, asset presence, active model, and IPC socket path (`data/brain.sock`). `make stop` and `make start` control the user service.
 
-## API Endpoints
+## Unix IPC Socket
 
-The engine listens at `http://127.0.0.1:7878` and creates a 256-bit bearer token at `data/api-token` on first launch (override via `AIECO_API_TOKEN`):
-
-- **OpenAI-compatible:** `/v1/models`, `/v1/chat/completions`, `/v1/embeddings`, `/v1/images/generations`, `/v1/images/upscale`, `/v1/images/segment`, `/v1/images/features`, `/v1/ps`, `/v1/brain/topology`, `/v1/config/reload`, `/v1/debug/stream`
-- **Ollama-compatible:** `/api/version`, `/api/tags`, `/api/ps`, `/api/show`, `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`, `/api/images/generate`, `/api/upscale`, `/api/images/segment`, `/api/images/features`
+The `aieco-brain` daemon listens on `data/brain.sock` (`0600` permissions) for JSON-line requests (`ps`, `topology`, `loras`, `chat`, `ocr`, `embed`, `generate_image`, `upscale`, `segment`, `features`, `soul_*`, `logs_*`, `pull`, `minmap`, `reload`, `debug_stream`).
 - **Standalone Brain Unix IPC (`api.enabled = false`):** `data/brain.sock` (`0600`) for `ps`, `topology`, `reload`, `chat`, and `debug_stream`.
 
 ## Configuration and Model Registration

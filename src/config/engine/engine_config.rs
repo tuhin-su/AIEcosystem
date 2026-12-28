@@ -1,7 +1,6 @@
-use super::{ApiConfig, BrainModulesConfig, LogConfig, StorageConfig};
+use super::{BrainModulesConfig, LogConfig, StorageConfig};
 use crate::config::{ExternalProviderConfig, ModelConfigOverride, RegisteredLora};
-use anyhow::{Context, Result, bail};
-use rand::RngCore;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -11,7 +10,6 @@ use std::path::{Path, PathBuf};
 #[serde(default)]
 pub struct EngineConfig {
     pub brain: BrainModulesConfig,
-    pub api: ApiConfig,
     pub log: LogConfig,
     pub storage: StorageConfig,
     pub data_dir: PathBuf,
@@ -46,7 +44,6 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             brain: BrainModulesConfig::default(),
-            api: ApiConfig::default(),
             log: LogConfig::default(),
             storage: StorageConfig::default(),
             data_dir: PathBuf::from("data"),
@@ -111,7 +108,6 @@ impl EngineConfig {
         self.secrets_file = resolve_under(home, &self.secrets_file);
         self.soul_path = resolve_under(home, &self.soul_path);
         self.log.dir = resolve_under(home, &self.log.dir);
-        self.api.token_file = resolve_under(home, &self.api.token_file);
         if let Some(ref mut scratch) = self.storage.ram_scratch_dir {
             *scratch = resolve_under(home, scratch);
         }
@@ -119,9 +115,6 @@ impl EngineConfig {
 
     pub fn ensure_dirs(&self) -> Result<()> {
         fs::create_dir_all(&self.data_dir)?;
-        if let Some(parent) = self.api.token_file.parent() {
-            fs::create_dir_all(parent)?;
-        }
         if let Some(parent) = self.hardware_profile_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -132,42 +125,6 @@ impl EngineConfig {
             fs::create_dir_all(&self.log.dir)?;
         }
         Ok(())
-    }
-
-    pub fn load_or_create_api_token(&self) -> Result<String> {
-        if let Ok(token) = std::env::var("AIECO_API_TOKEN") {
-            if token.trim().len() < 32 {
-                bail!("AIECO_API_TOKEN must contain at least 32 characters");
-            }
-            return Ok(token.trim().to_string());
-        }
-        if self.api.token_file.exists() {
-            let token = fs::read_to_string(&self.api.token_file)
-                .with_context(|| format!("Failed to read {}", self.api.token_file.display()))?;
-            if token.trim().len() < 32 {
-                bail!("API token file is invalid: expected at least 32 characters");
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&self.api.token_file, fs::Permissions::from_mode(0o600))?;
-            }
-            return Ok(token.trim().to_string());
-        }
-
-        let mut bytes = [0_u8; 32];
-        rand::thread_rng().fill_bytes(&mut bytes);
-        let token = bytes
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        fs::write(&self.api.token_file, format!("{token}\n"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&self.api.token_file, fs::Permissions::from_mode(0o600))?;
-        }
-        Ok(token)
     }
 }
 

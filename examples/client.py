@@ -1,25 +1,18 @@
 #!/usr/bin/env python3
-"""Shared pure-stdlib HTTP REST test helper for all AIEcosystem examples."""
+"""Shared Unix IPC test helper for all AIEcosystem examples."""
 
 from __future__ import annotations
 
 import base64
-import json
 import math
 import os
 import struct
-import urllib.error
-import urllib.request
+import sys
 import zlib
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_BASE_URL = os.environ.get("AIECO_BASE_URL", "http://127.0.0.1:7878").rstrip("/")
-DEFAULT_TOKEN_PATHS = [
-    REPO_ROOT / "data/api-token",
-    Path("/opt/aiecosystem/data/api-token"),
-]
 OUT_DIR = Path(__file__).resolve().parent / "out"
 
 # Complete model catalog matching models/manifest.toml
@@ -77,69 +70,16 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
 }
 
 
-def load_token() -> str:
-    env_tok = os.environ.get("AIECO_API_TOKEN", "").strip() or os.environ.get("AIECO_TOKEN", "").strip()
-    if env_tok:
-        return env_tok
-    for path in DEFAULT_TOKEN_PATHS:
-        if path.is_file():
-            tok = path.read_text(encoding="utf-8").strip()
-            if tok:
-                return tok
-    raise RuntimeError("Set AIECO_API_TOKEN or ensure data/api-token exists.")
+def get_brain():
+    """Return a Brain instance connected to the local Unix IPC daemon."""
+    py_dir = str(REPO_ROOT / "python")
+    if py_dir not in sys.path:
+        sys.path.insert(0, py_dir)
+    from aiecosystem import Brain
 
-
-def _headers(extra: dict[str, str] | None = None) -> dict[str, str]:
-    headers = {
-        "Authorization": f"Bearer {load_token()}",
-        "Content-Type": "application/json",
-    }
-    if extra:
-        headers.update(extra)
-    return headers
-
-
-def get_json(path: str, timeout: int = 30) -> dict[str, Any]:
-    req = urllib.request.Request(f"{DEFAULT_BASE_URL}{path}", headers=_headers(), method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-
-def post_json(path: str, payload: dict[str, Any], timeout: int = 600) -> dict[str, Any]:
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(f"{DEFAULT_BASE_URL}{path}", data=data, headers=_headers(), method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"HTTP {exc.code} on {path}: {body}") from exc
-
-
-def post_chat_stream(payload: dict[str, Any], timeout: int = 600) -> str:
-    req_payload = {**payload, "stream": True}
-    data = json.dumps(req_payload).encode("utf-8")
-    req = urllib.request.Request(
-        f"{DEFAULT_BASE_URL}/v1/chat/completions",
-        data=data,
-        headers=_headers({"Accept": "text/event-stream"}),
-        method="POST",
-    )
-    chunks: list[str] = []
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        for raw_line in resp:
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if not line.startswith("data: "):
-                continue
-            body = line[6:]
-            if body == "[DONE]":
-                break
-            event = json.loads(body)
-            delta = (event.get("choices") or [{}])[0].get("delta") or {}
-            text = delta.get("content") or ""
-            if text:
-                chunks.append(text)
-    return "".join(chunks)
+    env_home = os.environ.get("AIECO_HOME", "").strip()
+    home = Path(env_home) if env_home else None
+    return Brain(home=home, auto_start=True)
 
 
 def ensure_sample_png(path: Path | None = None, width: int = 128, height: int = 128) -> Path:

@@ -31,12 +31,8 @@ def _resolve_backend(backend: Any) -> Any:
             from .brain import Brain
 
             return Brain(auto_start=True)
-        if kind in ("api", "http", "apiclient"):
-            from .api_client import APIClient
-
-            return APIClient()
         raise AIEcosystemError(
-            f"Unsupported backend '{backend}'. Pass a Brain/APIClient instance or 'aiecosystem' / 'api'."
+            f"Unsupported backend '{backend}'. Pass a Brain instance or 'aiecosystem'."
         )
     return backend
 
