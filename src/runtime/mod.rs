@@ -3173,7 +3173,7 @@ impl ModelSupervisor {
                     .filter(|s| !s.is_empty())
                     .collect()
             });
-        const RUNAWAY_HOP_LIMIT: usize = 64;
+        const RUNAWAY_HOP_LIMIT: usize = 12;
         let explicit_max_hops = payload
             .as_object_mut()
             .and_then(|obj| obj.remove("max_hops"))
@@ -3314,6 +3314,8 @@ impl ModelSupervisor {
         let mut hop: usize = 0;
         let mut inspects_used: usize = 0;
         const MAX_FREE_INSPECTS: usize = 4;
+        let mut seen_delegations: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
 
         while hop <= max_hops {
             // Keep decision hops non-streaming so we can intercept <aieco_delegate>;
@@ -3425,7 +3427,26 @@ impl ModelSupervisor {
                                         format!("skipped self-delegation {model_id} -> {model_id}"),
                                     );
                                     combined_results.push(format!(
-                                        "[AIECO_DELEGATION_ERROR model=\"{resolved_id}\"]Cannot delegate to yourself. Answer the user directly or choose a different peer model.[/AIECO_DELEGATION_ERROR]"
+                                        "[AIECO_DELEGATION_ERROR model=\"{resolved_id}\"]Self-delegation is not allowed; answer directly.[/AIECO_DELEGATION_ERROR]"
+                                    ));
+                                    continue;
+                                }
+                                let dedup_key = (
+                                    resolved_id.clone(),
+                                    req.prompt
+                                        .as_deref()
+                                        .unwrap_or("")
+                                        .trim()
+                                        .to_ascii_lowercase(),
+                                );
+                                if !seen_delegations.insert(dedup_key) {
+                                    flow.stage(
+                                        LogLevel::Warn,
+                                        "route",
+                                        format!("stopped duplicate delegation loop -> {resolved_id}"),
+                                    );
+                                    combined_results.push(format!(
+                                        "[AIECO_DELEGATION_NOTICE]'{resolved_id}' already ran for this prompt. Do NOT emit <aieco_delegate> again; answer the user directly now.[/AIECO_DELEGATION_NOTICE]"
                                     ));
                                     continue;
                                 }
@@ -3496,11 +3517,13 @@ impl ModelSupervisor {
                             }
                             if ran_peer {
                                 hop += 1;
+                            } else {
+                                hop = max_hops;
                             }
 
                             working_messages.push(json!({"role": "assistant", "content": content}));
                             let synthesis_text = format!(
-                                "{}\nIf the user's request still needs more peer steps (such as remaining images to generate), output ONLY the next <aieco_delegate>...</aieco_delegate> tag. Only when all requested steps are complete, answer the user directly.",
+                                "{}\nPeer execution succeeded. Answer the user directly now using these results (do NOT repeat the same <aieco_delegate> call; only emit another <aieco_delegate> if a distinct remaining item was requested).",
                                 combined_results.join("\n\n")
                             );
                             let hop_images = std::mem::take(&mut exchange.hop_images_for_caller);
