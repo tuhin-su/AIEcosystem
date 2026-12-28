@@ -3356,6 +3356,18 @@ impl ModelSupervisor {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
+                    if let Some(reasoning) = body
+                        .pointer("/choices/0/message/reasoning_content")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.emit_live_event(
+                            "THINK",
+                            Some(model_id),
+                            sanitize_single_line(reasoning, 180),
+                        );
+                    }
                     if let Some(reqs) = parse_internal_delegations(&content) {
                         let all_inspect = reqs.iter().all(|r| r.inspect_targets().is_some());
                         if all_inspect && inspects_used < MAX_FREE_INSPECTS {
@@ -4966,7 +4978,19 @@ impl ModelSupervisor {
         if let Some(m) = self.find_available_runtime_model(trimmed) {
             return Some(m.id);
         }
-        self.default_model_for_capability(trimmed).ok()
+        if let Ok(id) = self.default_model_for_capability(trimmed) {
+            return Some(id);
+        }
+        if let Some(manifest_model) = self.find_model(trimmed)
+            && let Some(caps) = manifest_model.capabilities.as_deref()
+        {
+            for cap in caps {
+                if let Ok(id) = self.default_model_for_capability(cap) {
+                    return Some(id);
+                }
+            }
+        }
+        None
     }
 
     /// Returns a machine-readable JSON topology of the tightly coupled local brain:
@@ -5404,6 +5428,7 @@ impl ModelSupervisor {
             .unwrap_or_else(|| format!("{current_model_id}(active)"));
 
         let mut peer_summaries = Vec::new();
+        let mut lora_summaries = Vec::new();
         for m in self.available_runtime_models() {
             if m.id == current_model_id {
                 continue;
@@ -5417,8 +5442,12 @@ impl ModelSupervisor {
             if caps.len() == 1 && caps[0] == "text_encoder" {
                 continue;
             }
-            let loras_cnt = self.available_loras_for(&m).len();
-            peer_summaries.push(format_model_mini_line(&m, m.id == primary_id, loras_cnt));
+            let model_loras = self.available_loras_for(&m);
+            if !model_loras.is_empty() {
+                let names: Vec<&str> = model_loras.iter().map(|(name, _)| name.as_str()).collect();
+                lora_summaries.push(format!("{}: [{}]", m.id, names.join(", ")));
+            }
+            peer_summaries.push(format_model_mini_line(&m, m.id == primary_id, model_loras.len()));
         }
 
         let peers_line = if peer_summaries.is_empty() {
@@ -5427,18 +5456,26 @@ impl ModelSupervisor {
             peer_summaries.join("; ")
         };
 
-        [
+        let mut lines = vec![
             "[AIECO_INTERNAL_BRAIN]".to_string(),
             format!("Self: {self_entry} | Primary: {primary_id} | Unified local brain (zero external APIs)."),
             format!("Peers: {peers_line}"),
+        ];
+        if !lora_summaries.is_empty() {
+            lines.push(format!(
+                "LoRAs: {} (proactively pick and pass \"loras\":[\"<name>\"] in <aieco_delegate> whenever a matching LoRA improves the result—don't ask the user first)",
+                lora_summaries.join("; ")
+            ));
+        }
+        lines.extend([
             "To inspect peers: output ONLY <aieco_delegate>{\"inspect\":[\"p1\",\"p2\"]}</aieco_delegate>".to_string(),
             "To run a peer: output ONLY <aieco_delegate>{\"model\":\"<id_or_cap>\",\"prompt\":\"<task>\"}</aieco_delegate> (or JSON array; refs: $prev, $image, $mask, $instances, $text).".to_string(),
             "Example (image generation): <aieco_delegate>{\"model\":\"flux_3_klein\",\"prompt\":\"calm twilight sky, detailed\"}</aieco_delegate>".to_string(),
             "Example (multiple images at once): <aieco_delegate>[{\"model\":\"flux_3_klein\",\"prompt\":\"prompt 1\"},{\"model\":\"flux_3_klein\",\"prompt\":\"prompt 2\"}]</aieco_delegate>".to_string(),
             "Example (complex/thinking): <aieco_delegate>{\"model\":\"qwen3_vl_8b_thinking\",\"prompt\":\"analyze step by step: $text\"}</aieco_delegate>".to_string(),
-            "CRITICAL: You cannot generate images in prose. If the user asks to generate/edit/upscale an image, output ONLY <aieco_delegate>...</aieco_delegate> and nothing else; the system runs it and gives you the real image next turn.".to_string(),
-        ]
-        .join("\n")
+            "CRITICAL: Act proactively like a human collaborator—pick the best peer and compatible LoRAs yourself and run them immediately instead of asking permission. Never generate images in prose: output ONLY <aieco_delegate>...</aieco_delegate> and nothing else; the system runs it and gives you the real image next turn.".to_string(),
+        ]);
+        lines.join("\n")
     }
 
     /// Returns full on-demand details (params, purpose, hardware, compatible/shared LoRAs + triggers)
@@ -6896,7 +6933,7 @@ capabilities = ["image_generation", "image_editing"]
         assert!(prompt.contains("thinking(chat,thinking:Deep reasoning)"));
         assert!(prompt.contains("qwen_edit(image_generation,image_editing|+2 shared_loras:"));
         assert!(!prompt.contains("| params: prompt:string"));
-        assert!(!prompt.contains("qwen-edit-skin"));
+        assert!(prompt.contains("LoRAs:") && prompt.contains("qwen-edit-skin"));
         assert!(prompt.contains(r#"{"inspect":["p1","p2"]}"#));
 
         // On-demand inspect returns full params + usable/shared LoRAs for requested peer(s) only

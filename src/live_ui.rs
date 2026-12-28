@@ -396,7 +396,7 @@ impl LiveLine {
         let color = match self.kind.as_str() {
             "LOAD" | "PRIMARY" => GREEN,
             "REQ" | "STREAM" | "EMBED" | "IMAGE" | "ONNX" => CYAN,
-            "EPHEMERAL" => MAGENTA,
+            "EPHEMERAL" | "THINK" | "INSPECT" | "DELEGATE" => MAGENTA,
             "DONE" => BLUE,
             "UNLOAD" | "IDLE" => YELLOW,
             "GAMING" | "LAG" | "ERR" => RED,

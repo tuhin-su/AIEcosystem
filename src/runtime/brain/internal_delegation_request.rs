@@ -257,20 +257,27 @@ pub(crate) fn model_delegation_param_spec(backend: &str, caps: &[String]) -> Str
 
 
 /// Parses either a single `<aieco_delegate>{...}</aieco_delegate>` object or a JSON array `[{...}, ...]`
-/// from model output.
+/// from model output (tolerating unclosed or malformed closing tags after the JSON payload).
 pub fn parse_internal_delegations(content: &str) -> Option<Vec<InternalDelegationRequest>> {
     let start_tag = "<aieco_delegate>";
     let end_tag = "</aieco_delegate>";
     let start = content.find(start_tag)? + start_tag.len();
-    let rest = &content[start..];
-    let end = rest.find(end_tag)?;
-    let json_str = rest[..end].trim();
-    if json_str.starts_with('[') {
-        serde_json::from_str::<Vec<InternalDelegationRequest>>(json_str)
+    let rest = content[start..].trim_start();
+    let candidate = if let Some(end) = rest.find(end_tag) {
+        rest[..end].trim()
+    } else {
+        rest
+    };
+    let val = serde_json::Deserializer::from_str(candidate)
+        .into_iter::<Value>()
+        .next()?
+        .ok()?;
+    if val.is_array() {
+        serde_json::from_value::<Vec<InternalDelegationRequest>>(val)
             .ok()
             .filter(|v| !v.is_empty())
     } else {
-        serde_json::from_str::<InternalDelegationRequest>(json_str)
+        serde_json::from_value::<InternalDelegationRequest>(val)
             .ok()
             .map(|r| vec![r])
     }
