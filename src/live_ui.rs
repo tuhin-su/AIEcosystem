@@ -592,11 +592,11 @@ fn draw_debug_tui(
         let lines: Vec<&str> = rendered.lines().collect();
         let count = lines.len();
         for l in lines {
-            writeln!(out, "{l}\x1b[K")?;
+            write!(out, "{l}\x1b[K\r\n")?;
         }
         count
     } else {
-        writeln!(out, "{YELLOW}Connecting to live stream...{RESET}")?;
+        write!(out, "{YELLOW}Connecting to live stream...{RESET}\x1b[K\r\n")?;
         1
     };
 
@@ -613,27 +613,27 @@ fn draw_debug_tui(
         scroll_offset.min(max_scroll)
     };
 
-    writeln!(
+    write!(
         out,
-        "{BOLD}{MAGENTA}Live Activity Feed{RESET} {DIM}(live-only, zero disk store — {} events){RESET}\x1b[K",
+        "{BOLD}{MAGENTA}Live Activity Feed{RESET} {DIM}(live-only, zero disk store — {} events){RESET}\x1b[K\r\n",
         total
     )?;
 
     if total == 0 {
-        writeln!(
+        write!(
             out,
-            "{DIM}  Waiting for live events (requests, model loads, unloads, ONNX, image gen)...{RESET}\x1b[K"
+            "{DIM}  Waiting for live events (requests, model loads, unloads, ONNX, image gen)...{RESET}\x1b[K\r\n"
         )?;
         for _ in 1..body_rows {
-            writeln!(out, "\x1b[K")?;
+            write!(out, "\x1b[K\r\n")?;
         }
     } else {
         let end = (effective_scroll + body_rows).min(total);
         for idx in effective_scroll..end {
-            writeln!(out, "{}\x1b[K", events[idx].render(cols))?;
+            write!(out, "{}\x1b[K\r\n", events[idx].render(cols))?;
         }
         for _ in (end - effective_scroll)..body_rows {
-            writeln!(out, "\x1b[K")?;
+            write!(out, "\x1b[K\r\n")?;
         }
     }
 

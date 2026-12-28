@@ -887,6 +887,10 @@ pub struct DelegationArtifact {
     pub model: String,
     pub kind: String,
     pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub b64_json: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -924,14 +928,17 @@ impl DelegationExchangeState {
         self.last_image_mime = Some(mime.to_string());
         self.last_image_base64 = Some(b64.clone());
         if attach_to_caller {
-            self.hop_images_for_caller.push((mime.to_string(), b64));
+            self.hop_images_for_caller.push((mime.to_string(), b64.clone()));
         }
+        let persisted = path.is_some();
         self.artifacts.push(DelegationArtifact {
             model: model_id.to_string(),
             kind: kind.to_string(),
             path: path
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| format!("ram://{model_id}/{kind}")),
+            mime: Some(mime.to_string()),
+            b64_json: (!persisted || b64.len() <= 44 * 1024 * 1024).then_some(b64),
         });
     }
 
@@ -953,13 +960,16 @@ impl DelegationExchangeState {
             self.last_mask_mime = Some(mime.to_string());
             self.last_mask_base64 = Some(b64.clone());
         }
-        self.hop_images_for_caller.push((mime.to_string(), b64));
+        self.hop_images_for_caller.push((mime.to_string(), b64.clone()));
+        let persisted = path.is_some();
         self.artifacts.push(DelegationArtifact {
             model: model_id.to_string(),
             kind: kind.to_string(),
             path: path
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| format!("ram://{model_id}/{kind}")),
+            mime: Some(mime.to_string()),
+            b64_json: (!persisted || b64.len() <= 44 * 1024 * 1024).then_some(b64),
         });
     }
 }
@@ -3163,12 +3173,13 @@ impl ModelSupervisor {
                     .filter(|s| !s.is_empty())
                     .collect()
             });
-        let max_hops: usize = payload
+        const RUNAWAY_HOP_LIMIT: usize = 64;
+        let explicit_max_hops = payload
             .as_object_mut()
             .and_then(|obj| obj.remove("max_hops"))
             .and_then(|v| v.as_u64())
-            .map(|h| (h as usize).clamp(1, 8))
-            .unwrap_or(4);
+            .map(|h| (h as usize).max(1));
+        let max_hops: usize = explicit_max_hops.unwrap_or(RUNAWAY_HOP_LIMIT);
         let has_external_tools = payload
             .get("tools")
             .and_then(Value::as_array)
@@ -3477,7 +3488,7 @@ impl ModelSupervisor {
 
                             working_messages.push(json!({"role": "assistant", "content": content}));
                             let synthesis_text = format!(
-                                "{}\nSynthesize these peer results seamlessly as one unified brain (or issue another <aieco_delegate> step if refinement is needed) and answer the user directly without exposing internal tags.",
+                                "{}\nIf the user's request still needs more peer steps (such as remaining images to generate), output ONLY the next <aieco_delegate>...</aieco_delegate> tag. Only when all requested steps are complete, answer the user directly.",
                                 combined_results.join("\n\n")
                             );
                             let hop_images = std::mem::take(&mut exchange.hop_images_for_caller);
@@ -3499,6 +3510,22 @@ impl ModelSupervisor {
 
                     if !delegation_chain.is_empty() {
                         body["aieco_delegation_chain"] = json!(delegation_chain);
+                        if let Some(msg) = body
+                            .pointer("/choices/0/message/content")
+                            .and_then(Value::as_str)
+                            .map(strip_delegation_tags)
+                        {
+                            let final_msg = if hop >= max_hops && explicit_max_hops.is_none() {
+                                if msg.is_empty() {
+                                    format!("[Stopped: delegation chain exceeded {max_hops} steps.]")
+                                } else {
+                                    format!("{msg}\n\n[Stopped: delegation chain exceeded {max_hops} steps.]")
+                                }
+                            } else {
+                                msg
+                            };
+                            body["choices"][0]["message"]["content"] = json!(final_msg);
+                        }
                     }
                     if !exchange.artifacts.is_empty() {
                         body["aieco_artifacts"] = json!(exchange.artifacts);
@@ -5321,6 +5348,27 @@ impl ModelSupervisor {
             .unwrap_or(self.concise_responses);
         obj.insert("_aieco_suppress_thinking".to_string(), json!(suppress));
         let is_ocr = model.backend.as_deref() == Some("llama_ocr2");
+        if !is_ocr {
+            let is_thinking = model.is_thinking_model();
+            let (top_p, min_p, repeat_penalty, presence_penalty, frequency_penalty) =
+                if is_thinking {
+                    (0.95, 0.0, 1.05, 0.0, 0.0)
+                } else {
+                    (0.90, 0.05, 1.08, 0.1, 0.05)
+                };
+            obj.entry("top_p".to_string())
+                .or_insert_with(|| json!(top_p));
+            obj.entry("min_p".to_string())
+                .or_insert_with(|| json!(min_p));
+            obj.entry("repeat_penalty".to_string())
+                .or_insert_with(|| json!(repeat_penalty));
+            obj.entry("repeat_last_n".to_string())
+                .or_insert_with(|| json!(128));
+            obj.entry("presence_penalty".to_string())
+                .or_insert_with(|| json!(presence_penalty));
+            obj.entry("frequency_penalty".to_string())
+                .or_insert_with(|| json!(frequency_penalty));
+        }
         if let Some(msgs) = obj.get_mut("messages").and_then(Value::as_array_mut) {
             apply_concise_and_thinking_controls(
                 msgs,
@@ -5383,8 +5431,12 @@ impl ModelSupervisor {
             "[AIECO_INTERNAL_BRAIN]".to_string(),
             format!("Self: {self_entry} | Primary: {primary_id} | Unified local brain (zero external APIs)."),
             format!("Peers: {peers_line}"),
-            "Ask details/params/shared-LoRAs for peers (p1,p2) anytime: <aieco_delegate>{\"inspect\":[\"p1\",\"p2\"]}</aieco_delegate>".to_string(),
-            "Run peer(s): <aieco_delegate>{\"model\":\"<id_or_cap>\",\"prompt\":\"<task>\"}</aieco_delegate> (or JSON array; refs: $prev, $image, $mask, $instances, $text). Answer directly if you suffice; never expose tags.".to_string(),
+            "To inspect peers: output ONLY <aieco_delegate>{\"inspect\":[\"p1\",\"p2\"]}</aieco_delegate>".to_string(),
+            "To run a peer: output ONLY <aieco_delegate>{\"model\":\"<id_or_cap>\",\"prompt\":\"<task>\"}</aieco_delegate> (or JSON array; refs: $prev, $image, $mask, $instances, $text).".to_string(),
+            "Example (image generation): <aieco_delegate>{\"model\":\"flux_3_klein\",\"prompt\":\"calm twilight sky, detailed\"}</aieco_delegate>".to_string(),
+            "Example (multiple images at once): <aieco_delegate>[{\"model\":\"flux_3_klein\",\"prompt\":\"prompt 1\"},{\"model\":\"flux_3_klein\",\"prompt\":\"prompt 2\"}]</aieco_delegate>".to_string(),
+            "Example (complex/thinking): <aieco_delegate>{\"model\":\"qwen3_vl_8b_thinking\",\"prompt\":\"analyze step by step: $text\"}</aieco_delegate>".to_string(),
+            "CRITICAL: You cannot generate images in prose. If the user asks to generate/edit/upscale an image, output ONLY <aieco_delegate>...</aieco_delegate> and nothing else; the system runs it and gives you the real image next turn.".to_string(),
         ]
         .join("\n")
     }
@@ -6185,6 +6237,21 @@ pub fn apply_concise_and_thinking_controls(
 
 /// Strips empty `<think></think>` wrappers unconditionally, and completed `<think>...</think>`
 /// blocks when `strip_nonempty_think` is true (leaving unclosed `<think>` untouched).
+fn strip_delegation_tags(text: &str) -> String {
+    let mut out = text.to_string();
+    while let Some(start) = out.find("<aieco_delegate>") {
+        let rest = &out[start + "<aieco_delegate>".len()..];
+        if let Some(end_rel) = rest.find("</aieco_delegate>") {
+            let end = start + "<aieco_delegate>".len() + end_rel + "</aieco_delegate>".len();
+            out.replace_range(start..end, "");
+        } else {
+            out.truncate(start);
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
 fn strip_think_prefix(text: &str, strip_nonempty_think: bool) -> String {
     let trimmed = text.trim();
     if let Some(after_open) = trimmed.strip_prefix("<think>")

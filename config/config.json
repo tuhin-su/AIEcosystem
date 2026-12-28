@@ -31,95 +31,8 @@
   "secrets_file": "config/secrets.json",
   "soul_path": "config/SOUL.md",
   "single_model_mode": false,
+  "primary_model": "qwen3_vl_4b_primary",
   "models": {
-    "flux_3_klein": {
-      "enabled": true,
-      "backend": "stable_diffusion",
-      "path": "models/imported/flux_3_klein/flux1-schnell-q4_k.gguf",
-      "capabilities": [
-        "image_generation"
-      ],
-      "purpose": "Registered gguf model (flux_3_klein)",
-      "size_mib": 6565.672760009766,
-      "recommended_ctx": 16384,
-      "gpu_layers": -1
-    },
-    "qwen3_0_6b": {
-      "enabled": true,
-      "backend": "llama",
-      "path": "models/imported/qwen3_0_6b/qwen3-0.6b-abliterated-q4_k_m.gguf",
-      "capabilities": [
-        "chat"
-      ],
-      "purpose": "Registered gguf model (qwen3_0_6b)",
-      "size_mib": 378.3268127441406,
-      "recommended_ctx": 16384,
-      "gpu_layers": -1
-    },
-    "qwen3_14b_heavy": {
-      "enabled": true,
-      "backend": "llama",
-      "path": "models/imported/qwen3_14b_heavy/huihui-ai_Qwen3-14B-abliterated-Q4_K_M.gguf",
-      "capabilities": [
-        "chat"
-      ],
-      "purpose": "Registered gguf model (qwen3_14b_heavy)",
-      "size_mib": 8584.737365722656,
-      "recommended_ctx": 16384,
-      "gpu_layers": -1
-    },
-    "qwen3_vl_4b_primary": {
-      "enabled": true,
-      "backend": "llama",
-      "path": "models/imported/qwen3_vl_4b_primary/Huihui-Qwen3-VL-4B-Instruct-abliterated-Q4_K_M.gguf",
-      "capabilities": [
-        "chat"
-      ],
-      "purpose": "Registered gguf model (qwen3_vl_4b_primary)",
-      "size_mib": 2381.5939331054688,
-      "recommended_ctx": 16384,
-      "gpu_layers": -1,
-      "mmproj_path": ""
-    },
-    "qwen3_vl_8b_thinking": {
-      "enabled": true,
-      "backend": "llama",
-      "path": "models/imported/qwen3_vl_8b_thinking/Huihui-Qwen3-VL-8B-Thinking-abliterated-Q4_K_M.gguf",
-      "capabilities": [
-        "chat",
-        "thinking"
-      ],
-      "purpose": "Registered gguf model (qwen3_vl_8b_thinking)",
-      "size_mib": 4794.869567871094,
-      "recommended_ctx": 16384,
-      "gpu_layers": -1,
-      "mmproj_path": ""
-    },
-    "ultrasharp_upscale": {
-      "enabled": true,
-      "backend": "upscale",
-      "path": "models/imported/ultrasharp_upscale/4x-UltraSharp.pth",
-      "capabilities": [
-        "upscale"
-      ],
-      "purpose": "Registered pth model (ultrasharp_upscale)",
-      "size_mib": 63.85989952087402,
-      "recommended_ctx": 0
-    },
-    "unlimited_ocr_2": {
-      "enabled": true,
-      "backend": "llama_ocr2",
-      "path": "models/imported/unlimited_ocr_2/unlimited-ocr-2-q4_k-mix.gguf",
-      "capabilities": [
-        "ocr",
-        "vision"
-      ],
-      "purpose": "Registered gguf model (unlimited_ocr_2)",
-      "size_mib": 2188.7164916992188,
-      "recommended_ctx": 8192,
-      "gpu_layers": 16,
-      "mmproj_path": ""
-    },
     "cpsam_segmentation": {
       "enabled": true,
       "backend": "onnx",
@@ -136,6 +49,29 @@
         "visual_features"
       ]
     },
+    "flux_3_klein": {
+      "enabled": true,
+      "backend": "stable_diffusion",
+      "path": "models/imported/flux_3_klein/flux1-schnell-q4_k.gguf",
+      "vae_path": "models/imported/flux_3_klein/ae.safetensors",
+      "clip_l_path": "models/imported/flux_3_klein/clip_l.safetensors",
+      "encoder_model_id": "flux_t5xxl_encoder",
+      "purpose": "FLUX.1-schnell image generation",
+      "capabilities": [
+        "image_generation"
+      ],
+      "architecture": "flux1",
+      "lora_dir": "models/utils/image_gen/loras"
+    },
+    "flux_t5xxl_encoder": {
+      "enabled": true,
+      "backend": "stable_diffusion",
+      "path": "models/imported/flux_3_klein/t5xxl_fp8_e4m3fn.safetensors",
+      "purpose": "T5-XXL text encoder for FLUX.1-schnell",
+      "capabilities": [
+        "text_encoder"
+      ]
+    },
     "nomic_embed": {
       "enabled": true,
       "backend": "llama",
@@ -143,8 +79,156 @@
       "capabilities": [
         "embeddings"
       ]
+    },
+    "qwen3_0_6b": {
+      "enabled": true,
+      "backend": "llama",
+      "path": "models/imported/qwen3_0_6b/qwen3-0.6b-abliterated-q4_k_m.gguf",
+      "purpose": "Registered gguf model (qwen3_0_6b)",
+      "size_mib": 378.3268127441406,
+      "capabilities": [
+        "chat"
+      ],
+      "recommended_ctx": 16384,
+      "gpu_layers": -1
+    },
+    "qwen3_14b_heavy": {
+      "enabled": true,
+      "backend": "llama",
+      "path": "models/imported/qwen3_14b_heavy/huihui-ai_Qwen3-14B-abliterated-Q4_K_M.gguf",
+      "purpose": "Registered gguf model (qwen3_14b_heavy)",
+      "size_mib": 8584.737365722656,
+      "capabilities": [
+        "chat"
+      ],
+      "recommended_ctx": 16384,
+      "gpu_layers": -1
+    },
+    "qwen3_vl_4b_primary": {
+      "enabled": true,
+      "backend": "llama",
+      "path": "models/imported/qwen3_vl_4b_primary/Huihui-Qwen3-VL-4B-Instruct-abliterated-Q4_K_M.gguf",
+      "mmproj_path": "",
+      "purpose": "Registered gguf model (qwen3_vl_4b_primary)",
+      "size_mib": 2381.5939331054688,
+      "capabilities": [
+        "chat"
+      ],
+      "recommended_ctx": 16384,
+      "gpu_layers": -1
+    },
+    "qwen3_vl_8b_thinking": {
+      "enabled": true,
+      "backend": "llama",
+      "path": "models/imported/qwen3_vl_8b_thinking/Huihui-Qwen3-VL-8B-Thinking-abliterated-Q4_K_M.gguf",
+      "mmproj_path": "",
+      "purpose": "Registered gguf model (qwen3_vl_8b_thinking)",
+      "size_mib": 4794.869567871094,
+      "capabilities": [
+        "chat",
+        "thinking"
+      ],
+      "recommended_ctx": 16384,
+      "gpu_layers": -1
+    },
+    "ultrasharp_upscale": {
+      "enabled": true,
+      "backend": "stable_diffusion",
+      "path": "models/imported/ultrasharp_upscale/4x-UltraSharp.pth",
+      "purpose": "Registered pth model (ultrasharp_upscale)",
+      "size_mib": 63.85989952087402,
+      "capabilities": [
+        "upscale"
+      ],
+      "recommended_ctx": 0
+    },
+    "unlimited_ocr_2": {
+      "enabled": true,
+      "backend": "llama_ocr2",
+      "path": "models/imported/unlimited_ocr_2/unlimited-ocr-2-q4_k-mix.gguf",
+      "mmproj_path": "",
+      "purpose": "Registered gguf model (unlimited_ocr_2)",
+      "size_mib": 2188.7164916992188,
+      "capabilities": [
+        "ocr",
+        "vision"
+      ],
+      "recommended_ctx": 8192,
+      "gpu_layers": 16
     }
   },
-  "disabled_models": [],
-  "primary_model": "qwen3_vl_4b_primary"
+  "loras": {
+    "flux-uncensored-lustly": {
+      "id": "flux-uncensored-lustly",
+      "path": "models/utils/image_gen/loras/flux-uncensored-lustly.safetensors",
+      "compatible_architectures": [
+        "qwen_image_edit",
+        "qwen_image"
+      ],
+      "compatible_models": [
+        "qwen_image_edit"
+      ],
+      "hf_repo": "shauray/flux-uncensored-lora",
+      "purpose": "NSFW & uncensored LoRA for FLUX",
+      "capabilities": [
+        "chat"
+      ],
+      "shared": true,
+      "size_mib": 327.8781433105469
+    },
+    "flux-uncensored-v1": {
+      "id": "flux-uncensored-v1",
+      "path": "models/utils/image_gen/loras/flux-uncensored-v1.safetensors",
+      "compatible_architectures": [
+        "flux",
+        "flux_kontext"
+      ],
+      "compatible_models": [
+        "flux_3_klein"
+      ],
+      "hf_repo": "aifeifei798/flux-lora-uncensored",
+      "purpose": "Uncensored realism LoRA for FLUX",
+      "capabilities": [
+        "chat"
+      ],
+      "shared": true,
+      "size_mib": 37.92181396484375
+    },
+    "qwen-edit-multi-angles": {
+      "id": "qwen-edit-multi-angles",
+      "path": "models/utils/image_gen/loras/qwen-edit-multi-angles.safetensors",
+      "compatible_architectures": [
+        "qwen_image_edit",
+        "qwen_image"
+      ],
+      "compatible_models": [
+        "qwen_image_edit"
+      ],
+      "hf_repo": "fal/Qwen-Image-Edit-2511-Multiple-Angles-LoRA",
+      "purpose": "Multi-angle camera control LoRA for Qwen-Image-Edit",
+      "capabilities": [
+        "chat"
+      ],
+      "shared": true,
+      "size_mib": 281.4680938720703
+    },
+    "qwen-edit-skin": {
+      "id": "qwen-edit-skin",
+      "path": "models/utils/image_gen/loras/qwen-edit-skin.safetensors",
+      "compatible_architectures": [
+        "qwen_image_edit",
+        "qwen_image"
+      ],
+      "compatible_models": [
+        "qwen_image_edit"
+      ],
+      "hf_repo": "ScottzillaSystems/qwen-image-edit-plus-nsfw-lora",
+      "purpose": "NSFW & uncensored skin/anatomy LoRA for Qwen-Image-Edit",
+      "capabilities": [
+        "chat"
+      ],
+      "shared": true,
+      "size_mib": 562.7239837646484
+    }
+  }
 }

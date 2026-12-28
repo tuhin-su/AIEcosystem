@@ -20,15 +20,15 @@ pub fn resolve_engine_home(explicit: Option<&Path>) -> PathBuf {
     if let Some(path) = env_home.filter(|path| !path.trim().is_empty()) {
         return PathBuf::from(path);
     }
+    let installed = PathBuf::from("/opt/aiecosystem");
+    if installed.join("models/manifest.toml").is_file() {
+        return installed;
+    }
     if let Some(path) = cwd
         .as_ref()
         .filter(|path| path.join("models/manifest.toml").is_file())
     {
         return path.to_path_buf();
-    }
-    let installed = PathBuf::from("/opt/aiecosystem");
-    if installed.join("models/manifest.toml").is_file() {
-        return installed;
     }
     if let Some(path) = user_home
         .map(|path| path.join(".local/share/aiecosystem"))

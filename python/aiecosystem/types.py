@@ -76,21 +76,41 @@ class ChatResult:
             raw=data,
         )
 
-    def to_image(self) -> "ImageResult | None":
-        """Returns the latest persisted image artifact emitted by this Brain run, if any."""
-        for art in reversed(self.artifacts):
+    def to_images(self) -> list["ImageResult"]:
+        """Returns all image artifacts emitted by this Brain run (disk or RAM), in order."""
+        images: list[ImageResult] = []
+        for art in self.artifacts:
             p = art.get("path")
+            b64 = art.get("b64_json")
             if p and not str(p).startswith("ram://"):
                 path = Path(p)
                 if path.is_file():
-                    return ImageResult(
+                    images.append(
+                        ImageResult(
+                            model=str(art.get("model") or self.model),
+                            output_path=path,
+                            bytes_data=path.read_bytes(),
+                            model_chain=list(self.delegation_chain),
+                            raw=art,
+                        )
+                    )
+                    continue
+            if b64:
+                images.append(
+                    ImageResult(
                         model=str(art.get("model") or self.model),
-                        output_path=path,
-                        bytes_data=path.read_bytes(),
+                        output_path=None,
+                        bytes_data=base64.b64decode(b64),
                         model_chain=list(self.delegation_chain),
                         raw=art,
                     )
-        return None
+                )
+        return images
+
+    def to_image(self) -> "ImageResult | None":
+        """Returns the latest image artifact emitted by this Brain run (disk or RAM), if any."""
+        images = self.to_images()
+        return images[-1] if images else None
 
 
 @dataclass

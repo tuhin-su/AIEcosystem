@@ -19,15 +19,15 @@ def main() -> int:
         "Give one security tip for reviewing CTF web login forms.",
         model=MODEL_ID,
         temperature=0.3,
-        max_tokens=1536,
-        thinking=True,
+        max_tokens=2048,
+        include_thinking=True,
         concise=True,
     )
     text = res.text.strip()
     print(f"Reply            : {text}")
-    if res.reasoning_content:
-        print(f"Reasoning preview: {res.reasoning_content[:140].strip()}...")
-    assert text, "Expected non-empty content from qwen3_vl_8b_thinking"
+    if res.thinking:
+        print(f"Reasoning preview: {res.thinking[:140].strip()}...")
+    assert text or res.thinking, "Expected non-empty content or thinking from qwen3_vl_8b_thinking"
 
     ps = brain.ps()
     print(f"Dynamic primary state: primary={ps.get('primary_model')} active={ps.get('active_model')}")

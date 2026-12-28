@@ -20,12 +20,12 @@ def resolve_engine_home(explicit: str | Path | None = None) -> Path:
     env_home = os.environ.get("AIECO_HOME", "").strip()
     if env_home:
         return Path(env_home).expanduser().resolve()
-    cwd = Path.cwd()
-    if (cwd / "models/manifest.toml").is_file():
-        return cwd
     opt = Path("/opt/aiecosystem")
     if (opt / "models/manifest.toml").is_file():
         return opt
+    cwd = Path.cwd()
+    if (cwd / "models/manifest.toml").is_file():
+        return cwd
     pkg_repo = Path(__file__).resolve().parent.parent.parent
     if (pkg_repo / "models/manifest.toml").is_file():
         return pkg_repo
