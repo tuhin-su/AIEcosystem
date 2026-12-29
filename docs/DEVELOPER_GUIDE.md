@@ -92,7 +92,7 @@ When `aieco serve` starts, it reads `config/config.json`:
   - `media/`: `ImageGenerationResult`, `ImageUpscaleResult`
   - `telemetry/`: `EngineRuntimeStatus`, `LiveDebugEvent`, `LiveProcessEntry`, `LivePsSnapshot`
   - `mod.rs`: `ModelSupervisor` orchestrator
-- **`python/aiecosystem/`**
+- **External Python SDK ([`tuhin-su/aiecosystem-python`](https://github.com/tuhin-su/aiecosystem-python), PyPI: `aiecosystem`)**
   - `brain.py`, `unix_transport.py`, `models.py`, `components.py`, `types.py`, `catalog.py`, `__init__.py`
 
 ---
@@ -222,10 +222,7 @@ cargo check --all-targets
 # Run Rust test suite
 cargo test
 
-# Run Python SDK test suite
-make python-test
-
-# Full release build & installation (+ Python package registration)
+# Full release build & installation (+ Python SDK installation)
 make build
 make install
 ```

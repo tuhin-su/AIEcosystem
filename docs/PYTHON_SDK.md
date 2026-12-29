@@ -13,20 +13,18 @@ It is split into two distinct planes:
 
 ## 1. Installation & Quickstart
 
-### Install System-Wide
-
-From the repository root:
+### Install via PyPI
 
 ```bash
-make install          # Installs binaries and editable/system Python package
-# or install only the Python SDK:
-make python-install   # Installs into the system Python via pip/site-packages
+pip install aiecosystem
 ```
 
-For local source runs without installation, add the `python/` directory to `PYTHONPATH`:
+Or from the repository root:
 
 ```bash
-PYTHONPATH=python python3 examples/brain_direct_example.py
+make install          # Installs binaries, models/runtimes, and Python SDK
+# or install only the Python SDK:
+make python-install   # Installs from examples/requirements.txt via pip
 ```
 
 ### Quickstart (Direct Local `Brain`, No HTTP Server)
@@ -604,6 +602,6 @@ Hermes routes every main and auxiliary turn over `data/brain.sock` (`aieco-brain
 | Symptom | Cause | Fix |
 | :--- | :--- | :--- |
 | `AIEcosystemError` connecting to `data/brain.sock` | Runtime daemon is not running and `auto_start=False`. | Pass `Brain(auto_start=True)` or start `aieco-brain` / `aieco`. |
-| `ModuleNotFoundError: No module named 'aiecosystem'` | Package not yet installed into active Python environment. | Run `make python-install` or set `PYTHONPATH=python`. |
+| `ModuleNotFoundError: No module named 'aiecosystem'` | Package not yet installed into active Python environment. | Run `pip install aiecosystem` (or `make python-install`). |
 | `APIClient` connection refused on `:18100` | `api.enabled` is `false` or `aieco-api` is not started. | Enable with `brain.config.enable("api.enabled")` and start `aieco-api`, or use `Brain` directly over the Unix socket. |
 | Model uses too much VRAM alongside siblings | Multiple heavy models pinning full layers on GPU. | Lower `gpu_layers` or set `kv_in_ram=True` via `brain.model(id).configure(...)` and inspect placement with `brain.ps()`. |
