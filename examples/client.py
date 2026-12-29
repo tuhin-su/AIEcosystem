@@ -72,9 +72,6 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
 
 def get_brain():
     """Return a Brain instance connected to the local Unix IPC daemon."""
-    py_dir = str(REPO_ROOT / "python")
-    if py_dir not in sys.path:
-        sys.path.insert(0, py_dir)
     from aiecosystem import Brain
 
     env_home = os.environ.get("AIECO_HOME", "").strip()

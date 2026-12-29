@@ -4,7 +4,11 @@
 /examples/out/
 __pycache__/
 *.py[cod]
-/\.venv/
+.venv/
+venv/
+pyenv/
+.pyenv/
+.python-version
 /config/users.json
 /config/hardware_profile.toml
 

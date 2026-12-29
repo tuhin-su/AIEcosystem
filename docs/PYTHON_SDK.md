@@ -71,6 +71,7 @@ Brain(
     home: str | Path | None = None,
     config_path: str | Path | None = None,
     sock_path: str | Path | None = None,
+    sockfile: str | Path | None = None,
     auto_start: bool = False,
     timeout: float = 600.0,
 )

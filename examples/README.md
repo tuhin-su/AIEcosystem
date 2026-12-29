@@ -21,6 +21,16 @@ Zero-dependency Python 3 test suite covering every local inference capability an
 
 ## Running
 
+Install the [AIEcosystem Python SDK](https://pypi.org/project/aiecosystem/):
+
+```bash
+pip install aiecosystem
+# or:
+pip install -r examples/requirements.txt
+```
+
+Then run the examples:
+
 ```bash
 # Quick check (models, primary chat, vision, embeddings, ONNX segment/features, profile CLI, upscale)
 python3 examples/run_all.py --quick
