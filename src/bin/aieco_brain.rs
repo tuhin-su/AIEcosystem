@@ -352,7 +352,7 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("Extract all text accurately as markdown.");
+                .unwrap_or("OCR:");
             let mut img_list = Vec::new();
             if let Some(arr) = req.get("images").and_then(Value::as_array) {
                 for v in arr {
@@ -369,7 +369,7 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
             if img_list.is_empty() {
                 return json!({"ok": false, "error": "ocr requires base64 'image' or 'images'"});
             }
-            let mut parts = vec![json!({"type": "text", "text": prompt})];
+            let mut parts = Vec::with_capacity(img_list.len() + 1);
             for raw in img_list {
                 let url = if raw.starts_with("data:") {
                     raw
@@ -378,10 +378,13 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
                 };
                 parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
             }
+            parts.push(json!({"type": "text", "text": prompt}));
             let mut payload = json!({
                 "model": model_id,
                 "messages": [{"role": "user", "content": parts}],
                 "stream": false,
+                "soul": false,
+                "internal_brain": false,
                 "top_p": req.get("top_p").cloned().unwrap_or_else(|| json!(1.0)),
                 "min_p": req.get("min_p").cloned().unwrap_or_else(|| json!(0.0)),
                 "repeat_penalty": req.get("repeat_penalty").cloned().unwrap_or_else(|| json!(1.0)),

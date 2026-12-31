@@ -3333,14 +3333,19 @@ impl ModelSupervisor {
                     .as_ref()
                     .is_none_or(|list| list.iter().any(|a| a == &m.id))
         });
-        let internal_brain_enabled = brain_cfg.internal_brain
+        let is_ocr_backend = self
+            .find_available_runtime_model(model_id)
+            .is_some_and(|m| m.backend.as_deref() == Some("llama_ocr2"));
+        let internal_brain_enabled = !is_ocr_backend
+            && brain_cfg.internal_brain
             && match explicit_internal_brain {
                 Some(flag) => flag && has_other_models,
                 None => has_other_models,
             };
 
-        // Keep Soul and Self-State active across all Brain-coupled chat/OCR models unless disabled.
-        let soul_active = self.soul_enabled() && explicit_soul.unwrap_or(true);
+        // Keep Soul and Self-State active across Brain-coupled chat models unless disabled
+        // (disabled for llama_ocr2 whose template rejects system-role prompts).
+        let soul_active = !is_ocr_backend && self.soul_enabled() && explicit_soul.unwrap_or(true);
 
         let logger = self.active_logger();
         let mut flow = if logger.is_some() {
@@ -3961,6 +3966,89 @@ impl ModelSupervisor {
         Ok(self.http.post(&retry_url).json(payload).send().await?)
     }
 
+    /// Normalize OpenAI chat payloads for `llama_ocr2` (`Unlimited-OCR-2`):
+    /// strip `system` role messages and place `image_url` parts before `text`
+    /// parts so the model's Jinja template produces valid text+media tokens.
+    fn normalize_llama_ocr2_payload(payload: &mut Value) {
+        let Some(messages) = payload.get_mut("messages").and_then(Value::as_array_mut) else {
+            return;
+        };
+        let mut system_notes = Vec::new();
+        let mut filtered = Vec::with_capacity(messages.len());
+        for msg in std::mem::take(messages) {
+            let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+            if role == "system" {
+                if let Some(txt) = msg.get("content").and_then(Value::as_str) {
+                    let trimmed = txt.trim();
+                    if !trimmed.is_empty() && !trimmed.starts_with("[AIECO_") {
+                        system_notes.push(trimmed.to_string());
+                    }
+                }
+                continue;
+            }
+            filtered.push(msg);
+        }
+        let sys_prefix = system_notes.join("\n");
+        let mut applied_sys = sys_prefix.is_empty();
+        for msg in &mut filtered {
+            if msg.get("role").and_then(Value::as_str) != Some("user") {
+                continue;
+            }
+            match msg.get_mut("content") {
+                Some(Value::Array(parts)) => {
+                    let mut image_parts = Vec::new();
+                    let mut text_parts = Vec::new();
+                    let mut other_parts = Vec::new();
+                    for part in std::mem::take(parts) {
+                        match part.get("type").and_then(Value::as_str) {
+                            Some("image_url") => image_parts.push(part),
+                            Some("text") => {
+                                if let Some(t) = part.get("text").and_then(Value::as_str) {
+                                    let trimmed = t.trim();
+                                    if !trimmed.is_empty() {
+                                        text_parts.push(trimmed.to_string());
+                                    }
+                                }
+                            }
+                            _ => other_parts.push(part),
+                        }
+                    }
+                    let mut combined = if !applied_sys {
+                        applied_sys = true;
+                        if text_parts.is_empty() {
+                            sys_prefix.clone()
+                        } else {
+                            format!("{sys_prefix}\n{}", text_parts.join("\n"))
+                        }
+                    } else {
+                        text_parts.join("\n")
+                    };
+                    if combined.trim().is_empty() || !combined.trim_start().starts_with("OCR:") {
+                        combined = "OCR:".to_string();
+                    }
+                    parts.extend(image_parts);
+                    parts.push(json!({"type": "text", "text": combined}));
+                    parts.extend(other_parts);
+                }
+                Some(Value::String(s)) => {
+                    if !applied_sys {
+                        applied_sys = true;
+                        if s.trim().is_empty() {
+                            *s = sys_prefix.clone();
+                        } else {
+                            *s = format!("{sys_prefix}\n{s}");
+                        }
+                    }
+                    if s.trim().is_empty() {
+                        *s = "Extract all text from this image.".to_string();
+                    }
+                }
+                _ => {}
+            }
+        }
+        *messages = filtered;
+    }
+
     async fn run_single_chat_completion_with_flow(
         self: &Arc<Self>,
         model_id: &str,
@@ -3981,12 +4069,13 @@ impl ModelSupervisor {
         let is_ocr_backend = self
             .find_available_runtime_model(model_id)
             .is_some_and(|m| m.backend.as_deref() == Some("llama_ocr2"));
-        if is_ocr_backend
-            && let Some(obj) = payload.as_object_mut()
-        {
-            obj.entry("top_p".to_string()).or_insert_with(|| json!(1.0));
-            obj.entry("min_p".to_string()).or_insert_with(|| json!(0.0));
-            obj.entry("repeat_penalty".to_string()).or_insert_with(|| json!(1.0));
+        if is_ocr_backend {
+            Self::normalize_llama_ocr2_payload(payload);
+            if let Some(obj) = payload.as_object_mut() {
+                obj.entry("top_p".to_string()).or_insert_with(|| json!(1.0));
+                obj.entry("min_p".to_string()).or_insert_with(|| json!(0.0));
+                obj.entry("repeat_penalty".to_string()).or_insert_with(|| json!(1.0));
+            }
         }
         let (placement, external_model_opt) = {
             let model = self
