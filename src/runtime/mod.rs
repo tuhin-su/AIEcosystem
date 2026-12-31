@@ -5843,7 +5843,8 @@ impl ModelSupervisor {
         [
             "[AIECO_INTERNAL_BRAIN]".to_string(),
             format!("Self: {self_entry} | Primary: {primary_id} | Peers: {peers_line}"),
-            format!("Never call Self ({current_model_id}). To run peers (separate from external tools): output ONLY <aieco_delegate>{{\"model\":\"<peer_id>\",\"prompt\":\"<task>\"}}</aieco_delegate> or JSON array for parallel."),
+            format!("Priority: ALWAYS use <aieco_delegate> first for internal peer models (faster, in-process) before any external tool. Never call Self ({current_model_id})."),
+            "Run peers (output ONLY tags, no prose): <aieco_delegate>{\"model\":\"<peer_id>\",\"prompt\":\"<task>\"}</aieco_delegate> or JSON array for parallel.".to_string(),
             "Inspect peer specs/LoRAs: <aieco_delegate>{\"inspect\":[\"<id>\"]}</aieco_delegate> | KNN Recall: <aieco_recall>{\"query\":\"<name>\"}</aieco_recall>".to_string(),
             "[/AIECO_INTERNAL_BRAIN]".to_string(),
         ]

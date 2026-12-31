@@ -417,7 +417,14 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
             let Some(model) = sup.find_available_runtime_model(&model_id) else {
                 return json!({"ok": false, "error": sup.explain_unavailable_model(&model_id)});
             };
-            if explicit_named {
+            let promote_primary = payload
+                .as_object_mut()
+                .and_then(|obj| obj.remove("promote_primary"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| {
+                    payload.get("internal_brain").and_then(Value::as_bool) != Some(false)
+                });
+            if explicit_named && promote_primary {
                 sup.activate_request_primary(&model_id);
             }
             if let Some(obj) = payload.as_object_mut() {
@@ -816,7 +823,14 @@ async fn handle_ipc_chat_stream<W: tokio::io::AsyncWrite + Unpin>(
         let _ = writer.write_all(format!("{msg}\n").as_bytes()).await;
         return;
     };
-    if explicit_named {
+    let promote_primary = payload
+        .as_object_mut()
+        .and_then(|obj| obj.remove("promote_primary"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| {
+            payload.get("internal_brain").and_then(Value::as_bool) != Some(false)
+        });
+    if explicit_named && promote_primary {
         sup.activate_request_primary(&model_id);
     }
     if let Some(obj) = payload.as_object_mut() {
