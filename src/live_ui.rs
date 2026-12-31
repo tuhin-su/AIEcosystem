@@ -10,8 +10,6 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const MAX_LIVE_EVENTS: usize = 2000;
-
 const RESET: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
 const DIM: &str = "\x1b[2m";
@@ -688,6 +686,9 @@ impl LiveInspectionState {
                         "ERR" => (RED, "ERROR"),
                         _ => (DIM, kind.as_str()),
                     };
+                    if !self.show_traces && kind != "ERR" {
+                        continue;
+                    }
                     let m_str = model
                         .as_deref()
                         .map(|m| format!(" {BOLD}{m}{RESET}"))
