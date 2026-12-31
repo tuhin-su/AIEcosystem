@@ -161,9 +161,9 @@ missing_components = []
 [[models]]
 id = "unlimited_ocr_2"
 backend = "llama_ocr2"
-path = "models/utils/ocr/Unlimited-OCR-2-BF16.gguf"
+path = "models/utils/ocr/Unlimited-OCR-2-Q8_0.gguf"
 mmproj_path = "models/utils/ocr/mmproj-Unlimited-OCR-2-F16.gguf"
-size_mib = 5613.6
+size_mib = 2988.8
 mmproj_size_mib = 787.0
 architecture = "qwen2vl"
 purpose = "On-demand OCR and document reading"
