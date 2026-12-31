@@ -187,6 +187,7 @@ pub fn build_soul_system_block(
             memories.len()
         ));
     }
+    parts.push("[/AIECO_SOUL]".to_string());
     parts.join("\n")
 }
 

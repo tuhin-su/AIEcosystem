@@ -5726,6 +5726,7 @@ impl ModelSupervisor {
             "[AIECO_INTERNAL_BRAIN]".to_string(),
             format!("Self: {self_entry} | Primary: {primary_id} | Peers: {peers_line}"),
             "Call: <aieco_delegate>{\"model\":\"<id>\",\"prompt\":\"<task>\"}</aieco_delegate> | Inspect: <aieco_delegate>{\"inspect\":[\"<id>\"]}</aieco_delegate> | Recall: <aieco_recall>{\"query\":\"<name>\"}</aieco_recall>".to_string(),
+            "[/AIECO_INTERNAL_BRAIN]".to_string(),
         ]
         .join("\n")
     }
@@ -6689,12 +6690,36 @@ fn extract_chat_completion_text(body: &Value) -> String {
     reasoning.to_string()
 }
 
+fn strip_aieco_injected_blocks(text: &str) -> (usize, String) {
+    let mut cleaned = text.to_string();
+    let mut aieco_chars = 0usize;
+    for (open, close) in [
+        ("[AIECO_SOUL]", "[/AIECO_SOUL]"),
+        ("[AIECO_INTERNAL_BRAIN]", "[/AIECO_INTERNAL_BRAIN]"),
+    ] {
+        while let Some(start) = cleaned.find(open) {
+            let after = &cleaned[start + open.len()..];
+            if let Some(end_rel) = after.find(close) {
+                let end = start + open.len() + end_rel + close.len();
+                aieco_chars += cleaned[start..end].chars().count();
+                cleaned.replace_range(start..end, "");
+            } else {
+                aieco_chars += cleaned[start..].chars().count();
+                cleaned.truncate(start);
+                break;
+            }
+        }
+    }
+    (aieco_chars, cleaned.trim().to_string())
+}
+
 fn format_debug_input_markdown(
     _source: &str,
     _is_stream: bool,
     messages: &[Value],
     tools: Option<&Value>,
 ) -> String {
+    let mut brain_chars = 0usize;
     let mut system_chars = 0usize;
     let mut input_chars = 0usize;
     let mut visible_msgs: Vec<(&str, String)> = Vec::new();
@@ -6723,7 +6748,12 @@ fn format_debug_input_markdown(
             None => String::new(),
         };
         if role == "system" {
-            system_chars += content_str.chars().count();
+            let (injected, user_sys) = strip_aieco_injected_blocks(&content_str);
+            brain_chars += injected;
+            if !user_sys.is_empty() {
+                system_chars += user_sys.chars().count();
+                visible_msgs.push(("system", user_sys));
+            }
             continue;
         }
         let body = content_str.trim().to_string();
@@ -6733,17 +6763,19 @@ fn format_debug_input_markdown(
         }
     }
 
-    let mut out = String::new();
+    let mut ctx_parts = vec![format!("`input[{input_chars}]`")];
+    if system_chars > 0 {
+        ctx_parts.push(format!("`system[{system_chars}]`"));
+    }
+    if brain_chars > 0 {
+        ctx_parts.push(format!("`brain[{brain_chars}]`"));
+    }
     let tool_count = tools.and_then(Value::as_array).map_or(0, Vec::len);
     if tool_count > 0 {
-        out.push_str(&format!(
-            "**Context:** `system[{system_chars}]` `input[{input_chars}]` `tools[{tool_count}]`\n\n"
-        ));
-    } else {
-        out.push_str(&format!(
-            "**Context:** `system[{system_chars}]` `input[{input_chars}]`\n\n"
-        ));
+        ctx_parts.push(format!("`tools[{tool_count}]`"));
     }
+
+    let mut out = format!("**Context:** {}\n\n", ctx_parts.join(" "));
     for (role, body) in visible_msgs {
         out.push_str(&format!("### {role}\n{body}\n\n"));
     }

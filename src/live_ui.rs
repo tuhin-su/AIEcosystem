@@ -571,17 +571,17 @@ impl LiveInspectionState {
             format!("  {DIM}({}){RESET}", self.last_status)
         };
         lines.push(format!(
-            "{BOLD}{MAGENTA}Internal Inspection{RESET}  Model: {BOLD}{CYAN}{active_model}{RESET}  [{phase_badge}]{status_suffix}"
+            "{BOLD}Model:{RESET} {BOLD}{CYAN}{active_model}{RESET}  {phase_badge}{status_suffix}"
         ));
+        lines.push(String::new());
 
         if self.phase == InspectionPhase::Idle
             && self.input_md.is_empty()
             && self.thinking_md.is_empty()
             && self.output_md.is_empty()
-            && self.traces.is_empty()
         {
             lines.push(format!(
-                "{DIM}  Waiting for live inference on loaded model (zero disk history)...{RESET}"
+                "{DIM}Waiting for live request...{RESET}"
             ));
             return lines;
         }
@@ -594,10 +594,11 @@ impl LiveInspectionState {
             CYAN,
             self.show_input,
             &self.input_md,
-            "(no input captured yet)",
+            "(no input yet)",
             md_width,
         );
         if !self.thinking_md.trim().is_empty() {
+            lines.push(String::new());
             render_inspection_section(
                 &mut lines,
                 "2",
@@ -609,6 +610,7 @@ impl LiveInspectionState {
                 md_width,
             );
         }
+        lines.push(String::new());
         render_inspection_section(
             &mut lines,
             "3",
@@ -635,14 +637,10 @@ fn render_inspection_section(
     md_width: usize,
 ) {
     let icon = if expanded { "▾" } else { "▸" };
-    let chars = markdown.chars().count();
-    let size_badge = if chars == 0 {
-        format!("{DIM}(empty){RESET}")
-    } else {
-        format!("{DIM}({chars} chars){RESET}")
-    };
+    let rule_w = md_width.saturating_sub(title.len() + 8).clamp(8, 56);
     out.push(format!(
-        "{color}{BOLD}{icon} [{key_hint}] {title}{RESET} {size_badge}"
+        "{color}{BOLD}{icon} [{key_hint}] {title}{RESET} {DIM}{}{RESET}",
+        "─".repeat(rule_w)
     ));
     if !expanded {
         return;
