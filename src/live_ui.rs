@@ -993,13 +993,21 @@ async fn run_debug_unix_sock(sock_path: &Path, no_tui: bool) -> Result<()> {
     }
 
     let mut lines = BufReader::new(reader).lines();
+    let mut cached_body: Vec<String> = Vec::new();
+    let mut last_cols: usize = 0;
     loop {
         if interactive {
             let (cols, rows) = terminal_size();
-            let rendered_body = state.render_lines(latest_ps.as_ref(), cols);
+            if cols != last_cols {
+                dirty = true;
+                last_cols = cols;
+            }
+            if dirty {
+                cached_body = state.render_lines(latest_ps.as_ref(), cols);
+            }
             let header_est = 2usize;
             let body_rows = rows.saturating_sub(header_est + 2).max(4);
-            let max_scroll = rendered_body.len().saturating_sub(body_rows);
+            let max_scroll = cached_body.len().saturating_sub(body_rows);
             for act in poll_keys(&mut key_buf) {
                 dirty = true;
                 if apply_debug_key_action(
@@ -1014,8 +1022,8 @@ async fn run_debug_unix_sock(sock_path: &Path, no_tui: bool) -> Result<()> {
                 }
             }
             if dirty {
-                let rendered_body = state.render_lines(latest_ps.as_ref(), cols);
-                draw_debug_tui(latest_ps.as_ref(), &rendered_body, scroll_offset, auto_follow)?;
+                cached_body = state.render_lines(latest_ps.as_ref(), cols);
+                draw_debug_tui(latest_ps.as_ref(), &cached_body, scroll_offset, auto_follow)?;
                 dirty = false;
             }
         }

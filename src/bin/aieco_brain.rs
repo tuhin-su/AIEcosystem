@@ -93,7 +93,7 @@ async fn main() -> Result<()> {
                             loop {
                                 tokio::select! {
                                     _ = ticker.tick() => {
-                                        let msg = json!({"event": "tick", "data": sup.live_ps_snapshot()});
+                                        let msg = json!({"event": "tick", "data": sup.live_debug_tick_snapshot()});
                                         if writer.write_all(format!("{msg}\n").as_bytes()).await.is_err() {
                                             break;
                                         }

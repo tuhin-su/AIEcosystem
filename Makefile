@@ -76,16 +76,21 @@ install: build optional-runtimes
 		--exclude='/target/' --exclude='/data/' --exclude='/models/' --exclude='/runtimes/' \
 		--exclude='/skills/' --exclude='/plugins/' --exclude='/python/' \
 		--exclude='/config/config.json' --exclude='/config/secrets.json' \
+		--exclude='/config/SOUL.md' \
 		--exclude='/config/users.json' --exclude='/config/hardware_profile.toml' \
 		"$(APP_HOME)/" "$(OPT_HOME)/"
 	@if [ ! -f "$(OPT_HOME)/config/config.json" ] && [ -f "$(APP_HOME)/config/config.json" ]; then \
 		$(SUDO) install -d -m 755 "$(OPT_HOME)/config"; \
 		$(SUDO) install -m 600 "$(APP_HOME)/config/config.json" "$(OPT_HOME)/config/config.json"; \
 	fi
+	@if [ ! -f "$(OPT_HOME)/config/SOUL.md" ] && [ -f "$(APP_HOME)/config/SOUL.md" ]; then \
+		$(SUDO) install -d -m 755 "$(OPT_HOME)/config"; \
+		$(SUDO) install -m 644 "$(APP_HOME)/config/SOUL.md" "$(OPT_HOME)/config/SOUL.md"; \
+	fi
 	$(SUDO) rm -rf "$(OPT_HOME)/skills" "$(OPT_HOME)/plugins" "$(OPT_HOME)/python"
 	$(SUDO) install -d -m 755 "$(OPT_HOME)/models" "$(OPT_HOME)/runtimes"
 	$(SUDO) install -d -m 755 "$(OPT_HOME)/target/release"
-	$(SUDO) rsync -a "$(APP_HOME)/models/" "$(OPT_HOME)/models/"
+	$(SUDO) rsync -a --ignore-existing "$(APP_HOME)/models/" "$(OPT_HOME)/models/"
 	$(SUDO) rsync -a "$(APP_HOME)/runtimes/" "$(OPT_HOME)/runtimes/"
 	$(SUDO) install -m 755 "$(AIECO)" "$(OPT_AIECO)"
 	$(SUDO) install -m 755 "$(AIECO_BRAIN)" "$(OPT_AIECO_BRAIN)"

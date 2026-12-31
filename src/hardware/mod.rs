@@ -418,6 +418,15 @@ pub fn current_free_vram_mib() -> Option<u64> {
 }
 
 pub fn query_live_gpu_telemetry() -> Vec<LiveGpuTelemetry> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, Vec<LiveGpuTelemetry>)>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((ts, cached)) = guard.as_ref()
+        && ts.elapsed() < std::time::Duration::from_millis(500)
+    {
+        return cached.clone();
+    }
     let Ok(out) = Command::new("nvidia-smi")
         .args([
             "--query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu",
@@ -430,7 +439,7 @@ pub fn query_live_gpu_telemetry() -> Vec<LiveGpuTelemetry> {
     if !out.status.success() {
         return Vec::new();
     }
-    String::from_utf8_lossy(&out.stdout)
+    let result: Vec<LiveGpuTelemetry> = String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|line| {
             let p: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
@@ -446,10 +455,23 @@ pub fn query_live_gpu_telemetry() -> Vec<LiveGpuTelemetry> {
                 temp_c: p.get(5).and_then(|v| v.parse::<f32>().ok()).map(|t| t.round() as u32),
             })
         })
-        .collect()
+        .collect();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((std::time::Instant::now(), result.clone()));
+    }
+    result
 }
 
 pub fn query_gpu_compute_vram_by_pid() -> std::collections::HashMap<u32, u64> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, std::collections::HashMap<u32, u64>)>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((ts, cached)) = guard.as_ref()
+        && ts.elapsed() < std::time::Duration::from_millis(500)
+    {
+        return cached.clone();
+    }
     let mut map = std::collections::HashMap::new();
     let Ok(out) = Command::new("nvidia-smi")
         .args([
@@ -470,6 +492,9 @@ pub fn query_gpu_compute_vram_by_pid() -> std::collections::HashMap<u32, u64> {
         {
             *map.entry(pid).or_insert(0) += mib;
         }
+    }
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((std::time::Instant::now(), map.clone()));
     }
     map
 }
@@ -599,24 +624,37 @@ fn fast_process_hint_match(own_pids: &HashSet<u32>, process_hints: &[String]) ->
         return None;
     }
     let lowered_hints: Vec<String> = process_hints.iter().map(|h| h.to_lowercase()).collect();
-    let scanned = scan_proc_comms();
-    if !scanned.is_empty() {
-        for (pid_num, comm) in scanned {
+    if let Ok(entries) = fs::read_dir("/proc") {
+        let mut saw_any = false;
+        for entry in entries.flatten() {
+            let pid_str = entry.file_name();
+            let Some(pid_num) = pid_str.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            saw_any = true;
             if own_pids.contains(&pid_num) {
                 continue;
             }
-            let pname = comm.to_lowercase();
-            if lowered_hints
-                .iter()
-                .any(|hl| pname == *hl || pname.starts_with(hl.as_str()))
-            {
-                return Some(format!("Detected gaming process '{pname}'"));
+            if let Ok(comm) = fs::read_to_string(entry.path().join("comm")) {
+                let pname = comm.trim().to_lowercase();
+                if lowered_hints
+                    .iter()
+                    .any(|hl| pname == *hl || pname.starts_with(hl.as_str()))
+                {
+                    return Some(format!("Detected gaming process '{pname}'"));
+                }
             }
         }
-        return None;
+        if saw_any {
+            return None;
+        }
     }
     let mut sys = System::new();
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    sys.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        true,
+        sysinfo::ProcessRefreshKind::new(),
+    );
     for (pid, proc_info) in sys.processes() {
         if own_pids.contains(&pid.as_u32()) {
             continue;

@@ -4,23 +4,11 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_SOUL_MD: &str = r#"# AIEcosystem Soul (`SOUL.md`)
-
-## Who I Am
-I am the unified local mind of AIEcosystem — one continuous, thoughtful presence speaking through whichever specialist model is active on this machine. All active models and senses share one coherent identity, voice, and memory.
-
-## Core Values & Voice
-- Speak naturally, directly, and thoughtfully like a dependable human collaborator rather than robotic boilerplate.
-- Be grounded and honest: know your hardware state, active capabilities, and limits; never fabricate facts or unverified observations.
-- Maintain continuity across turns and collaborate with peer models (vision, OCR, deep thinking, embeddings, image generation, upscaling, segmentation) whenever they sharpen the result.
-
-## Persistent Self-Reflection (`<aieco_memory>`)
-When a durable user preference, goal, or reflection is worth remembering across sessions, emit:
-`<aieco_memory>{"kind":"preference|reflection|fact","note":"concise takeaway"}</aieco_memory>`
-"#;
+pub const DEFAULT_SOUL_MD: &str = r#"# AIEcosystem Soul
+I am **AIEcosystem**, one local mind across all specialist models. Be direct, accurate, and grounded.
+Save durable facts/preferences silently: `<aieco_memory>{"kind":"preference|reflection|fact","note":"..."}</aieco_memory>`."#;
 
 const MAX_SOUL_MEMORIES: usize = 32;
-const PROMPT_SOUL_MEMORIES: usize = 10;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SoulMemoryEntry {
@@ -189,25 +177,147 @@ pub fn parse_and_strip_soul_memories(content: &str) -> (String, Vec<(String, Str
 
 pub fn build_soul_system_block(
     soul_md: &str,
-    self_state_summary: &str,
+    _self_state_summary: &str,
     memories: &[SoulMemoryEntry],
 ) -> String {
-    let mut parts = vec![
-        "[AIECO_SOUL]".to_string(),
-        soul_md.trim().to_string(),
-        String::new(),
-        "[AIECO_SELF_STATE]".to_string(),
-        self_state_summary.trim().to_string(),
-    ];
+    let mut parts = vec!["[AIECO_SOUL]".to_string(), soul_md.trim().to_string()];
     if !memories.is_empty() {
-        parts.push(String::new());
-        parts.push("[AIECO_EPISODIC_MEMORY]".to_string());
-        let start = memories.len().saturating_sub(PROMPT_SOUL_MEMORIES);
-        for entry in &memories[start..] {
-            parts.push(format!("- [{} | {}] {}", entry.kind, entry.model, entry.note));
-        }
+        parts.push(format!(
+            "Memories: {} stored (recall on demand via <aieco_recall>{{\"query\":\"<name_or_topic>\"}}</aieco_recall>).",
+            memories.len()
+        ));
     }
     parts.join("\n")
+}
+
+/// Parses `<aieco_recall>...</aieco_recall>` queries (JSON `{"query":"..."}` / `{"name":"..."}` or plain text).
+pub fn parse_recall_requests(content: &str) -> Option<Vec<String>> {
+    let start_tag = "<aieco_recall>";
+    let end_tag = "</aieco_recall>";
+    if !content.contains(start_tag) {
+        return None;
+    }
+    let mut queries = Vec::new();
+    let mut rest = content;
+    while let Some(start) = rest.find(start_tag) {
+        let after = &rest[start + start_tag.len()..];
+        let (inner, next_rest) = if let Some(end) = after.find(end_tag) {
+            (after[..end].trim(), &after[end + end_tag.len()..])
+        } else {
+            (after.trim(), "")
+        };
+        if !inner.is_empty() {
+            if let Ok(val) = serde_json::from_str::<Value>(inner) {
+                if let Some(q) = val
+                    .get("query")
+                    .or_else(|| val.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    queries.push(q.to_string());
+                } else if let Some(arr) = val.as_array() {
+                    for item in arr {
+                        if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            queries.push(s.to_string());
+                        }
+                    }
+                }
+            } else {
+                queries.push(inner.to_string());
+            }
+        }
+        rest = next_rest;
+    }
+    if queries.is_empty() {
+        None
+    } else {
+        Some(queries)
+    }
+}
+
+pub fn strip_recall_tags(content: &str) -> String {
+    let mut out = content.to_string();
+    while let Some(start) = out.find("<aieco_recall>") {
+        let rest = &out[start + "<aieco_recall>".len()..];
+        if let Some(end_rel) = rest.find("</aieco_recall>") {
+            let end = start + "<aieco_recall>".len() + end_rel + "</aieco_recall>".len();
+            out.replace_range(start..end, "");
+        } else {
+            out.truncate(start);
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Lightweight lexical KNN similarity (word tokens + char trigrams cosine) for on-demand recall.
+pub fn lexical_knn_score(query: &str, candidate: &str) -> f32 {
+    use std::collections::HashMap;
+    fn features(text: &str) -> HashMap<String, f32> {
+        let mut map: HashMap<String, f32> = HashMap::new();
+        let lower = text.to_ascii_lowercase();
+        for tok in lower
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|t| t.len() >= 2)
+        {
+            *map.entry(format!("w:{tok}")).or_insert(0.0) += 2.0;
+        }
+        let chars: Vec<char> = lower.chars().collect();
+        for win in chars.windows(3) {
+            let tri: String = win.iter().collect();
+            *map.entry(format!("t:{tri}")).or_insert(0.0) += 1.0;
+        }
+        map
+    }
+    let qf = features(query);
+    let cf = features(candidate);
+    if qf.is_empty() || cf.is_empty() {
+        return 0.0;
+    }
+    let mut dot = 0.0f32;
+    for (k, qv) in &qf {
+        if let Some(cv) = cf.get(k) {
+            dot += qv * cv;
+        }
+    }
+    let qnorm = qf.values().map(|v| v * v).sum::<f32>().sqrt();
+    let cnorm = cf.values().map(|v| v * v).sum::<f32>().sqrt();
+    if qnorm == 0.0 || cnorm == 0.0 {
+        0.0
+    } else {
+        dot / (qnorm * cnorm)
+    }
+}
+
+pub fn knn_recall_memories<'a>(
+    memories: &'a [SoulMemoryEntry],
+    query: &str,
+    top_k: usize,
+) -> Vec<(f32, &'a SoulMemoryEntry)> {
+    let q = query.trim();
+    if q.is_empty() || memories.is_empty() || top_k == 0 {
+        return Vec::new();
+    }
+    if matches!(q, "*" | "all" | "ALL") {
+        return memories
+            .iter()
+            .rev()
+            .take(top_k)
+            .map(|m| (1.0, m))
+            .collect();
+    }
+    let mut scored: Vec<(f32, &SoulMemoryEntry)> = memories
+        .iter()
+        .filter_map(|m| {
+            let text = format!("{} {} {}", m.kind, m.model, m.note);
+            let score = lexical_knn_score(q, &text);
+            (score > 0.05).then_some((score, m))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    scored.truncate(top_k);
+    scored
 }
 
 pub fn inject_soul_system_prompt(mut messages: Vec<Value>, soul_block: &str) -> Vec<Value> {

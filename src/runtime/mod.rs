@@ -40,8 +40,9 @@ use brain::{
     inject_internal_brain_system_prompt, model_delegation_param_spec, split_data_url,
     soul::{
         SoulMemoryEntry, append_soul_memory, build_soul_system_block, clear_soul_memories,
-        inject_soul_system_prompt, load_soul_memories, parse_and_strip_soul_memories,
-        read_soul_markdown, resolve_soul_path, write_soul_markdown,
+        inject_soul_system_prompt, knn_recall_memories, lexical_knn_score, load_soul_memories,
+        parse_and_strip_soul_memories, parse_recall_requests, read_soul_markdown,
+        resolve_soul_path, strip_recall_tags, write_soul_markdown,
     },
 };
 pub use enums::{OpenAiChatResponse, PlacementTarget};
@@ -1215,7 +1216,11 @@ impl ModelSupervisor {
         let mut live_sys = System::new();
         live_sys.refresh_memory();
         live_sys.refresh_cpu_usage();
-        live_sys.refresh_processes(ProcessesToUpdate::All, true);
+        live_sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            sysinfo::ProcessRefreshKind::new().with_memory().with_cpu(),
+        );
 
         let data_dir = if config.data_dir.is_absolute() {
             config.data_dir.clone()
@@ -1282,8 +1287,9 @@ impl ModelSupervisor {
             cpu_gate: Arc::new(tokio::sync::Mutex::new(())),
             http: Client::builder()
                 .tcp_nodelay(true)
-                .pool_max_idle_per_host(0)
-                .timeout(Duration::from_secs(600))
+                .pool_max_idle_per_host(8)
+                .pool_idle_timeout(Duration::from_secs(90))
+                .connect_timeout(Duration::from_secs(10))
                 .build()?,
             gpu_proc: Mutex::new(None),
             secondary_gpu_proc: Mutex::new(None),
@@ -2878,15 +2884,41 @@ impl ModelSupervisor {
         *self.live_active_op.lock() = op;
     }
 
+    pub fn live_debug_tick_snapshot(&self) -> Value {
+        let active_model = self
+            .gpu_proc
+            .lock()
+            .as_ref()
+            .map(|p| p.model_id.clone())
+            .or_else(|| self.secondary_gpu_proc.lock().as_ref().map(|p| p.model_id.clone()))
+            .or_else(|| self.cpu_proc.lock().as_ref().map(|p| p.model_id.clone()));
+        let active_op = self.live_active_op.lock().clone();
+        json!({
+            "ts": chrono::Local::now().format("%H:%M:%S").to_string(),
+            "active_model": active_model,
+            "active_op": active_op,
+        })
+    }
+
     pub fn live_ps_snapshot(&self) -> LivePsSnapshot {
         let status = self.status();
-        let gpus = query_live_gpu_telemetry();
-        let pid_vram = query_gpu_compute_vram_by_pid();
+        let (gpus, pid_vram) = std::thread::scope(|s| {
+            let t_gpu = s.spawn(query_live_gpu_telemetry);
+            let t_pid = s.spawn(query_gpu_compute_vram_by_pid);
+            (
+                t_gpu.join().unwrap_or_default(),
+                t_pid.join().unwrap_or_default(),
+            )
+        });
 
         let mut sys = self.live_sys.lock();
         sys.refresh_memory();
         sys.refresh_cpu_usage();
-        sys.refresh_processes(ProcessesToUpdate::All, true);
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            sysinfo::ProcessRefreshKind::new().with_memory().with_cpu(),
+        );
 
         let managed_gpu = self
             .gpu_proc
@@ -3485,6 +3517,33 @@ impl ModelSupervisor {
                             sanitize_single_line(reasoning, 180),
                         );
                     }
+                    if let Some(queries) = parse_recall_requests(&content)
+                        && inspects_used < MAX_FREE_INSPECTS
+                    {
+                        let recalled = self.recall_knowledge(
+                            model_id,
+                            &queries,
+                            allowed_models.as_deref(),
+                        );
+                        inspects_used += 1;
+                        flow.stage(
+                            LogLevel::Info,
+                            "recall",
+                            format!(
+                                "{model_id} recalled [{}] ({} chars, free={inspects_used}/{MAX_FREE_INSPECTS})",
+                                queries.join(", "),
+                                recalled.len()
+                            ),
+                        );
+                        self.emit_live_event(
+                            "RECALL",
+                            Some(model_id),
+                            format!("Recalled [{}]", queries.join(", ")),
+                        );
+                        working_messages.push(json!({"role": "assistant", "content": content}));
+                        working_messages.push(json!({"role": "user", "content": recalled}));
+                        continue;
+                    }
                     if let Some(reqs) = parse_internal_delegations(&content) {
                         let all_inspect = reqs.iter().all(|r| r.inspect_targets().is_some());
                         if all_inspect && inspects_used < MAX_FREE_INSPECTS {
@@ -3660,22 +3719,31 @@ impl ModelSupervisor {
 
                     if !delegation_chain.is_empty() {
                         body["aieco_delegation_chain"] = json!(delegation_chain);
-                        if let Some(msg) = body
-                            .pointer("/choices/0/message/content")
-                            .and_then(Value::as_str)
-                            .map(strip_delegation_tags)
+                    }
+                    if let Some(raw_msg) = body
+                        .pointer("/choices/0/message/content")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                    {
+                        let cleaned_recall = strip_recall_tags(&raw_msg);
+                        let msg = if !delegation_chain.is_empty() {
+                            strip_delegation_tags(&cleaned_recall)
+                        } else {
+                            cleaned_recall
+                        };
+                        let final_msg = if !delegation_chain.is_empty()
+                            && hop >= max_hops
+                            && explicit_max_hops.is_none()
                         {
-                            let final_msg = if hop >= max_hops && explicit_max_hops.is_none() {
-                                if msg.is_empty() {
-                                    format!("[Stopped: delegation chain exceeded {max_hops} steps.]")
-                                } else {
-                                    format!("{msg}\n\n[Stopped: delegation chain exceeded {max_hops} steps.]")
-                                }
+                            if msg.is_empty() {
+                                format!("[Stopped: delegation chain exceeded {max_hops} steps.]")
                             } else {
-                                msg
-                            };
-                            body["choices"][0]["message"]["content"] = json!(final_msg);
-                        }
+                                format!("{msg}\n\n[Stopped: delegation chain exceeded {max_hops} steps.]")
+                            }
+                        } else {
+                            msg
+                        };
+                        body["choices"][0]["message"]["content"] = json!(final_msg);
                     }
                     if !exchange.artifacts.is_empty() {
                         body["aieco_artifacts"] = json!(exchange.artifacts);
@@ -5622,7 +5690,6 @@ impl ModelSupervisor {
             .unwrap_or_else(|| format!("{current_model_id}(active)"));
 
         let mut peer_summaries = Vec::new();
-        let mut lora_summaries = Vec::new();
         for m in self.available_runtime_models() {
             if m.id == current_model_id {
                 continue;
@@ -5636,40 +5703,121 @@ impl ModelSupervisor {
             if caps.len() == 1 && caps[0] == "text_encoder" {
                 continue;
             }
-            let model_loras = self.available_loras_for(&m);
-            if !model_loras.is_empty() {
-                let names: Vec<&str> = model_loras.iter().map(|(name, _)| name.as_str()).collect();
-                lora_summaries.push(format!("{}: [{}]", m.id, names.join(", ")));
+            let cap_s = if caps.is_empty() {
+                "chat".to_string()
+            } else {
+                caps.join(",")
+            };
+            if m.is_external() {
+                let prov = m.provider.as_deref().unwrap_or("api");
+                peer_summaries.push(format!("{}({cap_s}|external({prov}))", m.id));
+            } else {
+                peer_summaries.push(format!("{}({cap_s})", m.id));
             }
-            peer_summaries.push(format_model_mini_line(&m, m.id == primary_id, model_loras.len()));
         }
 
         let peers_line = if peer_summaries.is_empty() {
             "none".to_string()
         } else {
-            peer_summaries.join("; ")
+            peer_summaries.join(", ")
         };
 
-        let mut lines = vec![
+        [
             "[AIECO_INTERNAL_BRAIN]".to_string(),
-            format!("Self: {self_entry} | Primary: {primary_id} | Unified local brain (zero external APIs)."),
-            format!("Peers: {peers_line}"),
-        ];
-        if !lora_summaries.is_empty() {
-            lines.push(format!(
-                "LoRAs: {} (proactively pick and pass \"loras\":[\"<name>\"] in <aieco_delegate> whenever a matching LoRA improves the result—don't ask the user first)",
-                lora_summaries.join("; ")
-            ));
+            format!("Self: {self_entry} | Primary: {primary_id} | Peers: {peers_line}"),
+            "Call: <aieco_delegate>{\"model\":\"<id>\",\"prompt\":\"<task>\"}</aieco_delegate> | Inspect: <aieco_delegate>{\"inspect\":[\"<id>\"]}</aieco_delegate> | Recall: <aieco_recall>{\"query\":\"<name>\"}</aieco_recall>".to_string(),
+        ]
+        .join("\n")
+    }
+
+    /// On-demand KNN recall across soul memories, peer models/LoRAs, and hardware self-state.
+    pub fn recall_knowledge(
+        &self,
+        caller_id: &str,
+        queries: &[String],
+        allowed_models: Option<&[String]>,
+    ) -> String {
+        let memories = self.soul_memories();
+        let avail = self.available_runtime_models();
+        let in_scope = |m: &ManifestModel| {
+            m.id != caller_id
+                && allowed_models
+                    .is_none_or(|list| list.iter().any(|allowed| allowed == &m.id))
+        };
+
+        let mut sections = Vec::new();
+        for raw_q in queries {
+            let q = raw_q.trim();
+            if q.is_empty() {
+                continue;
+            }
+            let mut hits = Vec::new();
+
+            // 1. KNN search over Soul episodic memories
+            for (score, entry) in knn_recall_memories(&memories, q, 5) {
+                hits.push(format!(
+                    "- memory({:.2}) [{} | {}]: {}",
+                    score, entry.kind, entry.model, entry.note
+                ));
+            }
+
+            // 2. KNN search over peer models & compatible LoRAs
+            let mut model_hits: Vec<(f32, String)> = Vec::new();
+            for m in avail.iter().filter(|m| in_scope(m)) {
+                let caps = m.capabilities.as_deref().unwrap_or(&[]).join(" ");
+                let loras = self.available_loras_for(m);
+                let lora_names: Vec<&str> = loras.iter().map(|(n, _)| n.as_str()).collect();
+                let doc = format!(
+                    "{} {} {} {}",
+                    m.id,
+                    caps,
+                    m.purpose.as_deref().unwrap_or(""),
+                    lora_names.join(" ")
+                );
+                let score = lexical_knn_score(q, &doc);
+                if score > 0.08 {
+                    let lora_info = if lora_names.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" | loras=[{}]", lora_names.join(", "))
+                    };
+                    model_hits.push((
+                        score,
+                        format!(
+                            "- peer({:.2}) {} [{}]: {}{}",
+                            score,
+                            m.id,
+                            m.capabilities.as_deref().unwrap_or(&[]).join(","),
+                            m.purpose.as_deref().unwrap_or("specialist"),
+                            lora_info
+                        ),
+                    ));
+                }
+            }
+            model_hits.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            for (_, line) in model_hits.into_iter().take(4) {
+                hits.push(line);
+            }
+
+            // 3. Hardware / self-state if asked
+            let ql = q.to_ascii_lowercase();
+            if ["hardware", "gpu", "vram", "ram", "cpu", "state", "self", "system"]
+                .iter()
+                .any(|kw| ql.contains(kw))
+            {
+                hits.push(format!("- self_state: {}", self.build_self_state_summary(caller_id)));
+            }
+
+            if hits.is_empty() {
+                sections.push(format!("[AIECO_RECALL query=\"{q}\"]No matching memory or tool.[/AIECO_RECALL]"));
+            } else {
+                sections.push(format!(
+                    "[AIECO_RECALL query=\"{q}\"]\n{}\n[/AIECO_RECALL]",
+                    hits.join("\n")
+                ));
+            }
         }
-        lines.extend([
-            "To inspect peers: output ONLY <aieco_delegate>{\"inspect\":[\"p1\",\"p2\"]}</aieco_delegate>".to_string(),
-            "To run a peer: output ONLY <aieco_delegate>{\"model\":\"<id_or_cap>\",\"prompt\":\"<task>\"}</aieco_delegate> (or JSON array; refs: $prev, $image, $mask, $instances, $text).".to_string(),
-            "Example (image generation): <aieco_delegate>{\"model\":\"flux_3_klein\",\"prompt\":\"calm twilight sky, detailed\"}</aieco_delegate>".to_string(),
-            "Example (multiple images at once): <aieco_delegate>[{\"model\":\"flux_3_klein\",\"prompt\":\"prompt 1\"},{\"model\":\"flux_3_klein\",\"prompt\":\"prompt 2\"}]</aieco_delegate>".to_string(),
-            "Example (complex/thinking): <aieco_delegate>{\"model\":\"qwen3_vl_8b_thinking\",\"prompt\":\"analyze step by step: $text\"}</aieco_delegate>".to_string(),
-            "CRITICAL: Act proactively like a human collaborator—pick the best peer and compatible LoRAs yourself and run them immediately instead of asking permission. Never generate images in prose: output ONLY <aieco_delegate>...</aieco_delegate> and nothing else; the system runs it and gives you the real image next turn.".to_string(),
-        ]);
-        lines.join("\n")
+        sections.join("\n")
     }
 
     /// Returns full on-demand details (params, purpose, hardware, compatible/shared LoRAs + triggers)
@@ -7389,14 +7537,15 @@ capabilities = ["image_generation", "image_editing"]
         assert!(prompt.contains("[AIECO_INTERNAL_BRAIN]"));
         let scoped = sup.build_internal_brain_prompt_scoped("primary", Some(&[]));
         assert!(!scoped.contains("thinking(chat"));
-        // Mini inject stays compact (only names + short role + LoRA count, no full param specs or LoRA filename dump)
+        // Mini inject stays compact (only peer IDs + capabilities, no full param specs or LoRA dump)
         assert!(prompt.contains("Self: primary(chat|primary:"));
         assert!(prompt.contains("Primary: primary"));
-        assert!(prompt.contains("thinking(chat,thinking:Deep reasoning)"));
-        assert!(prompt.contains("qwen_edit(image_generation,image_editing|+2 shared_loras:"));
+        assert!(prompt.contains("thinking(chat,thinking)"));
+        assert!(prompt.contains("qwen_edit(image_generation,image_editing)"));
         assert!(!prompt.contains("| params: prompt:string"));
-        assert!(prompt.contains("LoRAs:") && prompt.contains("qwen-edit-skin"));
-        assert!(prompt.contains(r#"{"inspect":["p1","p2"]}"#));
+        assert!(!prompt.contains("qwen-edit-skin"));
+        assert!(prompt.contains(r#"{"inspect":["<id>"]}"#));
+        assert!(prompt.contains("<aieco_recall>"));
 
         // On-demand inspect returns full params + usable/shared LoRAs for requested peer(s) only
         let inspect_reqs = parse_internal_delegations(
@@ -8075,10 +8224,11 @@ capabilities = ["embeddings"]
         assert_eq!(captured.len(), 2);
         assert!(captured[0].contains("[AIECO_SOUL]"));
         assert!(captured[0].contains("unified voice of TestAIEco"));
-        assert!(captured[0].contains("[AIECO_SELF_STATE]"));
-        assert!(captured[0].contains("Active Voice: soul_peer"));
-        assert!(captured[1].contains("[AIECO_EPISODIC_MEMORY]"));
-        assert!(captured[1].contains("Keep architecture grounded in Rust"));
+        assert!(!captured[0].contains("[AIECO_SELF_STATE]"));
+        assert!(captured[1].contains("Memories: 1 stored"));
+        assert!(!captured[1].contains("Keep architecture grounded in Rust"));
+        let recalled = sup.recall_knowledge("soul_peer", &["Rust architecture".to_string()], None);
+        assert!(recalled.contains("Keep architecture grounded in Rust"));
     }
 
     #[tokio::test]
@@ -8451,21 +8601,23 @@ capabilities = ["text_encoder"]
         cfg2.save(&cfg_path).unwrap();
         sup.reload_brain_config(&cfg_path).unwrap();
 
-        // 1. Primary immediately sees BOTH new dynamic models (plus shared LoRA count on dyn_img)
+        // 1. Primary immediately sees BOTH new dynamic models (compact peers)
         let primary_mini = sup.build_internal_brain_prompt("primary");
-        assert!(primary_mini.contains("dyn_fast(chat,thinking:Ultra-fast dynamic assistant)"));
-        assert!(primary_mini.contains("dyn_img(image_generation|+1 shared_loras:Dynamically pulled image editor)"));
+        assert!(primary_mini.contains("dyn_fast(chat,thinking)"));
+        assert!(primary_mini.contains("dyn_img(image_generation)"));
 
         // 2. Dynamic chat model ITSELF gets full symmetrical Brain mini inject knowing primary & dyn_img
         let dyn_mini = sup.build_internal_brain_prompt("dyn_fast");
         assert!(dyn_mini.contains("Self: dyn_fast(chat,thinking:Ultra-fast dynamic assistant) | Primary: primary"));
-        assert!(dyn_mini.contains("primary(chat|primary:Main coordinator)"));
-        assert!(dyn_mini.contains("dyn_img(image_generation|+1 shared_loras:"));
+        assert!(dyn_mini.contains("primary(chat)"));
+        assert!(dyn_mini.contains("dyn_img(image_generation)"));
 
-        // 3. Inspecting ['dyn_img'] from 'dyn_fast' returns full params + shared 'skin_dyn' LoRA
+        // 3. Inspecting ['dyn_img'] or recalling 'skin_dyn' returns full params + shared 'skin_dyn' LoRA
         let details = sup.inspect_peers_details("dyn_fast", &["dyn_img".to_string()], None);
         assert!(details.contains("skin_dyn [shared arch=qwen_image_edit/qwen_image]"));
         assert!(details.contains("loras?:"));
+        let recall = sup.recall_knowledge("dyn_fast", &["skin_dyn".to_string()], None);
+        assert!(recall.contains("skin_dyn"));
     }
 
     #[test]
