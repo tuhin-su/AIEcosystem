@@ -832,9 +832,16 @@ async fn handle_ipc_chat_stream<W: tokio::io::AsyncWrite + Unpin>(
                 .pointer("/choices/0/message/content")
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            let reasoning = body
+                .pointer("/choices/0/message/reasoning_content")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let tool_calls = body.pointer("/choices/0/message/tool_calls").cloned();
-            if !text.is_empty() || tool_calls.is_some() {
+            if !text.is_empty() || !reasoning.is_empty() || tool_calls.is_some() {
                 let mut delta = json!({});
+                if !reasoning.is_empty() {
+                    delta["reasoning_content"] = json!(reasoning);
+                }
                 if !text.is_empty() {
                     delta["content"] = json!(text);
                 }

@@ -4548,6 +4548,23 @@ impl ModelSupervisor {
             Some(model_id),
             format!("sd-cli {width}x{height} refs={ref_count}"),
         );
+        if self.debug_tx.receiver_count() > 0 {
+            let loras_slice = options.loras.as_deref().unwrap_or(&[]);
+            let lora_list = if loras_slice.is_empty() {
+                "none".to_string()
+            } else {
+                loras_slice.join(", ")
+            };
+            self.emit_live_event(
+                "INPUT",
+                Some(model_id),
+                format!(
+                    "**Context:** `image[{width}x{height}]` `refs[{ref_count}]` `loras[{}]`\n\n### prompt\n{}\n\n**LoRAs:** `{lora_list}`",
+                    loras_slice.len(),
+                    prompt.trim()
+                ),
+            );
+        }
         let model = self
             .find_available_runtime_model(model_id)
             .with_context(|| self.explain_unavailable_model(model_id))?;
@@ -8756,6 +8773,147 @@ capabilities = ["text_encoder"]
         assert!(details.contains("loras?:"));
         let recall = sup.recall_knowledge("dyn_fast", &["skin_dyn".to_string()], None);
         assert!(recall.contains("skin_dyn"));
+    }
+
+    #[tokio::test]
+    async fn internal_brain_works_alongside_external_tools_and_delegates() {
+        use axum::{Json, Router, http::StatusCode, routing::post};
+        use tokio::net::TcpListener;
+
+        let root = TempRoot::new("tools-with-brain");
+        root.touch("runtimes/llama.cpp/llama-b13171/llama-server");
+        root.touch("models/primary.gguf");
+        root.touch("models/peer.gguf");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_systems = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cap_clone = Arc::clone(&captured_systems);
+        let calls_clone = Arc::clone(&calls);
+
+        tokio::spawn(async move {
+            let app = Router::new().route(
+                "/v1/chat/completions",
+                post(move |Json(payload): Json<Value>| {
+                    let cap = Arc::clone(&cap_clone);
+                    let cnt = Arc::clone(&calls_clone);
+                    async move {
+                        let sys = payload["messages"]
+                            .as_array()
+                            .and_then(|arr| {
+                                arr.iter().find(|m| m["role"] == "system")
+                            })
+                            .and_then(|m| m["content"].as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        cap.lock().unwrap().push(sys);
+                        let step = cnt.fetch_add(1, Ordering::SeqCst);
+                        let body = if step == 0 {
+                            json!({
+                                "choices": [{
+                                    "finish_reason": "stop",
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "<aieco_delegate>{\"model\":\"peer_b\",\"prompt\":\"check peer\"}</aieco_delegate>"
+                                    }
+                                }],
+                                "usage": {"completion_tokens": 12}
+                            })
+                        } else if step == 1 {
+                            json!({
+                                "choices": [{
+                                    "finish_reason": "stop",
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "peer_b alive"
+                                    }
+                                }],
+                                "usage": {"completion_tokens": 4}
+                            })
+                        } else {
+                            json!({
+                                "choices": [{
+                                    "finish_reason": "tool_calls",
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "",
+                                        "tool_calls": [{
+                                            "id": "call_1",
+                                            "type": "function",
+                                            "function": {"name": "list_tools", "arguments": "{}"}
+                                        }]
+                                    }
+                                }],
+                                "usage": {"completion_tokens": 8}
+                            })
+                        };
+                        (StatusCode::OK, Json(body))
+                    }
+                }),
+            );
+            let _ = axum::serve(listener, app).await;
+        });
+
+        root.write(
+            "models/manifest.toml",
+            "[[models]]\nid = \"unused_local\"\npath = \"models/primary.gguf\"\ncapabilities = [\"chat\"]\n",
+        );
+        let mut cfg = EngineConfig::default();
+        cfg.resolve_paths(&root.path);
+        cfg.ensure_dirs().unwrap();
+        let mut secrets = SecretStore::default();
+        secrets.set("provider:openai", "sk-mock-tools-brain");
+        secrets.save(&cfg.secrets_file).unwrap();
+        cfg.brain.soul = true;
+        cfg.brain.internal_brain = true;
+        for (mid, caps) in [
+            ("primary", vec!["chat".to_string()]),
+            ("peer_b", vec!["chat".to_string(), "thinking".to_string()]),
+        ] {
+            cfg.models.insert(
+                mid.to_string(),
+                crate::config::ModelConfigOverride {
+                    enabled: Some(true),
+                    backend: Some("external".to_string()),
+                    provider: Some("openai".to_string()),
+                    remote_model: Some("gpt-4o-mini".to_string()),
+                    base_url: Some(format!("http://{addr}/v1")),
+                    secret_ref: Some("provider:openai".to_string()),
+                    capabilities: Some(caps),
+                    ..Default::default()
+                },
+            );
+        }
+        let sup = ModelSupervisor::load(root.path.clone(), &cfg, dummy_hardware()).unwrap();
+        sup.activate_request_primary("primary");
+
+        let resp = sup
+            .openai_chat_completions(
+                "primary",
+                json!({
+                    "model": "primary",
+                    "messages": [{"role": "user", "content": "check your internal model calling system"}],
+                    "tools": [{"type": "function", "function": {"name": "list_tools", "parameters": {}}}]
+                }),
+            )
+            .await
+            .unwrap();
+
+        match resp {
+            OpenAiChatResponse::Json(body) => {
+                assert_eq!(body["aieco_delegation_chain"], json!(["peer_b"]));
+                assert_eq!(
+                    body["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+                    "list_tools"
+                );
+            }
+            _ => panic!("expected Json response"),
+        }
+        let captured = captured_systems.lock().unwrap();
+        assert!(captured[0].contains("[AIECO_SOUL]"));
+        assert!(captured[0].contains("[AIECO_INTERNAL_BRAIN]"));
+        assert!(captured[0].contains("peer_b(chat,thinking|external(openai))"));
     }
 
     #[test]
