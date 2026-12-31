@@ -10,7 +10,7 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const MAX_TURN_TRACES: usize = 40;
+const MAX_LIVE_EVENTS: usize = 2000;
 
 const RESET: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
@@ -427,15 +427,32 @@ enum InspectionPhase {
     Error,
 }
 
+const MAX_FEED_ITEMS: usize = 30;
+
+#[derive(Clone, Debug)]
+enum DebugFeedItem {
+    ModelEvent {
+        ts: String,
+        kind: String,
+        model: Option<String>,
+        detail: String,
+    },
+    Turn {
+        ts: String,
+        model: String,
+        phase: InspectionPhase,
+        status: String,
+        input_md: String,
+        thinking_md: String,
+        output_md: String,
+    },
+}
+
 #[derive(Clone, Debug)]
 struct LiveInspectionState {
     model: Option<String>,
     phase: InspectionPhase,
-    last_status: String,
-    input_md: String,
-    thinking_md: String,
-    output_md: String,
-    traces: VecDeque<LiveLine>,
+    items: VecDeque<DebugFeedItem>,
     show_input: bool,
     show_thinking: bool,
     show_output: bool,
@@ -447,11 +464,7 @@ impl Default for LiveInspectionState {
         Self {
             model: None,
             phase: InspectionPhase::Idle,
-            last_status: String::new(),
-            input_md: String::new(),
-            thinking_md: String::new(),
-            output_md: String::new(),
-            traces: VecDeque::new(),
+            items: VecDeque::new(),
             show_input: true,
             show_thinking: true,
             show_output: true,
@@ -463,86 +476,171 @@ impl Default for LiveInspectionState {
 impl LiveInspectionState {
     fn clear(&mut self) {
         self.phase = InspectionPhase::Idle;
-        self.last_status.clear();
-        self.input_md.clear();
-        self.thinking_md.clear();
-        self.output_md.clear();
-        self.traces.clear();
+        self.items.clear();
+    }
+
+    fn push_item(&mut self, item: DebugFeedItem) {
+        if self.items.len() >= MAX_FEED_ITEMS {
+            self.items.pop_front();
+        }
+        self.items.push_back(item);
+    }
+
+    fn latest_turn_mut(&mut self, model: Option<&str>) -> Option<&mut DebugFeedItem> {
+        self.items.iter_mut().rev().find(|item| match item {
+            DebugFeedItem::Turn { model: m, .. } => model.is_none_or(|req_m| req_m == m),
+            DebugFeedItem::ModelEvent { .. } => false,
+        })
+    }
+
+    fn ensure_latest_turn(&mut self, ts: &str, model: Option<&str>) -> &mut DebugFeedItem {
+        let has_match = self.items.iter().rev().any(|item| match item {
+            DebugFeedItem::Turn { model: m, .. } => model.is_none_or(|req_m| req_m == m),
+            DebugFeedItem::ModelEvent { .. } => false,
+        });
+        if !has_match {
+            self.push_item(DebugFeedItem::Turn {
+                ts: ts.to_string(),
+                model: model
+                    .or(self.model.as_deref())
+                    .unwrap_or("unknown")
+                    .to_string(),
+                phase: InspectionPhase::Running,
+                status: String::new(),
+                input_md: String::new(),
+                thinking_md: String::new(),
+                output_md: String::new(),
+            });
+        }
+        self.latest_turn_mut(model).expect("turn just inserted")
     }
 
     fn apply_event(&mut self, data: &Value) {
+        let ts = data["ts"].as_str().unwrap_or("--:--:--").to_string();
         let kind = data["kind"].as_str().unwrap_or("INFO");
         let model = data["model"].as_str().map(str::to_string);
         let detail = data["detail"].as_str().unwrap_or("");
 
         match kind {
+            "LOAD" | "PRIMARY" | "UNLOAD" | "DELEGATE" | "RECALL" => {
+                if matches!(kind, "LOAD" | "PRIMARY") && model.is_some() {
+                    self.model = model.clone();
+                } else if kind == "UNLOAD" && model.as_deref() == self.model.as_deref() {
+                    self.model = None;
+                }
+                self.push_item(DebugFeedItem::ModelEvent {
+                    ts,
+                    kind: kind.to_string(),
+                    model,
+                    detail: detail.to_string(),
+                });
+            }
             "INPUT" => {
-                self.model = model;
+                if model.is_some() {
+                    self.model = model.clone();
+                }
                 self.phase = InspectionPhase::Running;
-                self.last_status.clear();
-                self.input_md = detail.to_string();
-                self.thinking_md.clear();
-                self.output_md.clear();
-                self.traces.clear();
+                let m_name = model
+                    .or_else(|| self.model.clone())
+                    .unwrap_or_else(|| "unknown".to_string());
+                self.push_item(DebugFeedItem::Turn {
+                    ts,
+                    model: m_name,
+                    phase: InspectionPhase::Running,
+                    status: String::new(),
+                    input_md: detail.to_string(),
+                    thinking_md: String::new(),
+                    output_md: String::new(),
+                });
             }
             "THINK" => {
                 if model.is_some() {
-                    self.model = model;
+                    self.model = model.clone();
                 }
                 self.phase = InspectionPhase::Thinking;
-                self.thinking_md = detail.to_string();
+                if let DebugFeedItem::Turn {
+                    phase, thinking_md, ..
+                } = self.ensure_latest_turn(&ts, model.as_deref())
+                {
+                    *phase = InspectionPhase::Thinking;
+                    *thinking_md = detail.to_string();
+                }
             }
             "THINK_DELTA" => {
                 if model.is_some() {
-                    self.model = model;
+                    self.model = model.clone();
                 }
                 self.phase = InspectionPhase::Thinking;
-                self.thinking_md.push_str(detail);
+                if let DebugFeedItem::Turn {
+                    phase, thinking_md, ..
+                } = self.ensure_latest_turn(&ts, model.as_deref())
+                {
+                    *phase = InspectionPhase::Thinking;
+                    thinking_md.push_str(detail);
+                }
             }
             "OUT" => {
                 if model.is_some() {
-                    self.model = model;
+                    self.model = model.clone();
                 }
                 self.phase = InspectionPhase::Outputting;
-                self.output_md = detail.to_string();
+                if let DebugFeedItem::Turn {
+                    phase, output_md, ..
+                } = self.ensure_latest_turn(&ts, model.as_deref())
+                {
+                    *phase = InspectionPhase::Outputting;
+                    *output_md = detail.to_string();
+                }
             }
             "OUT_DELTA" => {
                 if model.is_some() {
-                    self.model = model;
+                    self.model = model.clone();
                 }
                 self.phase = InspectionPhase::Outputting;
-                self.output_md.push_str(detail);
+                if let DebugFeedItem::Turn {
+                    phase, output_md, ..
+                } = self.ensure_latest_turn(&ts, model.as_deref())
+                {
+                    *phase = InspectionPhase::Outputting;
+                    output_md.push_str(detail);
+                }
             }
             "DONE" => {
                 if model.is_some() {
-                    self.model = model;
+                    self.model = model.clone();
                 }
                 self.phase = InspectionPhase::Done;
-                self.last_status = detail.to_string();
-                self.push_trace(LiveLine::from_value(data));
+                if let Some(DebugFeedItem::Turn { phase, status, .. }) =
+                    self.latest_turn_mut(model.as_deref())
+                {
+                    *phase = InspectionPhase::Done;
+                    *status = detail.to_string();
+                }
             }
             "ERR" => {
                 if model.is_some() {
-                    self.model = model;
+                    self.model = model.clone();
                 }
                 self.phase = InspectionPhase::Error;
-                self.last_status = detail.to_string();
-                self.push_trace(LiveLine::from_value(data));
+                if let Some(DebugFeedItem::Turn { phase, status, .. }) =
+                    self.latest_turn_mut(model.as_deref())
+                {
+                    *phase = InspectionPhase::Error;
+                    *status = detail.to_string();
+                }
+                self.push_item(DebugFeedItem::ModelEvent {
+                    ts,
+                    kind: "ERR".to_string(),
+                    model,
+                    detail: detail.to_string(),
+                });
             }
             _ => {
                 if self.model.is_none() && model.is_some() {
                     self.model = model;
                 }
-                self.push_trace(LiveLine::from_value(data));
             }
         }
-    }
-
-    fn push_trace(&mut self, line: LiveLine) {
-        if self.traces.len() >= MAX_TURN_TRACES {
-            self.traces.pop_front();
-        }
-        self.traces.push_back(line);
     }
 
     fn render_lines(&self, ps: Option<&Value>, cols: usize) -> Vec<String> {
@@ -551,77 +649,129 @@ impl LiveInspectionState {
             .and_then(|v| v.get("active_model"))
             .and_then(Value::as_str)
             .map(str::to_string);
-        let active_model = self
-            .model
+        let active_model = loaded_model
             .as_deref()
-            .or(loaded_model.as_deref())
+            .or(self.model.as_deref())
             .unwrap_or("none");
 
-        let phase_badge = match self.phase {
-            InspectionPhase::Idle => format!("{DIM}○ IDLE{RESET}"),
-            InspectionPhase::Running => format!("{CYAN}{BOLD}● RUNNING{RESET}"),
-            InspectionPhase::Thinking => format!("{MAGENTA}{BOLD}● THINKING{RESET}"),
-            InspectionPhase::Outputting => format!("{GREEN}{BOLD}● STREAMING OUTPUT{RESET}"),
-            InspectionPhase::Done => format!("{BLUE}✓ DONE{RESET}"),
-            InspectionPhase::Error => format!("{RED}{BOLD}✗ ERROR{RESET}"),
-        };
-        let status_suffix = if self.last_status.is_empty() {
-            String::new()
-        } else {
-            format!("  {DIM}({}){RESET}", self.last_status)
-        };
+        let phase_badge = format_phase_badge(self.phase);
         lines.push(format!(
-            "{BOLD}Model:{RESET} {BOLD}{CYAN}{active_model}{RESET}  {phase_badge}{status_suffix}"
+            "  {BOLD}Active Model:{RESET} {BOLD}{CYAN}{active_model}{RESET}   {phase_badge}"
         ));
         lines.push(String::new());
 
-        if self.phase == InspectionPhase::Idle
-            && self.input_md.is_empty()
-            && self.thinking_md.is_empty()
-            && self.output_md.is_empty()
-        {
+        if self.items.is_empty() {
             lines.push(format!(
-                "{DIM}Waiting for live request...{RESET}"
+                "  {DIM}Waiting for live model loads and requests...{RESET}"
             ));
             return lines;
         }
 
-        let md_width = cols.saturating_sub(2).max(24);
-        render_inspection_section(
-            &mut lines,
-            "1",
-            "INPUT",
-            CYAN,
-            self.show_input,
-            &self.input_md,
-            "(no input yet)",
-            md_width,
-        );
-        if !self.thinking_md.trim().is_empty() {
-            lines.push(String::new());
-            render_inspection_section(
-                &mut lines,
-                "2",
-                "THINKING",
-                MAGENTA,
-                self.show_thinking,
-                &self.thinking_md,
-                "(no thinking tokens)",
-                md_width,
-            );
+        let inner_w = cols.saturating_sub(6).max(24);
+        for (idx, item) in self.items.iter().enumerate() {
+            if idx > 0 {
+                lines.push(String::new());
+            }
+            match item {
+                DebugFeedItem::ModelEvent {
+                    ts,
+                    kind,
+                    model,
+                    detail,
+                } => {
+                    let (color, label) = match kind.as_str() {
+                        "LOAD" => (GREEN, "MODEL LOAD"),
+                        "PRIMARY" => (CYAN, "PRIMARY"),
+                        "UNLOAD" => (YELLOW, "MODEL UNLOAD"),
+                        "DELEGATE" => (MAGENTA, "DELEGATE"),
+                        "RECALL" => (BLUE, "RECALL"),
+                        "ERR" => (RED, "ERROR"),
+                        _ => (DIM, kind.as_str()),
+                    };
+                    let m_str = model
+                        .as_deref()
+                        .map(|m| format!(" {BOLD}{m}{RESET}"))
+                        .unwrap_or_default();
+                    let rule_w = inner_w.min(54);
+                    lines.push(format!(
+                        "  {color}╭─ {BOLD}{label}{RESET}{m_str}  {DIM}[{ts}]{RESET}"
+                    ));
+                    if !detail.trim().is_empty() {
+                        lines.push(format!(
+                            "  {color}│{RESET}  {}",
+                            truncate_str(detail, inner_w)
+                        ));
+                    }
+                    lines.push(format!("  {color}╰{}{RESET}", "─".repeat(rule_w)));
+                }
+                DebugFeedItem::Turn {
+                    ts,
+                    model,
+                    phase,
+                    status,
+                    input_md,
+                    thinking_md,
+                    output_md,
+                } => {
+                    let badge = format_phase_badge(*phase);
+                    let status_s = if status.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  {DIM}({status}){RESET}")
+                    };
+                    lines.push(format!(
+                        "  {BOLD}{CYAN}━━━ REQUEST{RESET}  {BOLD}{model}{RESET}  {badge}{status_s}  {DIM}[{ts}]{RESET}"
+                    ));
+                    lines.push(String::new());
+                    render_inspection_section(
+                        &mut lines,
+                        "1",
+                        "INPUT",
+                        CYAN,
+                        self.show_input,
+                        input_md,
+                        "(no input yet)",
+                        inner_w,
+                    );
+                    if !thinking_md.trim().is_empty() {
+                        lines.push(String::new());
+                        render_inspection_section(
+                            &mut lines,
+                            "2",
+                            "THINKING",
+                            MAGENTA,
+                            self.show_thinking,
+                            thinking_md,
+                            "(no thinking tokens)",
+                            inner_w,
+                        );
+                    }
+                    lines.push(String::new());
+                    render_inspection_section(
+                        &mut lines,
+                        "3",
+                        "OUTPUT",
+                        GREEN,
+                        self.show_output,
+                        output_md,
+                        "(waiting for output...)",
+                        inner_w,
+                    );
+                }
+            }
         }
-        lines.push(String::new());
-        render_inspection_section(
-            &mut lines,
-            "3",
-            "OUTPUT",
-            GREEN,
-            self.show_output,
-            &self.output_md,
-            "(waiting for output...)",
-            md_width,
-        );
         lines
+    }
+}
+
+fn format_phase_badge(phase: InspectionPhase) -> String {
+    match phase {
+        InspectionPhase::Idle => format!("{DIM}○ IDLE{RESET}"),
+        InspectionPhase::Running => format!("{CYAN}{BOLD}● RUNNING{RESET}"),
+        InspectionPhase::Thinking => format!("{MAGENTA}{BOLD}● THINKING{RESET}"),
+        InspectionPhase::Outputting => format!("{GREEN}{BOLD}● STREAMING OUTPUT{RESET}"),
+        InspectionPhase::Done => format!("{BLUE}✓ DONE{RESET}"),
+        InspectionPhase::Error => format!("{RED}{BOLD}✗ ERROR{RESET}"),
     }
 }
 
@@ -639,18 +789,18 @@ fn render_inspection_section(
     let icon = if expanded { "▾" } else { "▸" };
     let rule_w = md_width.saturating_sub(title.len() + 8).clamp(8, 56);
     out.push(format!(
-        "{color}{BOLD}{icon} [{key_hint}] {title}{RESET} {DIM}{}{RESET}",
+        "  {color}{BOLD}{icon} [{key_hint}] {title}{RESET} {DIM}{}{RESET}",
         "─".repeat(rule_w)
     ));
     if !expanded {
         return;
     }
     if markdown.trim().is_empty() {
-        out.push(format!("{color}│{RESET} {DIM}{empty_hint}{RESET}"));
+        out.push(format!("  {color}│{RESET}  {DIM}{empty_hint}{RESET}"));
         return;
     }
     for line in render_markdown(markdown, md_width) {
-        out.push(format!("{color}│{RESET} {line}"));
+        out.push(format!("  {color}│{RESET}  {line}"));
     }
 }
 
@@ -1133,6 +1283,12 @@ mod tests {
         let mut st = LiveInspectionState::default();
         st.apply_event(&json!({
             "ts": "12:00:00.000",
+            "kind": "LOAD",
+            "model": "qwen3_vl_8b_thinking",
+            "detail": "gpu_partial port=18081"
+        }));
+        st.apply_event(&json!({
+            "ts": "12:00:00.100",
             "kind": "INPUT",
             "model": "qwen3_vl_8b_thinking",
             "detail": "### user\nExplain **Rust**"
@@ -1141,41 +1297,48 @@ mod tests {
         assert_eq!(st.phase, InspectionPhase::Running);
 
         st.apply_event(&json!({
-            "ts": "12:00:00.100",
+            "ts": "12:00:00.200",
             "kind": "THINK_DELTA",
             "model": "qwen3_vl_8b_thinking",
             "detail": "Let me think..."
         }));
         assert_eq!(st.phase, InspectionPhase::Thinking);
-        assert_eq!(st.thinking_md, "Let me think...");
 
         st.apply_event(&json!({
-            "ts": "12:00:00.200",
+            "ts": "12:00:00.300",
             "kind": "OUT_DELTA",
             "model": "qwen3_vl_8b_thinking",
             "detail": "Rust is a systems language."
         }));
         assert_eq!(st.phase, InspectionPhase::Outputting);
-        assert_eq!(st.output_md, "Rust is a systems language.");
 
         st.apply_event(&json!({
-            "ts": "12:00:00.300",
+            "ts": "12:00:00.400",
             "kind": "DONE",
             "model": "qwen3_vl_8b_thinking",
             "detail": "stream 300ms tokens=12"
         }));
         assert_eq!(st.phase, InspectionPhase::Done);
 
-        // New INPUT replaces current turn (no history retained)
+        // New model load + new INPUT appends to live flow log so user sees model changes
         st.apply_event(&json!({
             "ts": "12:00:01.000",
+            "kind": "LOAD",
+            "model": "qwen3_vl_4b_primary",
+            "detail": "gpu port=18081"
+        }));
+        st.apply_event(&json!({
+            "ts": "12:00:01.100",
             "kind": "INPUT",
             "model": "qwen3_vl_4b_primary",
             "detail": "### user\nNext question"
         }));
         assert_eq!(st.model.as_deref(), Some("qwen3_vl_4b_primary"));
-        assert!(st.thinking_md.is_empty());
-        assert!(st.output_md.is_empty());
-        assert!(st.traces.is_empty());
+        assert_eq!(st.items.len(), 4);
+        let rendered = st.render_lines(None, 80).join("\n");
+        assert!(rendered.contains("MODEL LOAD"));
+        assert!(rendered.contains("Explain"));
+        assert!(rendered.contains("Let me think..."));
+        assert!(rendered.contains("Next question"));
     }
 }
