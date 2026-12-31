@@ -5825,7 +5825,7 @@ impl ModelSupervisor {
                 continue;
             }
             let caps = m.capabilities.as_deref().unwrap_or(&[]);
-            if caps.len() == 1 && caps[0] == "text_encoder" {
+            if caps.len() == 1 && matches!(caps[0].as_str(), "text_encoder" | "vae") {
                 continue;
             }
             let cap_s = if caps.is_empty() {
@@ -8914,6 +8914,19 @@ capabilities = ["text_encoder"]
         assert!(captured[0].contains("[AIECO_SOUL]"));
         assert!(captured[0].contains("[AIECO_INTERNAL_BRAIN]"));
         assert!(captured[0].contains("peer_b(chat,thinking|external(openai))"));
+    }
+
+    #[test]
+    fn parse_internal_delegations_extracts_multiple_separate_tags() {
+        let content = r#"
+Here are the peers:
+<aieco_delegate>{"model":"qwen3_vl_8b_thinking","prompt":"test 1"}</aieco_delegate>
+<aieco_delegate>{"model":"qwen3_14b_heavy","prompt":"test 2"}</aieco_delegate>
+"#;
+        let reqs = parse_internal_delegations(content).unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].model, "qwen3_vl_8b_thinking");
+        assert_eq!(reqs[1].model, "qwen3_14b_heavy");
     }
 
     #[test]

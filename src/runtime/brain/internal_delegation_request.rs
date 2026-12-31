@@ -256,31 +256,40 @@ pub(crate) fn model_delegation_param_spec(backend: &str, caps: &[String]) -> Str
 }
 
 
-/// Parses either a single `<aieco_delegate>{...}</aieco_delegate>` object or a JSON array `[{...}, ...]`
-/// from model output (tolerating unclosed or malformed closing tags after the JSON payload).
+/// Parses all `<aieco_delegate>...</aieco_delegate>` blocks in model output, supporting a single
+/// JSON object, a JSON array `[{...}, ...]`, or multiple separate `<aieco_delegate>` tags.
 pub fn parse_internal_delegations(content: &str) -> Option<Vec<InternalDelegationRequest>> {
     let start_tag = "<aieco_delegate>";
     let end_tag = "</aieco_delegate>";
-    let start = content.find(start_tag)? + start_tag.len();
-    let rest = content[start..].trim_start();
-    let candidate = if let Some(end) = rest.find(end_tag) {
-        rest[..end].trim()
-    } else {
-        rest
-    };
-    let val = serde_json::Deserializer::from_str(candidate)
-        .into_iter::<Value>()
-        .next()?
-        .ok()?;
-    if val.is_array() {
-        serde_json::from_value::<Vec<InternalDelegationRequest>>(val)
-            .ok()
-            .filter(|v| !v.is_empty())
-    } else {
-        serde_json::from_value::<InternalDelegationRequest>(val)
-            .ok()
-            .map(|r| vec![r])
+    let mut all = Vec::new();
+    let mut cursor = content;
+
+    while let Some(start) = cursor.find(start_tag) {
+        let rest = cursor[start + start_tag.len()..].trim_start();
+        let (candidate, next_cursor) = if let Some(end) = rest.find(end_tag) {
+            (rest[..end].trim(), &rest[end + end_tag.len()..])
+        } else {
+            (rest, "")
+        };
+        if let Some(Ok(val)) = serde_json::Deserializer::from_str(candidate)
+            .into_iter::<Value>()
+            .next()
+        {
+            if val.is_array() {
+                if let Ok(list) = serde_json::from_value::<Vec<InternalDelegationRequest>>(val) {
+                    all.extend(list);
+                }
+            } else if let Ok(req) = serde_json::from_value::<InternalDelegationRequest>(val) {
+                all.push(req);
+            }
+        }
+        if next_cursor.is_empty() {
+            break;
+        }
+        cursor = next_cursor;
     }
+
+    if all.is_empty() { None } else { Some(all) }
 }
 
 pub(crate) fn inject_internal_brain_system_prompt(
