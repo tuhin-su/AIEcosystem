@@ -1654,10 +1654,6 @@ impl ModelSupervisor {
             .as_ref()
             .and_then(|m| m.backend.as_deref())
             .unwrap_or("llama");
-        let active_purpose = active_model
-            .as_ref()
-            .and_then(|m| m.purpose.as_deref())
-            .unwrap_or("General local assistant");
 
         let gpu_line = if let Some(gpu) = self.hardware.gpus.first() {
             let free_mib = current_free_vram_mib().unwrap_or(gpu.vram_free_mib);
@@ -1673,10 +1669,11 @@ impl ModelSupervisor {
         let available: Vec<String> = self
             .available_runtime_models()
             .into_iter()
-            .map(|m| {
-                let caps = m.capabilities.as_deref().unwrap_or(&[]).join(",");
-                format!("{}[{}]", m.id, caps)
+            .filter(|m| {
+                let caps = m.capabilities.as_deref().unwrap_or(&[]);
+                !(caps.len() == 1 && matches!(caps[0].as_str(), "text_encoder" | "vae"))
             })
+            .map(|m| m.id)
             .collect();
         let lora_count = self
             .all_available_loras_json()
@@ -1685,32 +1682,19 @@ impl ModelSupervisor {
         let cfg = self.brain_config();
 
         [
+            format!("Active Voice: {active_model_id} (backend={active_backend}, caps=[{active_caps}])"),
             format!(
-                "- Active Voice: {active_model_id} (backend={active_backend}, caps=[{active_caps}]) - {active_purpose}"
-            ),
-            format!(
-                "- Hardware: GPU={gpu_line} | Host RAM={} MiB | Optimal CPU threads={} | Power={} | Gaming mode={}",
+                "Hardware: {gpu_line} | RAM={} MiB | Power={} | Gaming={}",
                 self.hardware.ram_total_mib,
-                self.hardware.optimal_threads,
                 if on_ac { "AC" } else { "Battery" },
-                if gaming_now {
-                    "ACTIVE (conserving GPU)"
-                } else {
-                    "idle"
-                }
+                if gaming_now { "ACTIVE" } else { "idle" }
             ),
             format!(
-                "- Engine Brain: primary={} | coupled_brain={} | shared_loras={lora_count} | modules(vision={}, image_gen={}, ocr={}, embed={}, upscale={}, seg={}, features={}) | peer_models=[{}]",
+                "Self-State: primary={} | coupled_brain={} | peers={} ({}) | loras={lora_count}",
                 self.primary_model_id(),
                 cfg.enabled && cfg.internal_brain,
-                cfg.vision,
-                cfg.image_generation,
-                cfg.ocr,
-                cfg.embeddings,
-                cfg.upscale,
-                cfg.segmentation,
-                cfg.visual_features,
-                available.join(", ")
+                available.len(),
+                available.join(", "),
             ),
         ]
         .join("\n")
@@ -1916,11 +1900,20 @@ impl ModelSupervisor {
     }
 
     pub fn available_runtime_models(&self) -> Vec<ManifestModel> {
-        self.model_index.read().values().cloned().collect()
+        self.model_index
+            .read()
+            .values()
+            .filter(|m| self.model_is_available(m))
+            .cloned()
+            .collect()
     }
 
     pub fn find_available_runtime_model(&self, id: &str) -> Option<ManifestModel> {
-        self.model_index.read().get(id).cloned()
+        self.model_index
+            .read()
+            .get(id)
+            .filter(|m| self.model_is_available(m))
+            .cloned()
     }
 
     pub fn find_model(&self, id: &str) -> Option<&ManifestModel> {
@@ -5850,7 +5843,7 @@ impl ModelSupervisor {
         [
             "[AIECO_INTERNAL_BRAIN]".to_string(),
             format!("Self: {self_entry} | Primary: {primary_id} | Peers: {peers_line}"),
-            "To call/test internal peer models (separate from external tools): output ONLY <aieco_delegate>{\"model\":\"<id>\",\"prompt\":\"<task>\"}</aieco_delegate> (or JSON array for parallel).".to_string(),
+            format!("Never call Self ({current_model_id}). To run peers (separate from external tools): output ONLY <aieco_delegate>{{\"model\":\"<peer_id>\",\"prompt\":\"<task>\"}}</aieco_delegate> or JSON array for parallel."),
             "Inspect peer specs/LoRAs: <aieco_delegate>{\"inspect\":[\"<id>\"]}</aieco_delegate> | KNN Recall: <aieco_recall>{\"query\":\"<name>\"}</aieco_recall>".to_string(),
             "[/AIECO_INTERNAL_BRAIN]".to_string(),
         ]
@@ -8379,7 +8372,8 @@ capabilities = ["embeddings"]
         assert_eq!(captured.len(), 2);
         assert!(captured[0].contains("[AIECO_SOUL]"));
         assert!(captured[0].contains("unified voice of TestAIEco"));
-        assert!(!captured[0].contains("[AIECO_SELF_STATE]"));
+        assert!(captured[0].contains("[AIECO_SELF_STATE]"));
+        assert!(captured[0].contains("Active Voice: soul_peer"));
         assert!(captured[1].contains("Memories: 1 stored"));
         assert!(!captured[1].contains("Keep architecture grounded in Rust"));
         let recalled = sup.recall_knowledge("soul_peer", &["Rust architecture".to_string()], None);

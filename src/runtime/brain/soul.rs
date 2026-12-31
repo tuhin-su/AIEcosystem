@@ -213,10 +213,15 @@ pub fn parse_and_strip_soul_memories(content: &str) -> (String, Vec<(String, Str
 
 pub fn build_soul_system_block(
     soul_md: &str,
-    _self_state_summary: &str,
+    self_state_summary: &str,
     memories: &[SoulMemoryEntry],
 ) -> String {
     let mut parts = vec!["[AIECO_SOUL]".to_string(), soul_md.trim().to_string()];
+    let state = self_state_summary.trim();
+    if !state.is_empty() {
+        parts.push("[AIECO_SELF_STATE]".to_string());
+        parts.push(state.to_string());
+    }
     if !memories.is_empty() {
         parts.push(format!(
             "Memories: {} stored (recall on demand via <aieco_recall>{{\"query\":\"<name_or_topic>\"}}</aieco_recall>).",
