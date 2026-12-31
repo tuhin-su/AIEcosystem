@@ -3327,10 +3327,6 @@ impl ModelSupervisor {
             .and_then(|v| v.as_u64())
             .map(|h| (h as usize).max(1));
         let max_hops: usize = explicit_max_hops.unwrap_or(RUNAWAY_HOP_LIMIT);
-        let has_external_tools = payload
-            .get("tools")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| !arr.is_empty());
         let has_other_models = self.available_runtime_models().into_iter().any(|m| {
             m.id != model_id
                 && allowed_models
@@ -3340,7 +3336,7 @@ impl ModelSupervisor {
         let internal_brain_enabled = brain_cfg.internal_brain
             && match explicit_internal_brain {
                 Some(flag) => flag && has_other_models,
-                None => !has_external_tools && has_other_models,
+                None => has_other_models,
             };
 
         // Keep Soul and Self-State active across all Brain-coupled chat/OCR models unless disabled.
@@ -5837,7 +5833,8 @@ impl ModelSupervisor {
         [
             "[AIECO_INTERNAL_BRAIN]".to_string(),
             format!("Self: {self_entry} | Primary: {primary_id} | Peers: {peers_line}"),
-            "Call: <aieco_delegate>{\"model\":\"<id>\",\"prompt\":\"<task>\"}</aieco_delegate> | Inspect: <aieco_delegate>{\"inspect\":[\"<id>\"]}</aieco_delegate> | Recall: <aieco_recall>{\"query\":\"<name>\"}</aieco_recall>".to_string(),
+            "To call/test internal peer models (separate from external tools): output ONLY <aieco_delegate>{\"model\":\"<id>\",\"prompt\":\"<task>\"}</aieco_delegate> (or JSON array for parallel).".to_string(),
+            "Inspect peer specs/LoRAs: <aieco_delegate>{\"inspect\":[\"<id>\"]}</aieco_delegate> | KNN Recall: <aieco_recall>{\"query\":\"<name>\"}</aieco_recall>".to_string(),
             "[/AIECO_INTERNAL_BRAIN]".to_string(),
         ]
         .join("\n")

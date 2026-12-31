@@ -832,14 +832,22 @@ async fn handle_ipc_chat_stream<W: tokio::io::AsyncWrite + Unpin>(
                 .pointer("/choices/0/message/content")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if !text.is_empty() {
+            let tool_calls = body.pointer("/choices/0/message/tool_calls").cloned();
+            if !text.is_empty() || tool_calls.is_some() {
+                let mut delta = json!({});
+                if !text.is_empty() {
+                    delta["content"] = json!(text);
+                }
+                if let Some(tcs) = tool_calls {
+                    delta["tool_calls"] = tcs;
+                }
                 let chunk = json!({
                     "ok": true,
                     "event": "chunk",
                     "data": {
                         "id": body.get("id").cloned().unwrap_or_else(|| json!("ipc-stream")),
                         "model": model_id,
-                        "choices": [{"index": 0, "delta": {"content": text}}]
+                        "choices": [{"index": 0, "delta": delta}]
                     }
                 });
                 let _ = writer.write_all(format!("{chunk}\n").as_bytes()).await;
