@@ -101,6 +101,9 @@ enum Commands {
         /// Stream plain live event lines instead of the interactive scrollable terminal UI.
         #[arg(long)]
         no_tui: bool,
+        /// Optional JSON output file to record structured turns, model events, and raw debug events.
+        #[arg(short = 'o', long = "output", value_name = "FILE")]
+        output: Option<PathBuf>,
     },
     /// View or configure the 5-level runtime log system (error, warn, info, debug, trace).
     Log {
@@ -638,7 +641,9 @@ async fn main() -> Result<()> {
     match &command {
         Commands::Ls { json } => return live_ui::run_ls(&home, &config, *json).await,
         Commands::Ps { watch, json } => return live_ui::run_ps(&config, *watch, *json).await,
-        Commands::Debug { no_tui } => return live_ui::run_debug(&config, *no_tui).await,
+        Commands::Debug { no_tui, output } => {
+            return live_ui::run_debug(&config, *no_tui, output.as_deref()).await;
+        }
         Commands::Log {
             action,
             lines,

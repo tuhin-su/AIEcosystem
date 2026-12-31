@@ -477,6 +477,57 @@ impl LiveInspectionState {
         self.items.clear();
     }
 
+    fn to_json(&self, ps: Option<&Value>, raw_events: &[Value], started_at: &str) -> Value {
+        let active_model = ps
+            .and_then(|v| v.get("active_model"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| self.model.clone());
+        let items_json: Vec<Value> = self
+            .items
+            .iter()
+            .map(|item| match item {
+                DebugFeedItem::ModelEvent {
+                    ts,
+                    kind,
+                    model,
+                    detail,
+                } => json!({
+                    "type": "model_event",
+                    "ts": ts,
+                    "kind": kind,
+                    "model": model,
+                    "detail": detail,
+                }),
+                DebugFeedItem::Turn {
+                    ts,
+                    model,
+                    phase,
+                    status,
+                    input_md,
+                    thinking_md,
+                    output_md,
+                } => json!({
+                    "type": "turn",
+                    "ts": ts,
+                    "model": model,
+                    "phase": format!("{phase:?}").to_lowercase(),
+                    "status": status,
+                    "input": input_md,
+                    "thinking": thinking_md,
+                    "output": output_md,
+                }),
+            })
+            .collect();
+        json!({
+            "started_at": started_at,
+            "updated_at": chrono::Local::now().to_rfc3339(),
+            "active_model": active_model,
+            "items": items_json,
+            "raw_events": raw_events,
+        })
+    }
+
     fn push_item(&mut self, item: DebugFeedItem) {
         if self.items.len() >= MAX_FEED_ITEMS {
             self.items.pop_front();
@@ -1111,7 +1162,28 @@ fn print_non_tui_event(data: &Value, prev_kind: &mut String) {
     }
 }
 
-async fn run_debug_unix_sock(sock_path: &Path, no_tui: bool) -> Result<()> {
+fn write_debug_json(
+    path: &Path,
+    state: &LiveInspectionState,
+    ps: Option<&Value>,
+    raw_events: &[Value],
+    started_at: &str,
+) {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&state.to_json(ps, raw_events, started_at)) {
+        let _ = std::fs::write(path, format!("{text}\n"));
+    }
+}
+
+async fn run_debug_unix_sock(
+    sock_path: &Path,
+    no_tui: bool,
+    output_json: Option<&Path>,
+) -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
     let stream = UnixStream::connect(sock_path)
@@ -1128,6 +1200,8 @@ async fn run_debug_unix_sock(sock_path: &Path, no_tui: bool) -> Result<()> {
     };
     let mut state = LiveInspectionState::default();
     let mut latest_ps: Option<Value> = None;
+    let mut raw_events: Vec<Value> = Vec::new();
+    let started_at = chrono::Local::now().to_rfc3339();
     let mut scroll_offset = 0usize;
     let mut auto_follow = true;
     let mut key_buf = [0u8; 32];
@@ -1167,6 +1241,15 @@ async fn run_debug_unix_sock(sock_path: &Path, no_tui: bool) -> Result<()> {
                     max_scroll,
                     body_rows,
                 ) {
+                    if let Some(out_path) = output_json {
+                        write_debug_json(
+                            out_path,
+                            &state,
+                            latest_ps.as_ref(),
+                            &raw_events,
+                            &started_at,
+                        );
+                    }
                     return Ok(());
                 }
             }
@@ -1177,6 +1260,7 @@ async fn run_debug_unix_sock(sock_path: &Path, no_tui: bool) -> Result<()> {
             }
         }
         tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
             line_res = lines.next_line() => {
                 match line_res? {
                     Some(line) => {
@@ -1191,6 +1275,21 @@ async fn run_debug_unix_sock(sock_path: &Path, no_tui: bool) -> Result<()> {
                                         print_non_tui_event(data, &mut prev_non_tui_kind);
                                     }
                                     state.apply_event(data);
+                                    if output_json.is_some() {
+                                        raw_events.push(data.clone());
+                                        let ev_kind = data["kind"].as_str().unwrap_or("");
+                                        if matches!(ev_kind, "LOAD" | "UNLOAD" | "INPUT" | "DONE" | "ERR")
+                                            && let Some(out_path) = output_json
+                                        {
+                                            write_debug_json(
+                                                out_path,
+                                                &state,
+                                                latest_ps.as_ref(),
+                                                &raw_events,
+                                                &started_at,
+                                            );
+                                        }
+                                    }
                                     dirty = true;
                                 }
                             }
@@ -1201,6 +1300,15 @@ async fn run_debug_unix_sock(sock_path: &Path, no_tui: bool) -> Result<()> {
             }
             _ = tokio::time::sleep(Duration::from_millis(40)) => {}
         }
+    }
+    if let Some(out_path) = output_json {
+        write_debug_json(
+            out_path,
+            &state,
+            latest_ps.as_ref(),
+            &raw_events,
+            &started_at,
+        );
     }
     Ok(())
 }
@@ -1270,9 +1378,13 @@ fn apply_debug_key_action(
     false
 }
 
-pub async fn run_debug(config: &EngineConfig, no_tui: bool) -> Result<()> {
+pub async fn run_debug(
+    config: &EngineConfig,
+    no_tui: bool,
+    output_json: Option<&Path>,
+) -> Result<()> {
     let sock_path = config.data_dir.join("brain.sock");
-    run_debug_unix_sock(&sock_path, no_tui).await
+    run_debug_unix_sock(&sock_path, no_tui, output_json).await
 }
 
 #[cfg(test)]
@@ -1341,5 +1453,11 @@ mod tests {
         assert!(rendered.contains("Explain"));
         assert!(rendered.contains("Let me think..."));
         assert!(rendered.contains("Next question"));
+
+        let dumped = st.to_json(None, &[], "2026-12-31T00:00:00Z");
+        assert_eq!(dumped["items"].as_array().unwrap().len(), 4);
+        assert_eq!(dumped["items"][0]["type"], "model_event");
+        assert_eq!(dumped["items"][1]["type"], "turn");
+        assert_eq!(dumped["items"][1]["thinking"], "Let me think...");
     }
 }
