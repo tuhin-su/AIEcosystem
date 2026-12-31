@@ -5,6 +5,7 @@ pub mod hardware;
 pub mod hf_minmap;
 pub mod live_ui;
 pub mod logging;
+pub mod markdown_term;
 pub mod model_package;
 pub mod onnx;
 pub mod runtime;

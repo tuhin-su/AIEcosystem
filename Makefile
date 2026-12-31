@@ -75,13 +75,18 @@ install: build optional-runtimes
 		--exclude='/.git/' --exclude='/.codex/' --exclude='/.aws/' \
 		--exclude='/target/' --exclude='/data/' --exclude='/models/' --exclude='/runtimes/' \
 		--exclude='/skills/' --exclude='/plugins/' --exclude='/python/' \
+		--exclude='/config/config.json' --exclude='/config/secrets.json' \
 		--exclude='/config/users.json' --exclude='/config/hardware_profile.toml' \
 		"$(APP_HOME)/" "$(OPT_HOME)/"
+	@if [ ! -f "$(OPT_HOME)/config/config.json" ] && [ -f "$(APP_HOME)/config/config.json" ]; then \
+		$(SUDO) install -d -m 755 "$(OPT_HOME)/config"; \
+		$(SUDO) install -m 600 "$(APP_HOME)/config/config.json" "$(OPT_HOME)/config/config.json"; \
+	fi
 	$(SUDO) rm -rf "$(OPT_HOME)/skills" "$(OPT_HOME)/plugins" "$(OPT_HOME)/python"
 	$(SUDO) install -d -m 755 "$(OPT_HOME)/models" "$(OPT_HOME)/runtimes"
 	$(SUDO) install -d -m 755 "$(OPT_HOME)/target/release"
-	$(SUDO) rsync -a --delete --delete-excluded "$(APP_HOME)/models/" "$(OPT_HOME)/models/"
-	$(SUDO) rsync -a --delete --delete-excluded "$(APP_HOME)/runtimes/" "$(OPT_HOME)/runtimes/"
+	$(SUDO) rsync -a "$(APP_HOME)/models/" "$(OPT_HOME)/models/"
+	$(SUDO) rsync -a "$(APP_HOME)/runtimes/" "$(OPT_HOME)/runtimes/"
 	$(SUDO) install -m 755 "$(AIECO)" "$(OPT_AIECO)"
 	$(SUDO) install -m 755 "$(AIECO_BRAIN)" "$(OPT_AIECO_BRAIN)"
 	$(SUDO) install -m 755 "$(AIECO_SETUP)" "$(OPT_AIECO_SETUP)"
@@ -91,7 +96,6 @@ install: build optional-runtimes
 	install -m 755 "$(OPT_AIECO)" "$(BIN_DIR)/aieco"
 	install -m 755 "$(OPT_AIECO_BRAIN)" "$(BIN_DIR)/aieco-brain"
 	install -m 755 "$(OPT_AIECO_SETUP)" "$(BIN_DIR)/aieco-setup"
-	$(MAKE) --no-print-directory python-install
 	@if [ -f "$(USER_UNIT)" ]; then \
 		$(MAKE) --no-print-directory install-service-unit; \
 		systemctl --user try-restart aiecosystem.service 2>/dev/null || true; \
@@ -135,7 +139,11 @@ python-install:
 		rm -f "$$USER_SITE/aiecosystem.pth"; \
 		if [ -L "$$USER_SITE/aiecosystem" ]; then rm -f "$$USER_SITE/aiecosystem"; fi; \
 	fi
-	pip3 install --user -r "$(APP_HOME)/examples/requirements.txt"
+	@if [ -n "$$VIRTUAL_ENV" ] || python3 -c "import sys; sys.exit(0 if sys.prefix != sys.base_prefix else 1)" 2>/dev/null; then \
+		pip3 install -U -r "$(APP_HOME)/examples/requirements.txt"; \
+	else \
+		echo "Skipping python-install: Python SDK is external (activate a venv to run 'make python-install')."; \
+	fi
 
 uninstall: check-user
 	-systemctl --user disable --now aiecosystem.service 2>/dev/null || true

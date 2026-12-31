@@ -1,5 +1,6 @@
 use crate::config::EngineConfig;
 use crate::hardware::HardwareProfile;
+use crate::markdown_term::render_markdown;
 use crate::runtime::ModelSupervisor;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -9,7 +10,7 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const MAX_LIVE_EVENTS: usize = 2000;
+const MAX_TURN_TRACES: usize = 40;
 
 const RESET: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
@@ -416,6 +417,245 @@ impl LiveLine {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum InspectionPhase {
+    Idle,
+    Running,
+    Thinking,
+    Outputting,
+    Done,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+struct LiveInspectionState {
+    model: Option<String>,
+    phase: InspectionPhase,
+    last_status: String,
+    input_md: String,
+    thinking_md: String,
+    output_md: String,
+    traces: VecDeque<LiveLine>,
+    show_input: bool,
+    show_thinking: bool,
+    show_output: bool,
+    show_traces: bool,
+}
+
+impl Default for LiveInspectionState {
+    fn default() -> Self {
+        Self {
+            model: None,
+            phase: InspectionPhase::Idle,
+            last_status: String::new(),
+            input_md: String::new(),
+            thinking_md: String::new(),
+            output_md: String::new(),
+            traces: VecDeque::new(),
+            show_input: true,
+            show_thinking: true,
+            show_output: true,
+            show_traces: true,
+        }
+    }
+}
+
+impl LiveInspectionState {
+    fn clear(&mut self) {
+        self.phase = InspectionPhase::Idle;
+        self.last_status.clear();
+        self.input_md.clear();
+        self.thinking_md.clear();
+        self.output_md.clear();
+        self.traces.clear();
+    }
+
+    fn apply_event(&mut self, data: &Value) {
+        let kind = data["kind"].as_str().unwrap_or("INFO");
+        let model = data["model"].as_str().map(str::to_string);
+        let detail = data["detail"].as_str().unwrap_or("");
+
+        match kind {
+            "INPUT" => {
+                self.model = model;
+                self.phase = InspectionPhase::Running;
+                self.last_status.clear();
+                self.input_md = detail.to_string();
+                self.thinking_md.clear();
+                self.output_md.clear();
+                self.traces.clear();
+            }
+            "THINK" => {
+                if model.is_some() {
+                    self.model = model;
+                }
+                self.phase = InspectionPhase::Thinking;
+                self.thinking_md = detail.to_string();
+            }
+            "THINK_DELTA" => {
+                if model.is_some() {
+                    self.model = model;
+                }
+                self.phase = InspectionPhase::Thinking;
+                self.thinking_md.push_str(detail);
+            }
+            "OUT" => {
+                if model.is_some() {
+                    self.model = model;
+                }
+                self.phase = InspectionPhase::Outputting;
+                self.output_md = detail.to_string();
+            }
+            "OUT_DELTA" => {
+                if model.is_some() {
+                    self.model = model;
+                }
+                self.phase = InspectionPhase::Outputting;
+                self.output_md.push_str(detail);
+            }
+            "DONE" => {
+                if model.is_some() {
+                    self.model = model;
+                }
+                self.phase = InspectionPhase::Done;
+                self.last_status = detail.to_string();
+                self.push_trace(LiveLine::from_value(data));
+            }
+            "ERR" => {
+                if model.is_some() {
+                    self.model = model;
+                }
+                self.phase = InspectionPhase::Error;
+                self.last_status = detail.to_string();
+                self.push_trace(LiveLine::from_value(data));
+            }
+            _ => {
+                if self.model.is_none() && model.is_some() {
+                    self.model = model;
+                }
+                self.push_trace(LiveLine::from_value(data));
+            }
+        }
+    }
+
+    fn push_trace(&mut self, line: LiveLine) {
+        if self.traces.len() >= MAX_TURN_TRACES {
+            self.traces.pop_front();
+        }
+        self.traces.push_back(line);
+    }
+
+    fn render_lines(&self, ps: Option<&Value>, cols: usize) -> Vec<String> {
+        let mut lines = Vec::new();
+        let loaded_model = ps
+            .and_then(|v| v.get("active_model"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let active_model = self
+            .model
+            .as_deref()
+            .or(loaded_model.as_deref())
+            .unwrap_or("none");
+
+        let phase_badge = match self.phase {
+            InspectionPhase::Idle => format!("{DIM}○ IDLE{RESET}"),
+            InspectionPhase::Running => format!("{CYAN}{BOLD}● RUNNING{RESET}"),
+            InspectionPhase::Thinking => format!("{MAGENTA}{BOLD}● THINKING{RESET}"),
+            InspectionPhase::Outputting => format!("{GREEN}{BOLD}● STREAMING OUTPUT{RESET}"),
+            InspectionPhase::Done => format!("{BLUE}✓ DONE{RESET}"),
+            InspectionPhase::Error => format!("{RED}{BOLD}✗ ERROR{RESET}"),
+        };
+        let status_suffix = if self.last_status.is_empty() {
+            String::new()
+        } else {
+            format!("  {DIM}({}){RESET}", self.last_status)
+        };
+        lines.push(format!(
+            "{BOLD}{MAGENTA}Internal Inspection{RESET}  Model: {BOLD}{CYAN}{active_model}{RESET}  [{phase_badge}]{status_suffix}"
+        ));
+
+        if self.phase == InspectionPhase::Idle
+            && self.input_md.is_empty()
+            && self.thinking_md.is_empty()
+            && self.output_md.is_empty()
+            && self.traces.is_empty()
+        {
+            lines.push(format!(
+                "{DIM}  Waiting for live inference on loaded model (zero disk history)...{RESET}"
+            ));
+            return lines;
+        }
+
+        let md_width = cols.saturating_sub(2).max(24);
+        render_inspection_section(
+            &mut lines,
+            "1",
+            "INPUT",
+            CYAN,
+            self.show_input,
+            &self.input_md,
+            "(no input captured yet)",
+            md_width,
+        );
+        if !self.thinking_md.trim().is_empty() {
+            render_inspection_section(
+                &mut lines,
+                "2",
+                "THINKING",
+                MAGENTA,
+                self.show_thinking,
+                &self.thinking_md,
+                "(no thinking tokens)",
+                md_width,
+            );
+        }
+        render_inspection_section(
+            &mut lines,
+            "3",
+            "OUTPUT",
+            GREEN,
+            self.show_output,
+            &self.output_md,
+            "(waiting for output...)",
+            md_width,
+        );
+        lines
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_inspection_section(
+    out: &mut Vec<String>,
+    key_hint: &str,
+    title: &str,
+    color: &str,
+    expanded: bool,
+    markdown: &str,
+    empty_hint: &str,
+    md_width: usize,
+) {
+    let icon = if expanded { "▾" } else { "▸" };
+    let chars = markdown.chars().count();
+    let size_badge = if chars == 0 {
+        format!("{DIM}(empty){RESET}")
+    } else {
+        format!("{DIM}({chars} chars){RESET}")
+    };
+    out.push(format!(
+        "{color}{BOLD}{icon} [{key_hint}] {title}{RESET} {size_badge}"
+    ));
+    if !expanded {
+        return;
+    }
+    if markdown.trim().is_empty() {
+        out.push(format!("{color}│{RESET} {DIM}{empty_hint}{RESET}"));
+        return;
+    }
+    for line in render_markdown(markdown, md_width) {
+        out.push(format!("{color}│{RESET} {line}"));
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 enum KeyAction {
     Up,
@@ -425,6 +665,10 @@ enum KeyAction {
     Top,
     Bottom,
     ToggleFollow,
+    ToggleInput,
+    ToggleThinking,
+    ToggleOutput,
+    ToggleTraces,
     Clear,
     Quit,
 }
@@ -451,6 +695,22 @@ fn poll_keys(buf: &mut [u8; 32]) -> Vec<KeyAction> {
                 }
                 b'c' | b'C' => {
                     actions.push(KeyAction::Clear);
+                    i += 1;
+                }
+                b'1' => {
+                    actions.push(KeyAction::ToggleInput);
+                    i += 1;
+                }
+                b'2' => {
+                    actions.push(KeyAction::ToggleThinking);
+                    i += 1;
+                }
+                b'3' => {
+                    actions.push(KeyAction::ToggleOutput);
+                    i += 1;
+                }
+                b't' | b'T' => {
+                    actions.push(KeyAction::ToggleTraces);
                     i += 1;
                 }
                 b'k' => {
@@ -577,9 +837,28 @@ impl Drop for TerminalGuard {
     }
 }
 
+fn render_loaded_model_header(snapshot: Option<&Value>, cols: usize) -> String {
+    let w = cols.clamp(40, 120);
+    let line = if let Some(ps) = snapshot {
+        let active = ps["active_model"].as_str();
+        let active_op = ps["active_op"].as_str();
+        let model_part = match active {
+            Some(m) => format!("{GREEN}{BOLD}● {m}{RESET}"),
+            None => format!("{DIM}○ none (unloaded){RESET}"),
+        };
+        let op_part = active_op
+            .map(|op| format!("   {YELLOW}{op}{RESET}"))
+            .unwrap_or_default();
+        format!("{BOLD}{CYAN}Loaded Model:{RESET} {model_part}{op_part}")
+    } else {
+        format!("{YELLOW}Connecting to live stream...{RESET}")
+    };
+    format!("{line}\x1b[K\r\n{DIM}{}{RESET}", "─".repeat(w))
+}
+
 fn draw_debug_tui(
     snapshot: Option<&Value>,
-    events: &VecDeque<LiveLine>,
+    rendered_body: &[String],
     scroll_offset: usize,
     auto_follow: bool,
 ) -> io::Result<()> {
@@ -587,25 +866,15 @@ fn draw_debug_tui(
     let mut out = io::stdout().lock();
     write!(out, "\x1b[H")?;
 
-    let header_lines = if let Some(ps) = snapshot {
-        let rendered = render_ps_text(ps, cols);
-        let lines: Vec<&str> = rendered.lines().collect();
-        let count = lines.len();
-        for l in lines {
-            write!(out, "{l}\x1b[K\r\n")?;
-        }
-        count
-    } else {
-        write!(out, "{YELLOW}Connecting to live stream...{RESET}\x1b[K\r\n")?;
-        1
-    };
+    let header = render_loaded_model_header(snapshot, cols);
+    let header_lines = 2usize;
+    write!(out, "{header}\x1b[K\r\n")?;
 
     let footer_lines = 2usize;
-    let feed_title_lines = 1usize;
     let body_rows = rows
-        .saturating_sub(header_lines + feed_title_lines + footer_lines)
+        .saturating_sub(header_lines + footer_lines)
         .max(4);
-    let total = events.len();
+    let total = rendered_body.len();
     let max_scroll = total.saturating_sub(body_rows);
     let effective_scroll = if auto_follow {
         max_scroll
@@ -613,28 +882,12 @@ fn draw_debug_tui(
         scroll_offset.min(max_scroll)
     };
 
-    write!(
-        out,
-        "{BOLD}{MAGENTA}Live Activity Feed{RESET} {DIM}(live-only, zero disk store — {} events){RESET}\x1b[K\r\n",
-        total
-    )?;
-
-    if total == 0 {
-        write!(
-            out,
-            "{DIM}  Waiting for live events (requests, model loads, unloads, ONNX, image gen)...{RESET}\x1b[K\r\n"
-        )?;
-        for _ in 1..body_rows {
-            write!(out, "\x1b[K\r\n")?;
-        }
-    } else {
-        let end = (effective_scroll + body_rows).min(total);
-        for idx in effective_scroll..end {
-            write!(out, "{}\x1b[K\r\n", events[idx].render(cols))?;
-        }
-        for _ in (end - effective_scroll)..body_rows {
-            write!(out, "\x1b[K\r\n")?;
-        }
+    let end = (effective_scroll + body_rows).min(total);
+    for line in &rendered_body[effective_scroll..end] {
+        write!(out, "{line}\x1b[K\r\n")?;
+    }
+    for _ in (end - effective_scroll)..body_rows {
+        write!(out, "\x1b[K\r\n")?;
     }
 
     let follow_badge = if auto_follow {
@@ -648,9 +901,65 @@ fn draw_debug_tui(
     )?;
     write!(
         out,
-        "[{follow_badge}]  {BOLD}↑/↓{RESET} scroll  {BOLD}PgUp/PgDn{RESET} page  {BOLD}g/G{RESET} top/live  {BOLD}Space{RESET} pause  {BOLD}c{RESET} clear  {BOLD}q{RESET} quit\x1b[K\x1b[J"
+        "[{follow_badge}]  {BOLD}↑/↓{RESET} scroll  {BOLD}PgUp/PgDn{RESET} page  {BOLD}g/G{RESET} top/live  {BOLD}1/2/3/t{RESET} sections  {BOLD}Space{RESET} pause  {BOLD}c{RESET} clear  {BOLD}q{RESET} quit\x1b[K\x1b[J"
     )?;
     out.flush()
+}
+
+fn print_non_tui_event(data: &Value, prev_kind: &mut String) {
+    let kind = data["kind"].as_str().unwrap_or("INFO");
+    let model = data["model"].as_str().unwrap_or("-");
+    let detail = data["detail"].as_str().unwrap_or("");
+    match kind {
+        "INPUT" => {
+            println!("\n=== INPUT [{model}] ===");
+            for l in render_markdown(detail, 100) {
+                println!("{l}");
+            }
+            *prev_kind = kind.to_string();
+        }
+        "THINK" => {
+            println!("\n=== THINKING [{model}] ===");
+            for l in render_markdown(detail, 100) {
+                println!("{l}");
+            }
+            *prev_kind = kind.to_string();
+        }
+        "THINK_DELTA" => {
+            if prev_kind != "THINK_DELTA" {
+                println!("\n=== THINKING [{model}] ===");
+                *prev_kind = kind.to_string();
+            }
+            print!("{detail}");
+            let _ = io::stdout().flush();
+        }
+        "OUT" => {
+            println!("\n=== OUTPUT [{model}] ===");
+            for l in render_markdown(detail, 100) {
+                println!("{l}");
+            }
+            *prev_kind = kind.to_string();
+        }
+        "OUT_DELTA" => {
+            if prev_kind != "OUT_DELTA" {
+                if prev_kind == "THINK_DELTA" {
+                    println!();
+                }
+                println!("\n=== OUTPUT [{model}] ===");
+                *prev_kind = kind.to_string();
+            }
+            print!("{detail}");
+            let _ = io::stdout().flush();
+        }
+        "LOAD" | "PRIMARY" | "UNLOAD" | "ERR" => {
+            if prev_kind == "THINK_DELTA" || prev_kind == "OUT_DELTA" {
+                println!();
+            }
+            println!("{}", LiveLine::from_value(data).render(140));
+            *prev_kind = kind.to_string();
+        }
+        _ => {}
+    }
 }
 
 async fn run_debug_unix_sock(sock_path: &Path, no_tui: bool) -> Result<()> {
@@ -668,16 +977,17 @@ async fn run_debug_unix_sock(sock_path: &Path, no_tui: bool) -> Result<()> {
     } else {
         None
     };
-    let mut events: VecDeque<LiveLine> = VecDeque::new();
+    let mut state = LiveInspectionState::default();
     let mut latest_ps: Option<Value> = None;
     let mut scroll_offset = 0usize;
     let mut auto_follow = true;
     let mut key_buf = [0u8; 32];
     let mut dirty = true;
+    let mut prev_non_tui_kind = String::new();
 
     if !interactive {
         println!(
-            "Connected to live stream {} (no past history, no disk store). Press Ctrl-C to stop.",
+            "Connected to live internal inspector {} (zero past history, zero disk store). Press Ctrl-C to stop.",
             sock_path.display()
         );
     }
@@ -686,16 +996,15 @@ async fn run_debug_unix_sock(sock_path: &Path, no_tui: bool) -> Result<()> {
     loop {
         if interactive {
             let (cols, rows) = terminal_size();
-            let header_est = latest_ps
-                .as_ref()
-                .map_or(2, |ps| render_ps_text(ps, cols).lines().count());
-            let body_rows = rows.saturating_sub(header_est + 3).max(4);
-            let max_scroll = events.len().saturating_sub(body_rows);
+            let rendered_body = state.render_lines(latest_ps.as_ref(), cols);
+            let header_est = 2usize;
+            let body_rows = rows.saturating_sub(header_est + 2).max(4);
+            let max_scroll = rendered_body.len().saturating_sub(body_rows);
             for act in poll_keys(&mut key_buf) {
                 dirty = true;
                 if apply_debug_key_action(
                     act,
-                    &mut events,
+                    &mut state,
                     &mut scroll_offset,
                     &mut auto_follow,
                     max_scroll,
@@ -705,7 +1014,8 @@ async fn run_debug_unix_sock(sock_path: &Path, no_tui: bool) -> Result<()> {
                 }
             }
             if dirty {
-                draw_debug_tui(latest_ps.as_ref(), &events, scroll_offset, auto_follow)?;
+                let rendered_body = state.render_lines(latest_ps.as_ref(), cols);
+                draw_debug_tui(latest_ps.as_ref(), &rendered_body, scroll_offset, auto_follow)?;
                 dirty = false;
             }
         }
@@ -720,15 +1030,10 @@ async fn run_debug_unix_sock(sock_path: &Path, no_tui: bool) -> Result<()> {
                                     latest_ps = Some(data.clone());
                                     dirty = true;
                                 } else if kind == "trace" {
-                                    let line_ev = LiveLine::from_value(data);
                                     if !interactive {
-                                        println!("{}", line_ev.render(140));
+                                        print_non_tui_event(data, &mut prev_non_tui_kind);
                                     }
-                                    if events.len() >= MAX_LIVE_EVENTS {
-                                        events.pop_front();
-                                        scroll_offset = scroll_offset.saturating_sub(1);
-                                    }
-                                    events.push_back(line_ev);
+                                    state.apply_event(data);
                                     dirty = true;
                                 }
                             }
@@ -745,7 +1050,7 @@ async fn run_debug_unix_sock(sock_path: &Path, no_tui: bool) -> Result<()> {
 
 fn apply_debug_key_action(
     act: KeyAction,
-    events: &mut VecDeque<LiveLine>,
+    state: &mut LiveInspectionState,
     scroll_offset: &mut usize,
     auto_follow: &mut bool,
     max_scroll: usize,
@@ -795,8 +1100,12 @@ fn apply_debug_key_action(
             *auto_follow = !*auto_follow;
             *scroll_offset = max_scroll;
         }
+        KeyAction::ToggleInput => state.show_input = !state.show_input,
+        KeyAction::ToggleThinking => state.show_thinking = !state.show_thinking,
+        KeyAction::ToggleOutput => state.show_output = !state.show_output,
+        KeyAction::ToggleTraces => state.show_traces = !state.show_traces,
         KeyAction::Clear => {
-            events.clear();
+            state.clear();
             *scroll_offset = 0;
             *auto_follow = true;
         }
@@ -807,4 +1116,60 @@ fn apply_debug_key_action(
 pub async fn run_debug(config: &EngineConfig, no_tui: bool) -> Result<()> {
     let sock_path = config.data_dir.join("brain.sock");
     run_debug_unix_sock(&sock_path, no_tui).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspection_state_tracks_live_turn_and_resets_on_new_input() {
+        let mut st = LiveInspectionState::default();
+        st.apply_event(&json!({
+            "ts": "12:00:00.000",
+            "kind": "INPUT",
+            "model": "qwen3_vl_8b_thinking",
+            "detail": "### user\nExplain **Rust**"
+        }));
+        assert_eq!(st.model.as_deref(), Some("qwen3_vl_8b_thinking"));
+        assert_eq!(st.phase, InspectionPhase::Running);
+
+        st.apply_event(&json!({
+            "ts": "12:00:00.100",
+            "kind": "THINK_DELTA",
+            "model": "qwen3_vl_8b_thinking",
+            "detail": "Let me think..."
+        }));
+        assert_eq!(st.phase, InspectionPhase::Thinking);
+        assert_eq!(st.thinking_md, "Let me think...");
+
+        st.apply_event(&json!({
+            "ts": "12:00:00.200",
+            "kind": "OUT_DELTA",
+            "model": "qwen3_vl_8b_thinking",
+            "detail": "Rust is a systems language."
+        }));
+        assert_eq!(st.phase, InspectionPhase::Outputting);
+        assert_eq!(st.output_md, "Rust is a systems language.");
+
+        st.apply_event(&json!({
+            "ts": "12:00:00.300",
+            "kind": "DONE",
+            "model": "qwen3_vl_8b_thinking",
+            "detail": "stream 300ms tokens=12"
+        }));
+        assert_eq!(st.phase, InspectionPhase::Done);
+
+        // New INPUT replaces current turn (no history retained)
+        st.apply_event(&json!({
+            "ts": "12:00:01.000",
+            "kind": "INPUT",
+            "model": "qwen3_vl_4b_primary",
+            "detail": "### user\nNext question"
+        }));
+        assert_eq!(st.model.as_deref(), Some("qwen3_vl_4b_primary"));
+        assert!(st.thinking_md.is_empty());
+        assert!(st.output_md.is_empty());
+        assert!(st.traces.is_empty());
+    }
 }

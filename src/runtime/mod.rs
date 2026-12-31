@@ -1211,7 +1211,7 @@ impl ModelSupervisor {
             }
         }
 
-        let (debug_tx, _) = broadcast::channel(256);
+        let (debug_tx, _) = broadcast::channel(4096);
         let mut live_sys = System::new();
         live_sys.refresh_memory();
         live_sys.refresh_cpu_usage();
@@ -2784,6 +2784,96 @@ impl ModelSupervisor {
         self.debug_tx.subscribe()
     }
 
+    fn tap_sse_stream_for_debug(
+        &self,
+        model_id: &str,
+        started: Instant,
+        resp: OpenAiChatResponse,
+    ) -> OpenAiChatResponse {
+        if self.debug_tx.receiver_count() == 0 {
+            return resp;
+        }
+        let debug_tx = self.debug_tx.clone();
+        let model = model_id.to_string();
+        let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<axum::body::Bytes>>(64);
+        match resp {
+            OpenAiChatResponse::Stream {
+                mut response,
+                lease,
+            } => {
+                tokio::spawn(async move {
+                    let mut sse_buf = String::new();
+                    let mut splitter = SseThinkTagSplitter::default();
+                    let mut comp_tokens: Option<u64> = None;
+                    loop {
+                        match response.chunk().await {
+                            Ok(Some(chunk)) => {
+                                parse_sse_bytes_for_debug(
+                                    &debug_tx,
+                                    &model,
+                                    &mut sse_buf,
+                                    &mut splitter,
+                                    &mut comp_tokens,
+                                    &chunk,
+                                );
+                                if tx.send(Ok(chunk)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(err) => {
+                                let _ = debug_tx.send(LiveDebugEvent {
+                                    ts: chrono::Local::now().format("%H:%M:%S%.3f").to_string(),
+                                    kind: "ERR".to_string(),
+                                    model: Some(model.clone()),
+                                    detail: format!("stream error: {err}"),
+                                });
+                                let _ = tx.send(Err(std::io::Error::other(err))).await;
+                                break;
+                            }
+                        }
+                    }
+                    flush_sse_debug_done(&debug_tx, &model, started, comp_tokens);
+                });
+                OpenAiChatResponse::SseChannel { rx, lease }
+            }
+            OpenAiChatResponse::SseChannel {
+                rx: mut inner_rx,
+                lease,
+            } => {
+                tokio::spawn(async move {
+                    let mut sse_buf = String::new();
+                    let mut splitter = SseThinkTagSplitter::default();
+                    let mut comp_tokens: Option<u64> = None;
+                    while let Some(item) = inner_rx.recv().await {
+                        match item {
+                            Ok(chunk) => {
+                                parse_sse_bytes_for_debug(
+                                    &debug_tx,
+                                    &model,
+                                    &mut sse_buf,
+                                    &mut splitter,
+                                    &mut comp_tokens,
+                                    &chunk,
+                                );
+                                if tx.send(Ok(chunk)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                let _ = tx.send(Err(err)).await;
+                                break;
+                            }
+                        }
+                    }
+                    flush_sse_debug_done(&debug_tx, &model, started, comp_tokens);
+                });
+                OpenAiChatResponse::SseChannel { rx, lease }
+            }
+            other => other,
+        }
+    }
+
     fn set_live_op(&self, op: Option<String>) {
         *self.live_active_op.lock() = op;
     }
@@ -2932,6 +3022,13 @@ impl ModelSupervisor {
         let started = Instant::now();
         self.set_live_op(Some(format!("api:chat -> {chosen}")));
         self.emit_live_event("REQ", Some(&chosen), format!("api/chat max_tokens={max_tokens}"));
+        if self.debug_tx.receiver_count() > 0 {
+            self.emit_live_event(
+                "INPUT",
+                Some(&chosen),
+                format_debug_input_markdown("api/chat", false, &messages, None),
+            );
+        }
 
         let chosen_model = self
             .find_available_runtime_model(&chosen)
@@ -2958,6 +3055,15 @@ impl ModelSupervisor {
             .await?
             {
                 OpenAiChatResponse::Json(body) => {
+                    if self.debug_tx.receiver_count() > 0 {
+                        let (think, out) = extract_debug_think_and_out(&body);
+                        if !think.is_empty() {
+                            self.emit_live_event("THINK", Some(&chosen), think);
+                        }
+                        if !out.is_empty() {
+                            self.emit_live_event("OUT", Some(&chosen), out);
+                        }
+                    }
                     let comp = body
                         .pointer("/usage/completion_tokens")
                         .and_then(Value::as_u64)
@@ -2999,6 +3105,15 @@ impl ModelSupervisor {
             .await
         {
             Ok(v) => {
+                if self.debug_tx.receiver_count() > 0 {
+                    let (think, out) = extract_debug_think_and_out(&v);
+                    if !think.is_empty() {
+                        self.emit_live_event("THINK", Some(&chosen), think);
+                    }
+                    if !out.is_empty() {
+                        self.emit_live_event("OUT", Some(&chosen), out);
+                    }
+                }
                 let comp = v
                     .pointer("/usage/completion_tokens")
                     .and_then(Value::as_u64)
@@ -3742,6 +3857,23 @@ impl ModelSupervisor {
                     spec.provider_name, spec.remote_model
                 ),
             );
+            if self.debug_tx.receiver_count() > 0 {
+                let msgs = payload
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                self.emit_live_event(
+                    "INPUT",
+                    Some(model_id),
+                    format_debug_input_markdown(
+                        &format!("external/{}", spec.provider_name),
+                        is_stream,
+                        msgs,
+                        payload.get("tools"),
+                    ),
+                );
+            }
             let lease = OwnedChatLease {
                 _gate: None,
                 _inference: Some(OwnedInferenceGuard::new(Arc::clone(self))),
@@ -3757,6 +3889,15 @@ impl ModelSupervisor {
             .await?;
             return match ext_resp {
                 OpenAiChatResponse::Json(mut body) => {
+                    if self.debug_tx.receiver_count() > 0 {
+                        let (think, out) = extract_debug_think_and_out(&body);
+                        if !think.is_empty() {
+                            self.emit_live_event("THINK", Some(model_id), think);
+                        }
+                        if !out.is_empty() {
+                            self.emit_live_event("OUT", Some(model_id), out);
+                        }
+                    }
                     clean_openai_chat_response(&mut body, suppress_thinking);
                     if soul_capture_active {
                         self.process_soul_memories_in_response(model_id, &mut body);
@@ -3784,7 +3925,7 @@ impl ModelSupervisor {
                         format!("external/{} SSE active", spec.provider_name),
                     );
                     self.set_live_op(None);
-                    Ok(ext_resp)
+                    Ok(self.tap_sse_stream_for_debug(model_id, started, ext_resp))
                 }
                 OpenAiChatResponse::UpstreamError { .. } => {
                     self.set_live_op(None);
@@ -3822,6 +3963,23 @@ impl ModelSupervisor {
                 "/v1/chat/completions stream={is_stream} port={port}"
             ),
         );
+        if self.debug_tx.receiver_count() > 0 {
+            let msgs = payload
+                .get("messages")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            self.emit_live_event(
+                "INPUT",
+                Some(model_id),
+                format_debug_input_markdown(
+                    &format!("port={port}"),
+                    is_stream,
+                    msgs,
+                    payload.get("tools"),
+                ),
+            );
+        }
         payload["model"] = json!(model_id);
         let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
 
@@ -3873,13 +4031,26 @@ impl ModelSupervisor {
         if is_stream {
             self.emit_live_event("STREAM", Some(model_id), "SSE stream active");
             self.set_live_op(None);
-            Ok(OpenAiChatResponse::Stream {
-                response: resp,
-                lease,
-            })
+            Ok(self.tap_sse_stream_for_debug(
+                model_id,
+                started,
+                OpenAiChatResponse::Stream {
+                    response: resp,
+                    lease,
+                },
+            ))
         } else {
             let mut body: Value = resp.json().await?;
             body["model"] = json!(model_id);
+            if self.debug_tx.receiver_count() > 0 {
+                let (think, out) = extract_debug_think_and_out(&body);
+                if !think.is_empty() {
+                    self.emit_live_event("THINK", Some(model_id), think);
+                }
+                if !out.is_empty() {
+                    self.emit_live_event("OUT", Some(model_id), out);
+                }
+            }
             clean_openai_chat_response(&mut body, suppress_thinking);
             if soul_capture_active {
                 self.process_soul_memories_in_response(model_id, &mut body);
@@ -6370,6 +6541,274 @@ fn extract_chat_completion_text(body: &Value) -> String {
     reasoning.to_string()
 }
 
+fn format_debug_input_markdown(
+    source: &str,
+    is_stream: bool,
+    messages: &[Value],
+    tools: Option<&Value>,
+) -> String {
+    let mut out = String::new();
+    let mode = if is_stream { "stream" } else { "sync" };
+    out.push_str(&format!(
+        "**Source:** `{source}` · **Mode:** `{mode}` · **Messages:** `{}`\n\n",
+        messages.len()
+    ));
+    if let Some(tool_arr) = tools.and_then(Value::as_array)
+        && !tool_arr.is_empty()
+    {
+        let names: Vec<&str> = tool_arr
+            .iter()
+            .filter_map(|t| {
+                t.pointer("/function/name")
+                    .or_else(|| t.get("name"))
+                    .and_then(Value::as_str)
+            })
+            .collect();
+        if !names.is_empty() {
+            out.push_str(&format!("**Tools ({}):** `{}`\n\n", names.len(), names.join("`, `")));
+        }
+    }
+    for msg in messages {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("unknown");
+        let content_str = match msg.get("content") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(parts)) => {
+                let mut joined = Vec::new();
+                for p in parts {
+                    let ptype = p.get("type").and_then(Value::as_str).unwrap_or("");
+                    if ptype == "text" {
+                        if let Some(t) = p.get("text").and_then(Value::as_str) {
+                            joined.push(t.to_string());
+                        }
+                    } else if ptype == "image_url" || ptype == "input_image" {
+                        joined.push("`[image attachment]`".to_string());
+                    } else {
+                        joined.push(format!("`[{ptype}]`"));
+                    }
+                }
+                joined.join("\n")
+            }
+            Some(other) => other.to_string(),
+            None => String::new(),
+        };
+        if role == "system"
+            && (content_str.contains("[AIECO_INTERNAL_BRAIN]")
+                || content_str.contains("AIECO_SOUL_MEMORY")
+                || content_str.contains("<aieco_delegate>"))
+        {
+            out.push_str(&format!(
+                "### system\n> *[System + Soul/Brain context injected ({} chars)]*\n\n",
+                content_str.len()
+            ));
+            continue;
+        }
+        let body = content_str.trim();
+        if !body.is_empty() {
+            out.push_str(&format!("### {role}\n{body}\n\n"));
+        }
+    }
+    out.trim_end().to_string()
+}
+
+fn split_think_and_output(content: &str, reasoning: Option<&str>) -> (String, String) {
+    let mut think_parts: Vec<String> = Vec::new();
+    if let Some(r) = reasoning.map(str::trim).filter(|s| !s.is_empty()) {
+        think_parts.push(r.to_string());
+    }
+    let mut out_buf = String::new();
+    let mut rest = content;
+    while let Some(start) = rest.find("<think>") {
+        out_buf.push_str(&rest[..start]);
+        let after_open = &rest[start + "<think>".len()..];
+        if let Some(end) = after_open.find("</think>") {
+            let t = after_open[..end].trim();
+            if !t.is_empty() {
+                think_parts.push(t.to_string());
+            }
+            rest = &after_open[end + "</think>".len()..];
+        } else {
+            let t = after_open.trim();
+            if !t.is_empty() {
+                think_parts.push(t.to_string());
+            }
+            rest = "";
+            break;
+        }
+    }
+    out_buf.push_str(rest);
+    (think_parts.join("\n\n"), out_buf.trim().to_string())
+}
+
+fn extract_debug_think_and_out(body: &Value) -> (String, String) {
+    let content = body
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let reasoning = body
+        .pointer("/choices/0/message/reasoning_content")
+        .and_then(Value::as_str);
+    let (think, mut out) = split_think_and_output(content, reasoning);
+    if let Some(tool_calls) = body
+        .pointer("/choices/0/message/tool_calls")
+        .and_then(Value::as_array)
+        && !tool_calls.is_empty()
+    {
+        let mut tc_md = String::new();
+        for tc in tool_calls {
+            let name = tc
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .unwrap_or("tool");
+            let args = tc
+                .pointer("/function/arguments")
+                .and_then(Value::as_str)
+                .unwrap_or("{}");
+            tc_md.push_str(&format!("\n\n**Tool Call:** `{name}`\n```json\n{args}\n```"));
+        }
+        out.push_str(&tc_md);
+    }
+    (think, out.trim().to_string())
+}
+
+#[derive(Default)]
+struct SseThinkTagSplitter {
+    in_think: bool,
+    pending: String,
+}
+
+impl SseThinkTagSplitter {
+    fn push(&mut self, chunk: &str) -> (String, String) {
+        self.pending.push_str(chunk);
+        let mut think_out = String::new();
+        let mut text_out = String::new();
+        loop {
+            if self.in_think {
+                if let Some(end) = self.pending.find("</think>") {
+                    think_out.push_str(&self.pending[..end]);
+                    self.pending.drain(..end + "</think>".len());
+                    self.in_think = false;
+                } else {
+                    let keep = suffix_tag_overlap(&self.pending, "</think>");
+                    let emit_len = self.pending.len().saturating_sub(keep);
+                    if emit_len > 0 {
+                        think_out.push_str(&self.pending[..emit_len]);
+                        self.pending.drain(..emit_len);
+                    }
+                    break;
+                }
+            } else if let Some(start) = self.pending.find("<think>") {
+                text_out.push_str(&self.pending[..start]);
+                self.pending.drain(..start + "<think>".len());
+                self.in_think = true;
+            } else {
+                let keep = suffix_tag_overlap(&self.pending, "<think>");
+                let emit_len = self.pending.len().saturating_sub(keep);
+                if emit_len > 0 {
+                    text_out.push_str(&self.pending[..emit_len]);
+                    self.pending.drain(..emit_len);
+                }
+                break;
+            }
+        }
+        (think_out, text_out)
+    }
+}
+
+fn suffix_tag_overlap(buf: &str, tag: &str) -> usize {
+    let max_k = buf.len().min(tag.len().saturating_sub(1));
+    for k in (1..=max_k).rev() {
+        if buf.is_char_boundary(buf.len() - k) && buf.ends_with(&tag[..k]) {
+            return k;
+        }
+    }
+    0
+}
+
+fn emit_debug_ts(
+    tx: &broadcast::Sender<LiveDebugEvent>,
+    kind: &str,
+    model: &str,
+    detail: String,
+) {
+    if detail.is_empty() {
+        return;
+    }
+    let _ = tx.send(LiveDebugEvent {
+        ts: chrono::Local::now().format("%H:%M:%S%.3f").to_string(),
+        kind: kind.to_string(),
+        model: Some(model.to_string()),
+        detail,
+    });
+}
+
+fn parse_sse_bytes_for_debug(
+    debug_tx: &broadcast::Sender<LiveDebugEvent>,
+    model: &str,
+    sse_buf: &mut String,
+    splitter: &mut SseThinkTagSplitter,
+    comp_tokens: &mut Option<u64>,
+    chunk: &[u8],
+) {
+    sse_buf.push_str(&String::from_utf8_lossy(chunk));
+    while let Some(pos) = sse_buf.find('\n') {
+        let line = sse_buf[..pos].trim_end_matches('\r').trim().to_string();
+        sse_buf.drain(..=pos);
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let trimmed = data.trim();
+        if trimmed == "[DONE]" || trimmed.is_empty() {
+            continue;
+        }
+        let Ok(parsed) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if let Some(tokens) = parsed.pointer("/usage/completion_tokens").and_then(Value::as_u64) {
+            *comp_tokens = Some(tokens);
+        }
+        if let Some(delta) = parsed.pointer("/choices/0/delta") {
+            if let Some(r) = delta
+                .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
+                .and_then(Value::as_str)
+            {
+                emit_debug_ts(debug_tx, "THINK_DELTA", model, r.to_string());
+            }
+            if let Some(c) = delta.get("content").and_then(Value::as_str) {
+                let (think_part, out_part) = splitter.push(c);
+                emit_debug_ts(debug_tx, "THINK_DELTA", model, think_part);
+                emit_debug_ts(debug_tx, "OUT_DELTA", model, out_part);
+            }
+            if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                for tc in tcs {
+                    let name = tc.pointer("/function/name").and_then(Value::as_str);
+                    let args = tc.pointer("/function/arguments").and_then(Value::as_str);
+                    if let Some(n) = name {
+                        emit_debug_ts(debug_tx, "OUT_DELTA", model, format!("\n`[tool:{n}]` "));
+                    }
+                    if let Some(a) = args {
+                        emit_debug_ts(debug_tx, "OUT_DELTA", model, a.to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn flush_sse_debug_done(
+    debug_tx: &broadcast::Sender<LiveDebugEvent>,
+    model: &str,
+    started: Instant,
+    comp_tokens: Option<u64>,
+) {
+    let ms = started.elapsed().as_millis();
+    let detail = match comp_tokens {
+        Some(t) => format!("stream {ms}ms tokens={t}"),
+        None => format!("stream {ms}ms"),
+    };
+    emit_debug_ts(debug_tx, "DONE", model, detail);
+}
+
 pub fn should_idle_unload(
     has_loaded_model: bool,
     always_load_when_idle: bool,
@@ -8027,5 +8466,30 @@ capabilities = ["text_encoder"]
         let details = sup.inspect_peers_details("dyn_fast", &["dyn_img".to_string()], None);
         assert!(details.contains("skin_dyn [shared arch=qwen_image_edit/qwen_image]"));
         assert!(details.contains("loras?:"));
+    }
+
+    #[test]
+    fn split_think_and_output_extracts_reasoning_and_tags() {
+        let (think, out) = split_think_and_output(
+            "<think>\nstep 1\nstep 2\n</think>\n\nFinal **answer**.",
+            Some("extra reasoning"),
+        );
+        assert!(think.contains("extra reasoning"));
+        assert!(think.contains("step 1"));
+        assert_eq!(out, "Final **answer**.");
+    }
+
+    #[test]
+    fn sse_think_splitter_handles_split_tags_across_chunks() {
+        let mut sp = SseThinkTagSplitter::default();
+        let (t1, o1) = sp.push("Hello <thi");
+        assert_eq!(t1, "");
+        assert_eq!(o1, "Hello ");
+        let (t2, o2) = sp.push("nk>deep thought</thi");
+        assert_eq!(t2, "deep thought");
+        assert_eq!(o2, "");
+        let (t3, o3) = sp.push("nk>World");
+        assert_eq!(t3, "");
+        assert_eq!(o3, "World");
     }
 }
