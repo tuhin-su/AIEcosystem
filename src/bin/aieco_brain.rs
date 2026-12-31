@@ -161,6 +161,20 @@ async fn handle_ipc_line(sup: &Arc<ModelSupervisor>, cfg_path: &PathBuf, line: &
         "ps" => json!({"ok": true, "ps": sup.live_ps_snapshot()}),
         "topology" => json!({"ok": true, "topology": sup.brain_topology_json()}),
         "loras" => json!({"ok": true, "loras": sup.all_available_loras_json()}),
+        "recall" => {
+            let query = req
+                .get("query")
+                .or_else(|| req.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("*")
+                .to_string();
+            let caller = req
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let result = sup.recall_knowledge(caller, &[query], None);
+            json!({"ok": true, "recall": result})
+        }
         "import_lora" => {
             let Some(source) = req
                 .get("source")

@@ -9,7 +9,8 @@ AIEcosystem does not run an assistant loop or provide chat UI, built-in tools, p
 - Chat, vision, OCR, and embeddings run through the bundled `llama-server` runtime.
 - Image generation (FLUX 3 Klein) and image upscaling (4x-UltraSharp up to 8K) use bundled `stable-diffusion.cpp`; CPSAM segmentation and DINOv2 feature extraction use ONNX Runtime.
 - The manifest registers local models and their capabilities. A 3-slot hardware planner runs primary GPU inference (`18081`), a 2nd GPU VRAM partition (`18083`) when free VRAM permits, and a Fast RAM Slot (`18082`, `-dev none -ngl 0`) for CPU/embedding/offloaded models without evicting the primary GPU model.
-- Any chat model can autonomously delegate subtasks to enabled peer models in-process via `<aieco_delegate>` (hard-coupled internal brain).
+- Any chat model can autonomously delegate subtasks (including parallel multi-peer batches) to enabled peer models in-process via `<aieco_delegate>`, and recall episodic memories, peer specs/LoRAs, or hardware state on demand via KNN `<aieco_recall>`.
+- `aieco debug` provides a live-only (zero disk history) terminal inspector showing model loads/changes and Markdown-rendered `INPUT`, `THINKING`, and `OUTPUT` with compact `Context: input[N] system[M] brain[K]` sizing.
 - Multi-binary architecture: `aieco` (CLI/TUI/launcher), `aieco-brain` (standalone Brain + `data/brain.sock` Unix IPC when `api.enabled = false`), `aieco-api` (HTTP API server), and `aieco-setup` (build/install tool).
 - Engine-owned inference and setup logic is Rust. Model runtimes are native C++/C binaries and shared libraries.
 - The HTTP service listens on `127.0.0.1:7878` by default (`api.enabled = true`) and exposes:

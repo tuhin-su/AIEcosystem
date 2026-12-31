@@ -8,7 +8,7 @@ pub const DEFAULT_SOUL_MD: &str = r#"# AIEcosystem Soul
 I am **AIEcosystem**, one local mind across all specialist models. Be direct, accurate, and grounded.
 Save durable facts/preferences silently: `<aieco_memory>{"kind":"preference|reflection|fact","note":"..."}</aieco_memory>`."#;
 
-const MAX_SOUL_MEMORIES: usize = 32;
+const MAX_SOUL_MEMORIES: usize = 128;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SoulMemoryEntry {
@@ -16,6 +16,10 @@ pub struct SoulMemoryEntry {
     pub kind: String,
     pub model: String,
     pub note: String,
+    #[serde(default)]
+    pub hits: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_recalled_ts: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -106,14 +110,46 @@ pub fn append_soul_memory(
         kind: clean_kind.to_string(),
         model: model_id.to_string(),
         note: trimmed.chars().take(400).collect(),
+        hits: 0,
+        last_recalled_ts: None,
     };
     entries.push(entry.clone());
-    if entries.len() > MAX_SOUL_MEMORIES {
-        let drop_n = entries.len() - MAX_SOUL_MEMORIES;
-        entries.drain(..drop_n);
+    while entries.len() > MAX_SOUL_MEMORIES {
+        // Evict the lowest-utility (fewest recalls, oldest) entry rather than blind FIFO.
+        if let Some((drop_idx, _)) = entries
+            .iter()
+            .enumerate()
+            .min_by_key(|(idx, e)| (e.hits, *idx))
+        {
+            entries.remove(drop_idx);
+        } else {
+            break;
+        }
     }
     save_soul_memories(memory_path, &entries)?;
     Ok(Some(entry))
+}
+
+pub fn reinforce_soul_memories(memory_path: &Path, matched_notes: &[String]) {
+    if matched_notes.is_empty() {
+        return;
+    }
+    let mut entries = load_soul_memories(memory_path);
+    if entries.is_empty() {
+        return;
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut changed = false;
+    for e in &mut entries {
+        if matched_notes.iter().any(|n| n == &e.note) {
+            e.hits = e.hits.saturating_add(1);
+            e.last_recalled_ts = Some(now.clone());
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = save_soul_memories(memory_path, &entries);
+    }
 }
 
 pub fn clear_soul_memories(memory_path: &Path) -> Result<()> {
@@ -312,8 +348,9 @@ pub fn knn_recall_memories<'a>(
         .iter()
         .filter_map(|m| {
             let text = format!("{} {} {}", m.kind, m.model, m.note);
-            let score = lexical_knn_score(q, &text);
-            (score > 0.05).then_some((score, m))
+            let base = lexical_knn_score(q, &text);
+            let boosted = base * (1.0 + (m.hits.min(10) as f32) * 0.03);
+            (base > 0.05).then_some((boosted, m))
         })
         .collect();
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));

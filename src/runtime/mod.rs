@@ -42,7 +42,7 @@ use brain::{
         SoulMemoryEntry, append_soul_memory, build_soul_system_block, clear_soul_memories,
         inject_soul_system_prompt, knn_recall_memories, lexical_knn_score, load_soul_memories,
         parse_and_strip_soul_memories, parse_recall_requests, read_soul_markdown,
-        resolve_soul_path, strip_recall_tags, write_soul_markdown,
+        reinforce_soul_memories, resolve_soul_path, strip_recall_tags, write_soul_markdown,
     },
 };
 pub use enums::{OpenAiChatResponse, PlacementTarget};
@@ -894,7 +894,7 @@ pub struct DelegationArtifact {
     pub b64_json: Option<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct DelegationExchangeState {
     last_text: Option<String>,
     last_text_model: Option<String>,
@@ -3578,16 +3578,30 @@ impl ModelSupervisor {
                             continue;
                         }
                         if hop < max_hops {
+                            let has_prev_dep = reqs.iter().any(|r| {
+                                r.prompt.as_deref().is_some_and(|p| p.contains("$prev"))
+                                    || r.image_base64
+                                        .as_deref()
+                                        .is_some_and(|b| b.contains("$prev"))
+                            });
+                            let can_parallel = reqs.len() > 1 && !has_prev_dep;
                             let mut combined_results = Vec::new();
                             let mut ran_peer = false;
-                            for req in reqs {
+                            let mut pending_parallel: Vec<(
+                                usize,
+                                String,
+                                InternalDelegationRequest,
+                            )> = Vec::new();
+                            let mut ordered_slots: Vec<Option<String>> = vec![None; reqs.len()];
+
+                            for (idx, req) in reqs.into_iter().enumerate() {
                                 if let Some(targets) = req.inspect_targets() {
                                     let details = self.inspect_peers_details(
                                         model_id,
                                         &targets,
                                         allowed_models.as_deref(),
                                     );
-                                    combined_results.push(details);
+                                    ordered_slots[idx] = Some(details);
                                     continue;
                                 }
                                 let target_ref = req.model.trim();
@@ -3600,7 +3614,7 @@ impl ModelSupervisor {
                                         "route",
                                         format!("skipped self-delegation {model_id} -> {model_id}"),
                                     );
-                                    combined_results.push(format!(
+                                    ordered_slots[idx] = Some(format!(
                                         "[AIECO_DELEGATION_ERROR model=\"{resolved_id}\"]Self-delegation is not allowed; answer directly.[/AIECO_DELEGATION_ERROR]"
                                     ));
                                     continue;
@@ -3619,7 +3633,7 @@ impl ModelSupervisor {
                                         "route",
                                         format!("stopped duplicate delegation loop -> {resolved_id}"),
                                     );
-                                    combined_results.push(format!(
+                                    ordered_slots[idx] = Some(format!(
                                         "[AIECO_DELEGATION_NOTICE]'{resolved_id}' already ran for this prompt. Do NOT emit <aieco_delegate> again; answer the user directly now.[/AIECO_DELEGATION_NOTICE]"
                                     ));
                                     continue;
@@ -3632,7 +3646,7 @@ impl ModelSupervisor {
                                         "route",
                                         format!("blocked out-of-scope delegation {model_id} -> {resolved_id}"),
                                     );
-                                    combined_results.push(format!(
+                                    ordered_slots[idx] = Some(format!(
                                         "[AIECO_DELEGATION_ERROR model=\"{resolved_id}\"]Model '{resolved_id}' is outside the caller's allowed_models scope.[/AIECO_DELEGATION_ERROR]"
                                     ));
                                     continue;
@@ -3649,9 +3663,16 @@ impl ModelSupervisor {
                                 self.emit_live_event(
                                     "DELEGATE",
                                     Some(&resolved_id),
-                                    format!("{model_id} -> {resolved_id} (in-process)"),
+                                    format!(
+                                        "{model_id} -> {resolved_id} ({})",
+                                        if can_parallel { "parallel" } else { "in-process" }
+                                    ),
                                 );
                                 ran_peer = true;
+                                if can_parallel {
+                                    pending_parallel.push((idx, resolved_id, req));
+                                    continue;
+                                }
                                 let remaining_hops = max_hops.saturating_sub(hop + 1);
                                 match self
                                     .execute_internal_delegation(
@@ -3670,7 +3691,7 @@ impl ModelSupervisor {
                                 {
                                     Ok(output) => {
                                         delegation_chain.push(resolved_id.clone());
-                                        combined_results.push(format!(
+                                        ordered_slots[idx] = Some(format!(
                                             "[AIECO_DELEGATION_RESULT model=\"{resolved_id}\"]\n{output}\n[/AIECO_DELEGATION_RESULT]"
                                         ));
                                     }
@@ -3683,11 +3704,102 @@ impl ModelSupervisor {
                                         tracing::warn!(
                                             "Internal brain delegation '{model_id}' -> '{resolved_id}' failed: {err}"
                                         );
-                                        combined_results.push(format!(
+                                        ordered_slots[idx] = Some(format!(
                                             "[AIECO_DELEGATION_ERROR model=\"{resolved_id}\"]{err}[/AIECO_DELEGATION_ERROR]"
                                         ));
                                     }
                                 }
+                            }
+
+                            if !pending_parallel.is_empty() {
+                                let remaining_hops = max_hops.saturating_sub(hop + 1);
+                                let mut it = pending_parallel.into_iter();
+                                while let Some(first) = it.next() {
+                                    let second = it.next();
+                                    let third = it.next();
+                                    let fourth = it.next();
+
+                                    let run_one = |item: Option<(usize, String, InternalDelegationRequest)>| {
+                                        let msgs_ref = &working_messages;
+                                        let allowed_ref = allowed_models.as_deref();
+                                        let mut sub_ex = exchange.clone();
+                                        sub_ex.hop_images_for_caller.clear();
+                                        sub_ex.artifacts.clear();
+                                        async move {
+                                            let (idx, resolved_id, req) = item?;
+                                            let mut sub_flow = FlowTrace::disabled();
+                                            let res = self
+                                                .execute_internal_delegation(
+                                                    &resolved_id,
+                                                    model_id,
+                                                    &req,
+                                                    msgs_ref,
+                                                    suppress_thinking,
+                                                    soul_active,
+                                                    allowed_ref,
+                                                    remaining_hops,
+                                                    &mut sub_flow,
+                                                    &mut sub_ex,
+                                                )
+                                                .await;
+                                            Some((idx, resolved_id, res, sub_ex))
+                                        }
+                                    };
+
+                                    let (r1, r2, r3, r4) = tokio::join!(
+                                        run_one(Some(first)),
+                                        run_one(second),
+                                        run_one(third),
+                                        run_one(fourth),
+                                    );
+                                    for (idx, resolved_id, res, sub_ex) in
+                                        [r1, r2, r3, r4].into_iter().flatten()
+                                    {
+                                        match res {
+                                            Ok(output) => {
+                                                delegation_chain.push(resolved_id.clone());
+                                                ordered_slots[idx] = Some(format!(
+                                                    "[AIECO_DELEGATION_RESULT model=\"{resolved_id}\"]\n{output}\n[/AIECO_DELEGATION_RESULT]"
+                                                ));
+                                                exchange
+                                                    .hop_images_for_caller
+                                                    .extend(sub_ex.hop_images_for_caller);
+                                                exchange.artifacts.extend(sub_ex.artifacts);
+                                                if sub_ex.last_text.is_some() {
+                                                    exchange.last_text = sub_ex.last_text;
+                                                    exchange.last_text_model =
+                                                        sub_ex.last_text_model;
+                                                }
+                                                if sub_ex.last_image_base64.is_some() {
+                                                    exchange.last_image_model =
+                                                        sub_ex.last_image_model;
+                                                    exchange.last_image_path =
+                                                        sub_ex.last_image_path;
+                                                    exchange.last_image_mime =
+                                                        sub_ex.last_image_mime;
+                                                    exchange.last_image_base64 =
+                                                        sub_ex.last_image_base64;
+                                                }
+                                            }
+                                            Err(err) => {
+                                                flow.stage(
+                                                    LogLevel::Warn,
+                                                    "route",
+                                                    format!(
+                                                        "{resolved_id} -> {model_id} error: {err}"
+                                                    ),
+                                                );
+                                                ordered_slots[idx] = Some(format!(
+                                                    "[AIECO_DELEGATION_ERROR model=\"{resolved_id}\"]{err}[/AIECO_DELEGATION_ERROR]"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            for slot in ordered_slots.into_iter().flatten() {
+                                combined_results.push(slot);
                             }
                             if ran_peer {
                                 hop += 1;
@@ -5754,12 +5866,17 @@ impl ModelSupervisor {
             }
             let mut hits = Vec::new();
 
-            // 1. KNN search over Soul episodic memories
+            // 1. KNN search over Soul episodic memories (and reinforce recalled hits)
+            let mut recalled_notes = Vec::new();
             for (score, entry) in knn_recall_memories(&memories, q, 5) {
+                recalled_notes.push(entry.note.clone());
                 hits.push(format!(
                     "- memory({:.2}) [{} | {}]: {}",
                     score, entry.kind, entry.model, entry.note
                 ));
+            }
+            if !recalled_notes.is_empty() {
+                reinforce_soul_memories(&self.soul_memory_path, &recalled_notes);
             }
 
             // 2. KNN search over peer models & compatible LoRAs

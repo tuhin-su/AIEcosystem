@@ -119,14 +119,15 @@ When `aieco serve` starts, it reads `config/config.json`:
 
 Inside `ModelSupervisor::openai_chat_completions`:
 1. **Zero-copy context management:** `messages` is moved out of `payload` via `std::mem::take`, and multimodal `data:image/...;base64,...` URLs are passed as zero-copy `Cow<'a, str>` slices.
-2. **Self- & Peer-Awareness (`[AIECO_INTERNAL_BRAIN]`):** Injects the host hardware envelope and every enabled peer model's ID, capabilities, VRAM/RAM footprint, context limit, and parameter schema.
+2. **Lean Self- & Peer-Awareness (`[AIECO_SOUL]` + `[AIECO_INTERNAL_BRAIN]`):** Injects a compact identity + peer capability list (`Self`, `Primary`, `Peers`), keeping simple prompts small while exposing on-demand `<aieco_delegate>{"inspect":[...]}</aieco_delegate>` and KNN `<aieco_recall>{"query":"..."}</aieco_recall>` (also available via the `recall` Unix IPC action).
 3. **Pin-Point Scoping (`allowed_models` & `max_hops`):**
-   - Requests may pass `"allowed_models": ["id1", ...]` and `"max_hops": 1..=8` (default `4`).
+   - Requests may pass `"allowed_models": ["id1", ...]` and `"max_hops": 1..=12`.
    - Both the system catalog and runtime delegation enforcement restrict peer calls strictly to `allowed_models`.
-4. **Delegation Syntax:**
+4. **Delegation & Recall Syntax:**
    - Single call: `<aieco_delegate>{"model":"<id_or_capability>","prompt":"..."}</aieco_delegate>`
-   - Multi-peer batch: `<aieco_delegate>[{"model":"..."},{"model":"..."}]</aieco_delegate>`
-5. **In-Process Dispatch:** `execute_internal_delegation` calls `run_single_chat_completion`, `embed_texts`, `generate_image`, `upscale_image`, or `run_onnx_task` directly in Rust, recording `aieco_delegation_chain` on the response.
+   - Parallel multi-peer batch: `<aieco_delegate>[{"model":"..."},{"model":"..."}]</aieco_delegate>` (runs concurrently via `tokio::join!` when `$prev` is not referenced)
+   - On-demand KNN recall: `<aieco_recall>{"query":"<name_or_topic>"}</aieco_recall>` (searches utility-ranked Soul memories, peer models/LoRAs, and hardware state)
+5. **In-Process Dispatch:** `execute_internal_delegation` calls `run_single_chat_completion_with_flow`, `embed_texts`, `generate_image`, `upscale_image`, or `run_onnx_task` directly in Rust, recording `aieco_delegation_chain` on the response.
 
 ---
 
