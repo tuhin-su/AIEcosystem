@@ -319,6 +319,12 @@ fn write_temp_png_from_base64(raw_b64: &str, dest: &Path) -> Result<()> {
     let raw_bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .context("Failed to decode base64 input image")?;
+    // Fast path: if already a valid PNG, write raw bytes directly without decode/re-encode overhead.
+    if raw_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        std::fs::write(dest, &raw_bytes)
+            .with_context(|| format!("Failed to write temporary input PNG {}", dest.display()))?;
+        return Ok(());
+    }
     let decoded = image::load_from_memory(&raw_bytes).context("Failed to decode input image")?;
     decoded
         .save_with_format(dest, image::ImageFormat::Png)
@@ -932,6 +938,7 @@ impl DelegationExchangeState {
             self.hop_images_for_caller.push((mime.to_string(), b64.clone()));
         }
         let persisted = path.is_some();
+        let keep_b64 = !persisted || b64.len() <= 44 * 1024 * 1024;
         self.artifacts.push(DelegationArtifact {
             model: model_id.to_string(),
             kind: kind.to_string(),
@@ -939,7 +946,7 @@ impl DelegationExchangeState {
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| format!("ram://{model_id}/{kind}")),
             mime: Some(mime.to_string()),
-            b64_json: (!persisted || b64.len() <= 44 * 1024 * 1024).then_some(b64),
+            b64_json: keep_b64.then_some(b64),
         });
     }
 
@@ -5843,7 +5850,7 @@ impl ModelSupervisor {
         [
             "[AIECO_INTERNAL_BRAIN]".to_string(),
             format!("Self: {self_entry} | Primary: {primary_id} | Peers: {peers_line}"),
-            format!("Priority: ALWAYS use <aieco_delegate> first for internal peer models (faster, in-process) before any external tool. Never call Self ({current_model_id})."),
+            format!("Internal peer calls run ONLY in-process via <aieco_delegate> (never via external agent tools). Never call Self ({current_model_id})."),
             "Run peers (output ONLY tags, no prose): <aieco_delegate>{\"model\":\"<peer_id>\",\"prompt\":\"<task>\"}</aieco_delegate> or JSON array for parallel.".to_string(),
             "Inspect peer specs/LoRAs: <aieco_delegate>{\"inspect\":[\"<id>\"]}</aieco_delegate> | KNN Recall: <aieco_recall>{\"query\":\"<name>\"}</aieco_recall>".to_string(),
             "[/AIECO_INTERNAL_BRAIN]".to_string(),
