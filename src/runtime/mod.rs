@@ -6690,32 +6690,15 @@ fn extract_chat_completion_text(body: &Value) -> String {
 }
 
 fn format_debug_input_markdown(
-    source: &str,
-    is_stream: bool,
+    _source: &str,
+    _is_stream: bool,
     messages: &[Value],
     tools: Option<&Value>,
 ) -> String {
-    let mut out = String::new();
-    let mode = if is_stream { "stream" } else { "sync" };
-    out.push_str(&format!(
-        "**Source:** `{source}` · **Mode:** `{mode}` · **Messages:** `{}`\n\n",
-        messages.len()
-    ));
-    if let Some(tool_arr) = tools.and_then(Value::as_array)
-        && !tool_arr.is_empty()
-    {
-        let names: Vec<&str> = tool_arr
-            .iter()
-            .filter_map(|t| {
-                t.pointer("/function/name")
-                    .or_else(|| t.get("name"))
-                    .and_then(Value::as_str)
-            })
-            .collect();
-        if !names.is_empty() {
-            out.push_str(&format!("**Tools ({}):** `{}`\n\n", names.len(), names.join("`, `")));
-        }
-    }
+    let mut system_chars = 0usize;
+    let mut input_chars = 0usize;
+    let mut visible_msgs: Vec<(&str, String)> = Vec::new();
+
     for msg in messages {
         let role = msg.get("role").and_then(Value::as_str).unwrap_or("unknown");
         let content_str = match msg.get("content") {
@@ -6739,21 +6722,30 @@ fn format_debug_input_markdown(
             Some(other) => other.to_string(),
             None => String::new(),
         };
-        if role == "system"
-            && (content_str.contains("[AIECO_INTERNAL_BRAIN]")
-                || content_str.contains("AIECO_SOUL_MEMORY")
-                || content_str.contains("<aieco_delegate>"))
-        {
-            out.push_str(&format!(
-                "### system\n> *[System + Soul/Brain context injected ({} chars)]*\n\n",
-                content_str.len()
-            ));
+        if role == "system" {
+            system_chars += content_str.chars().count();
             continue;
         }
-        let body = content_str.trim();
+        let body = content_str.trim().to_string();
         if !body.is_empty() {
-            out.push_str(&format!("### {role}\n{body}\n\n"));
+            input_chars += body.chars().count();
+            visible_msgs.push((role, body));
         }
+    }
+
+    let mut out = String::new();
+    let tool_count = tools.and_then(Value::as_array).map_or(0, Vec::len);
+    if tool_count > 0 {
+        out.push_str(&format!(
+            "**Context:** `system[{system_chars}]` `input[{input_chars}]` `tools[{tool_count}]`\n\n"
+        ));
+    } else {
+        out.push_str(&format!(
+            "**Context:** `system[{system_chars}]` `input[{input_chars}]`\n\n"
+        ));
+    }
+    for (role, body) in visible_msgs {
+        out.push_str(&format!("### {role}\n{body}\n\n"));
     }
     out.trim_end().to_string()
 }
